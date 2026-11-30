@@ -1531,8 +1531,7 @@ pub(crate) mod tests {
         let h = Hook::new("large");
         let big = "x".repeat(5 << 20);
         let main = || h.activity().main.unwrap();
-        // one run within a minute: a loaded machine takes ten times the half second, the old script took 13 s for
-        // 100 KB and hours for this; a killed run leaves its payload file, so there is no second try
+        // one run within a minute, no second try: a killed run leaves its payload file; the old script took 13 s for 100 KB
         let quick = |word: &str, json: &str| {
             let mut child = h.spawn(word, json);
             let t = std::time::Instant::now();
