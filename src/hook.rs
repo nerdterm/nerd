@@ -1531,21 +1531,19 @@ pub(crate) mod tests {
         let h = Hook::new("large");
         let big = "x".repeat(5 << 20);
         let main = || h.activity().main.unwrap();
-        // best of three within five seconds each: a loaded machine stalls runs; the old script took 13 s for 100 KB
+        // one run within a minute, no second try: a killed run leaves its payload file; the old script took 13 s for 100 KB
         let quick = |word: &str, json: &str| {
-            (0..3).any(|_| {
-                let mut child = h.spawn(word, json);
-                let t = std::time::Instant::now();
-                while t.elapsed() < std::time::Duration::from_secs(5) {
-                    if child.try_wait().unwrap().is_some() {
-                        return true;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut child = h.spawn(word, json);
+            let t = std::time::Instant::now();
+            while t.elapsed() < std::time::Duration::from_secs(60) {
+                if child.try_wait().unwrap().is_some() {
+                    return true;
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                false
-            })
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            false
         };
         // tool_use_id last, as Claude Code sends it: the id is found past the output
         for (word, json) in [
@@ -1560,7 +1558,7 @@ pub(crate) mod tests {
                 if word != "tool-start" {
                     h.run("tool-start", &format!(r#"{{"tool_name":"Bash","tool_use_id":"{id}"}}"#));
                 }
-                assert!(quick(word, &json.replace("ID", id).replace("BODY", body)), "{word} on {id} took over five seconds");
+                assert!(quick(word, &json.replace("ID", id).replace("BODY", body)), "{word} on {id} took over a minute");
                 let c = main();
                 assert_eq!(c.id, id);
                 seen.push(if word == "tool-start" { c.target } else { c.summary });
@@ -1568,7 +1566,7 @@ pub(crate) mod tests {
             assert_eq!(seen, ["first line", "first line"], "{word}: {json}");
         }
         let id = "0b5e7c3a-1d2f-4e6a-9b8c-7d6e5f4a3b2c";
-        assert!(quick("idle", &format!(r#"{{"session_id":"{id}","last_assistant_message":"{big}"}}"#)), "a large turn took over five seconds");
+        assert!(quick("idle", &format!(r#"{{"session_id":"{id}","last_assistant_message":"{big}"}}"#)), "a large turn took over a minute");
         assert_eq!(h.file(".session").trim(), id);
         let left: Vec<_> = std::fs::read_dir(&h.0).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".in.")).collect();
         assert!(left.is_empty(), "a finished hook leaves no payload file: {left:?}");
