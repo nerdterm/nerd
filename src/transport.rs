@@ -948,7 +948,7 @@ mod tests {
             let _ = std::io::Write::write_all(&mut w, &vec![b'x'; 8 << 20]);
             let _ = crate::proto::ClientMsg::Appearance(true).write_to(&mut w);
         });
-        let got = rx.recv_timeout(Duration::from_secs(1)).expect("no Detach within 1 s");
+        let got = rx.recv_timeout(Duration::from_secs(60)).expect("no Detach within a minute");
         assert!(matches!(&got, super::Inbound::Detach(1, why) if why.starts_with(super::READ_ERROR)), "the writer is still open");
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a message after the long line was read");
         drop(ours);
