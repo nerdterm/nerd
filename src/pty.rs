@@ -280,6 +280,21 @@ impl Pty {
             })
     }
 
+    /// nerd may type into the pane's own program: it is in front, its executable is one of `names`, it reads raw
+    /// keys, and no other process of its group holds the terminal open.
+    pub fn may_type(&self, names: &[&str]) -> bool {
+        let (Some(master), Some(front), Some(own)) = (self.master.as_ref(), self.foreground(), self.shell_pid()) else { return false };
+        if front != own as i32 || comm(front).is_none_or(|c| !names.contains(&c.as_str())) {
+            return false;
+        }
+        use nix::sys::termios::LocalFlags;
+        if nix::sys::termios::tcgetattr(master).map_or(true, |t| t.local_flags.intersects(LocalFlags::ISIG | LocalFlags::ICANON)) {
+            return false;
+        }
+        let Some(tty) = slave_name(master) else { return false };
+        !group(front).into_iter().any(|pid| pid != front && holds(pid, &tty))
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         if cols == self.cols && rows == self.rows {
             return;
@@ -348,6 +363,54 @@ fn group(pgid: i32) -> Vec<i32> {
     pids.truncate(n.max(0) as usize / 4);
     pids.retain(|p| *p > 0);
     pids
+}
+
+/// The slave's path, as `ptsname` reads it (TIOCPTYGNAME, sys/ttycom.h), without its shared buffer.
+fn slave_name(master: &std::fs::File) -> Option<String> {
+    const TIOCPTYGNAME: nix::libc::c_ulong = 0x4080_7453;
+    let mut buf = [0u8; 128];
+    // SAFETY: the request writes at most 128 bytes, the buffer's length.
+    if unsafe { nix::libc::ioctl(master.as_raw_fd(), TIOCPTYGNAME, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(buf.split(|b| *b == 0).next()?).into_owned())
+}
+
+/// `struct vnode_fdinfowithpath` (sys/proc_info.h): a `proc_fileinfo` of 24 bytes, then the vnode and its path.
+#[repr(C)]
+struct VnodeFd {
+    _pfi: [u64; 3],
+    pvip: nix::libc::vnode_info_path,
+}
+
+/// `pid` has the terminal `tty`, or `/dev/tty`, open on any fd; a process whose fds cannot be read (another
+/// user's, a zombie) holds nothing.
+fn holds(pid: i32, tty: &str) -> bool {
+    use nix::libc::{PROC_PIDLISTFDS, PROX_FDTYPE_VNODE, proc_fdinfo, proc_pidinfo};
+    let size = std::mem::size_of::<proc_fdinfo>();
+    // SAFETY: a null buffer asks only for the size; then the buffer is as long as the size passed.
+    let need = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return false;
+    }
+    let mut fds: Vec<proc_fdinfo> = (0..need as usize / size + 16).map(|_| proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }).collect();
+    let n = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), (fds.len() * size) as i32) };
+    fds.truncate(n.max(0) as usize / size);
+    fds.iter().filter(|f| f.proc_fdtype == PROX_FDTYPE_VNODE as u32).any(|f| fd_path(pid, f.proc_fd).is_some_and(|p| p == tty || p == "/dev/tty"))
+}
+
+/// The path of the file `pid` has open as `fd`; None when it is not a file or cannot be read.
+fn fd_path(pid: i32, fd: i32) -> Option<String> {
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    let size = std::mem::size_of::<VnodeFd>() as i32;
+    // SAFETY: a zeroed VnodeFd is plain bytes, and proc_pidfdinfo writes at most its size.
+    let mut info: VnodeFd = unsafe { std::mem::zeroed() };
+    let n = unsafe { nix::libc::proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, (&raw mut info).cast(), size) };
+    if n != size {
+        return None;
+    }
+    let path: Vec<u8> = info.pvip.vip_path.iter().flatten().map(|c| *c as u8).take_while(|c| *c != 0).collect();
+    Some(String::from_utf8_lossy(&path).into_owned())
 }
 
 /// A process's short name; unlike `proc_name`, also another user's, such as root's sudo.
@@ -451,5 +514,121 @@ mod starting_tests {
         }
         assert_eq!(got, b"one two three!");
         assert!(p.attach(std::fs::File::open("/dev/null").unwrap().into(), None).is_err(), "attached once");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod type_tests {
+    use super::{Pty, comm, group};
+    use std::path::{Path, PathBuf};
+
+    /// How many processes group `pgid` has.
+    pub(crate) fn members(pgid: i32) -> usize {
+        group(pgid).len()
+    }
+
+    /// A copy of `/bin/sleep` called `name` in `dir`: the kernel names a process after its executable's file, a link
+    /// after its target. The copy is signed again, or macOS kills a system binary's copy.
+    pub(crate) fn named(dir: &Path, name: &str) -> PathBuf {
+        let exe = dir.join(name);
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let signed = std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&exe).stderr(std::process::Stdio::null()).status().unwrap();
+        assert!(signed.success(), "codesign {}", exe.display());
+        exe
+    }
+
+    /// A real terminal whose foreground is `/bin/sh -c "<script>exec <program> 60"` in a session of its own, raw or
+    /// cooked; what is typed into the master is copied to `typed`. Stop it with `stop`.
+    pub(crate) fn terminal(raw: bool, script: &str, program: &Path, typed: Option<&Path>) -> (std::fs::File, std::process::Child) {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        let pty = nix::pty::openpty(None, None).unwrap();
+        // Without it every child inherits both ends, and a second process holding the terminal is all there is to see.
+        for fd in [&pty.master, &pty.slave] {
+            nix::fcntl::fcntl(std::os::fd::AsRawFd::as_raw_fd(fd), nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC)).unwrap();
+        }
+        if raw {
+            let mut t = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
+            nix::sys::termios::cfmakeraw(&mut t);
+            nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &t).unwrap();
+        }
+        let slave = std::fs::File::from(pty.slave);
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", &format!("{script}exec '{}' 60", program.display())]).stdin(slave.try_clone().unwrap()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        // SAFETY: only async-signal-safe calls after the fork.
+        unsafe {
+            cmd.pre_exec(|| {
+                if nix::libc::setsid() < 0 || nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let front = cmd.spawn().unwrap();
+        if let Some(typed) = typed {
+            let mut out = std::fs::File::create(typed).unwrap();
+            std::thread::spawn(move || {
+                let (mut slave, mut buf) = (slave, [0u8; 4096]);
+                while let Ok(n @ 1..) = slave.read(&mut buf) {
+                    let _ = out.write_all(&buf[..n]);
+                }
+            });
+        }
+        (std::fs::File::from(pty.master), front)
+    }
+
+    /// Waits until the terminal's group has `members` processes and its leader is called `name`.
+    pub(crate) fn settle(front: &std::process::Child, members: usize, name: &str) {
+        let pid = front.id() as i32;
+        for _ in 0..300 {
+            if group(pid).len() >= members && comm(pid).as_deref() == Some(name) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the terminal never settled: {:?} {:?}", group(pid), comm(pid));
+    }
+
+    pub(crate) fn stop(mut front: std::process::Child) {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(front.id() as i32), nix::sys::signal::Signal::SIGKILL);
+        let _ = front.wait();
+    }
+
+    const VIM: &[&str] = &["vi", "vim", "nvim"];
+    const HELIX: &[&str] = &["hx", "helix"];
+
+    /// Whether nerd may type into a terminal whose front program is `program` (named `name` once it runs), `names` allowed.
+    fn may_type(raw: bool, script: &str, program: &Path, members: usize, name: &str, names: &[&str]) -> bool {
+        let (master, front) = terminal(raw, script, program, None);
+        settle(&front, members, name);
+        let (mut pty, _output) = Pty::fake(1, master);
+        pty.child_pid = Some(front.id());
+        let yes = pty.may_type(names);
+        stop(front);
+        yes
+    }
+
+    #[test]
+    fn nerd_types_only_into_a_raw_editor_of_the_panes_kind_alone_with_the_terminal() {
+        let dir = crate::paths::test_dir("may-type");
+        let (vim, hx, sleep) = (named(&dir, "vim"), named(&dir, "hx"), Path::new("/bin/sleep"));
+        assert!(may_type(true, "", &vim, 1, "vim", VIM), "a raw vim in front of a vim pane");
+        assert!(may_type(true, "", &hx, 1, "hx", HELIX), "a raw hx in front of a helix pane");
+        assert!(!may_type(true, "", sleep, 1, "sleep", VIM), "any other raw program, for vim");
+        assert!(!may_type(true, "", sleep, 1, "sleep", HELIX), "any other raw program, for helix");
+        assert!(!may_type(true, "", &hx, 1, "hx", VIM), "the other kind's editor");
+        assert!(!may_type(false, "", &vim, 1, "vim", VIM), "cooked: a program that reads lines, or keys that become signals");
+        assert!(!may_type(true, "/bin/sleep 60 0<&0 & ", &vim, 2, "vim", VIM), "another process of its group reads the terminal");
+        assert!(!may_type(true, "/bin/sleep 60 3<&0 </dev/null & ", &vim, 2, "vim", VIM), "another holds the terminal on another fd");
+        assert!(!may_type(true, "/bin/sleep 60 3</dev/tty </dev/null & ", &vim, 2, "vim", VIM), "another holds /dev/tty");
+        assert!(may_type(true, ": | /bin/sleep 60 & ", &vim, 2, "vim", VIM), "another process of its group reads a pipe");
+        let (master, front) = terminal(true, "", &vim, None);
+        settle(&front, 1, "vim");
+        let (mut pty, _output) = Pty::fake(1, master);
+        assert!(!pty.may_type(VIM), "no program known");
+        pty.child_pid = Some(std::process::id());
+        assert!(!pty.may_type(VIM), "the program in front is not the pane's");
+        stop(front);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

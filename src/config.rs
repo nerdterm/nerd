@@ -36,6 +36,8 @@ pub struct Config {
     pub tree_width: u16,
     /// A tree opens with hidden entries shown; the switch in the tree flips it for that tree.
     pub tree_hidden: bool,
+    /// What Open in editor starts, split on whitespace; empty: the server's `EDITOR`, then `vi`.
+    pub editor: String,
     /// If the preview doesn't fit next to the tree, it goes under it instead.
     pub preview_width: u16,
     pub notify: Notify,
@@ -252,6 +254,7 @@ impl Default for Config {
             pane_border: BorderMode::Always,
             tree_width: 34,
             tree_hidden: true,
+            editor: String::new(),
             preview_width: 60,
             notify: Notify::default(),
             sandbox: true,
@@ -462,6 +465,11 @@ pub(crate) mod tests {
     fn tree_hidden_defaults_to_shown_and_reads_false() {
         assert!(serde_json::from_str::<Config>("{}").unwrap().tree_hidden);
         assert!(!serde_json::from_str::<Config>(r#"{"tree_hidden": false}"#).unwrap().tree_hidden);
+    }
+    #[test]
+    fn editor_defaults_to_empty_and_reads_a_name() {
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().editor, "");
+        assert_eq!(serde_json::from_str::<Config>(r#"{"editor": "nvim"}"#).unwrap().editor, "nvim");
     }
     use std::path::Path;
 

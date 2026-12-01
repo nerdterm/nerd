@@ -20,6 +20,7 @@ pub const CFG_BROKEN: &str = "config.json does not parse; nerd keeps the last go
 
 mod commands;
 mod deliver;
+mod editor;
 mod find;
 mod input;
 mod lifecycle;
@@ -131,6 +132,11 @@ pub struct App {
     pub sidebar_sel: Option<SidebarSel>,
     /// The tree and its preview take the whole screen; panes are not drawn.
     pub tree_zoom: bool,
+    /// Open in editor's second write into an editor pane, waiting for the tick.
+    pending_open: Option<editor::PendingOpen>,
+    /// When nerd started each editor pane, and when it last typed into one: an early exit and a busy helix read them.
+    editor_started: HashMap<PaneId, Instant>,
+    editor_typed: HashMap<PaneId, Instant>,
     /// What the last frame drew where; draw writes it, the mouse and the keys read it.
     pub view: ViewState,
     /// What git says about each space's folder; the draw only reads it.
@@ -364,6 +370,9 @@ impl App {
             focus: Focus::default(),
             sidebar_sel: None,
             tree_zoom: false,
+            pending_open: None,
+            editor_started: HashMap::new(),
+            editor_typed: HashMap::new(),
             view: ViewState::default(),
             repos: HashMap::new(),
             router: Router::new(),

@@ -394,6 +394,11 @@ impl Term {
         self.queue.len() - self.at
     }
 
+    /// When the program last printed.
+    pub fn last_output(&self) -> std::time::Instant {
+        self.last_output
+    }
+
     /// `take` and `parse` at once, for a test that feeds and reads.
     #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) {

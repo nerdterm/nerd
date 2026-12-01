@@ -74,6 +74,21 @@ Files are read from the file tree's folder, or the space's folder when the tree 
 
 Anything that changes what a pane can reach (isolation, routes, providers) opens its own window and never changes in place.
 
+## Open in editor
+
+**Open in editor** in the menu of a file in the file tree, or `return`, a double click or `⌥`+`E` on it, opens the file in an editor in a new pane right of the active one, and that pane takes the keys. The editor is `editor` in config.json, else the server's `EDITOR`, else `vi`; your login shell starts it, so it finds what your profile puts on `PATH` (with a shell other than zsh, bash, sh, ksh, dash and fish, `/bin/sh` starts it, without your profile). Quitting the editor closes its pane. An editor pane that closes with an error within about 2 seconds says so in a notice, such as `the editor nvim did not start (exit 127)`: the editor is not on your `PATH`, or refused its arguments.
+
+While a pane of the tab runs vi, vim, nvim or helix that nerd started this way, Open in editor opens the file in that editor instead: the focused one, else the newest. nerd brings the editor to its normal mode and types its open command, `:tabedit` (a new tab) in vi, vim and nvim and `:open` in helix, at the line of a Search contents result. **Open in new editor pane**, in the file's menu only then, opens another one. Any other editor, nano included, gets a new pane every time, and so does a file nerd does not type into the editor: while a program the editor started (`:!command`) or any program other than the editor is in front, while the editor does not read raw keys, while another program of the editor's holds its terminal, and in helix a path holding `\`, `%`, `'`, `"` or a backtick. helix stays busy for a few seconds after a file opens in it, so nerd also opens a new pane rather than type into a helix it typed into less than 3 seconds before, or that printed anything in the last half second. In helix the open command follows the Escape once the pane printed nothing for a tenth of a second, and a helix still printing a second after the Escape gets the file in a new pane instead. A key or paste of yours into the editor between nerd's two writes sends the file to a new pane too.
+
+- The keys nerd types cancel what was being typed in the editor.
+- A helix busy without printing for half a second, which a folder with thousands of entries can make it, can still take the open command as text in the file shown.
+- An editor whose config remaps `:`, `Esc` or `⌃`+`\` does not open the file.
+- An editor waiting on a question, such as vim's warning about a swap file, may not open the file.
+- In helix, `⌃`+`Z` stops the editor with nothing to resume it; vim and nvim ignore it. A helix file name ending in `:` and digits is read as a line number.
+- Not beside another account's pane: a notice says so and nothing starts.
+- In a This folder only pane the editor cannot save outside the folder.
+- After a restart an editor pane comes back as a plain shell.
+
 ## Review changes
 
 **Review changes…** in the menu of a pane that runs an agent shows what the agent changed in its git repository: every changed file, committed or not, and new files. **since main** (the button names the default branch, so `since master` where that is it) compares with where the branch left the default branch (`origin/HEAD`, else `main`, else `master`); **uncommitted** with the last commit.

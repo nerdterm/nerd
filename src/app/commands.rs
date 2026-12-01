@@ -802,17 +802,7 @@ impl App {
             Outcome::View => self.next_view(),
             Outcome::ViewAt(i) => self.pick_view(i),
             Outcome::Hide => self.close_tree(),
-                // Editor opens in the active pane, since the human pressed `e` themselves.
-            Outcome::OpenInEditor(p, line) => {
-                self.plugins.emit(crate::plugins::Event::FileChosen { path: p.clone() });
-                let editor = std::env::var("EDITOR").ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "vi".to_string());
-                let at = line.map(|l| format!("+{l} ")).unwrap_or_default();
-                match shell_word(&p.to_string_lossy()) {
-                    Some(w) => self.pane_type(&format!("{editor} {at}{w}\n")),
-                    None => self.notice = Some(CONTROL_NAME.into()),
-                }
-                self.focus = Focus::Panes;
-            }
+            Outcome::OpenInEditor(p, line) => self.open_in_editor(p, line, false),
             Outcome::InsertPath(p) => {
                 match shell_word(&p.to_string_lossy()) {
                     Some(w) => self.pane_type(&w),
@@ -1278,12 +1268,16 @@ impl App {
                 Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
             ]
         } else {
-            vec![
-                Item::new("Open in editor", Action::TreeEdit).key(k(Char('e'), true)),
+            let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(k(Char('e'), true))];
+            if self.editor_target().is_some() {
+                what.push(Item::new("Open in new editor pane", Action::TreeEditNew));
+            }
+            what.extend([
                 Item::new("Open in its app", Action::TreeOpen).key(k(Char('j'), true)),
                 Item::new("Insert path into pane", Action::TreeInsert).key(k(Char('i'), true)),
                 Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
-            ]
+            ]);
+            what
         };
         let mut view = vec![Item::new(if changes { "Show files" } else { "Show changes" }, Action::TreeView)];
         view.push(Item::new(if t.is_some_and(|t| t.hidden()) { "Hide hidden files" } else { "Show hidden files" }, Action::TreeHidden).key(k(Char('h'), true)));
@@ -1551,6 +1545,7 @@ impl App {
             (Action::SearchAll, _) => return self.find_overlay(),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
+            (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
             (Action::TreeInsert, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::InsertPath(p.clone())),
             (Action::TreeOpen, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenSystem(p.clone())),
             (Action::TreeCopy, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::CopyPath(p.clone())),
@@ -2097,6 +2092,7 @@ pub enum Action {
     PluginRemove,
 
     TreeEdit,
+    TreeEditNew,
     TreeInsert,
     TreeOpen,
     TreeCopy,
@@ -2406,7 +2402,7 @@ mod plural_tests {
     }
 }
 
-const CONTROL_NAME: &str = "that name has control characters";
+pub(super) const CONTROL_NAME: &str = "that name has control characters";
 const UNNAMED_REVIEW: &str = "name the pane to send it a review: Rename pane… in its menu";
 
 /// One word typed into a shell. None for a control character, which a line editor acts on even
