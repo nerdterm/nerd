@@ -31,6 +31,8 @@ pub struct Pty {
     pub stalled: bool,
     replies_dropped: bool,
     starting: Option<Starting>,
+    /// The broker never started it: a late answer under its id is a process nobody shows.
+    gave_up: bool,
     /// Started through `nerd --pane-exec`, maybe under sudo: the shell is further down. A handover carries it.
     pub wrapped: bool,
 }
@@ -109,7 +111,7 @@ impl Pty {
         let (input, in_rx) = sync_channel(WRITES);
         let until = Instant::now() + crate::broker::spawn_wait();
         let starting = Some(Starting { output: out_tx, input: in_rx, bell, until, exited: false });
-        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false }
+        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false, gave_up: false }
     }
 
     /// Asks the broker for the process; the pane takes input at once and gets its master in `attach`.
@@ -177,6 +179,10 @@ impl Pty {
         self.starting.is_some()
     }
 
+    pub fn gave_up(&self) -> bool {
+        self.gave_up
+    }
+
     /// When a pane still starting counts as unanswered.
     pub fn until(&self) -> Option<Instant> {
         self.starting.as_ref().map(|s| s.until)
@@ -202,6 +208,7 @@ impl Pty {
         let master = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
         start(self.id, &master, s.output, s.input, s.bell)?;
         self.master = Some(master);
+        self.gave_up = true;
         Ok(())
     }
 
@@ -231,7 +238,7 @@ impl Pty {
         let (out_tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         start(id, &master, out_tx, in_rx, bell)?;
-        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false })
+        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false })
     }
 
     /// A pane in a test: `master` takes what is written, and the sender plays the reader.
@@ -240,7 +247,7 @@ impl Pty {
         let (tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         writer(id, master.try_clone().unwrap(), in_rx);
-        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false }, tx)
+        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false }, tx)
     }
 
     /// The next chunk of output, if one is waiting.

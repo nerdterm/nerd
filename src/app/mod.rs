@@ -6186,6 +6186,24 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_for_a_pane_given_up_on_is_sent_away_and_the_pane_stays() {
+        use std::io::Read;
+        let mut app = lone_shell_and_an_editor();
+        let bell = app.bell.clone();
+        app.shell_in_place(1, |id, _| Ok(Pty::waiting(id, 80, 24, bell)));
+        app.pane_mut(10).unwrap().pty.overdue();
+        assert!(app.tick_spawns());
+        assert!(app.pane(10).is_some_and(|p| !p.pty.starting() && p.pty.gave_up()), "given up");
+        let (fd, mut theirs) = master();
+        assert!(app.spawned((10, Ok((Some(4242), fd)))), "the shell that came late is killed, not left in the broker");
+        let _ = theirs.set_read_timeout(Some(Duration::from_secs(2)));
+        assert_eq!(theirs.read(&mut [0u8; 8]).unwrap(), 0, "its master was dropped");
+        app.exited((10, Some("signal 1 (SIGHUP)".into())));
+        assert!(!app.settle_exits_at(Instant::now() + Duration::from_secs(1)), "its exit closes nothing");
+        assert!(app.pane(10).is_some_and(|p| p.pty.child_pid.is_none()) && app.pane(5).is_some() && app.next_id == 11, "the pane stays as it was");
+    }
+
+    #[test]
     fn a_shell_in_place_that_leaves_at_once_is_not_replaced_again() {
         let mut app = lone_shell_and_an_editor();
         app.shell_in_place(1, |id, _| Ok(Pty::fake(id, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap()).0));

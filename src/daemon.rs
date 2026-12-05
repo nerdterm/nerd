@@ -832,6 +832,7 @@ fn discardable(untouched: &mut bool, app: &App, id: &str) -> bool {
 fn pane_keeps(app: &App, procs: &[crate::detect::Proc]) -> Option<&'static str> {
     for p in app.all_panes() {
         match p.pty.shell_pid() {
+            None if p.pty.gave_up() => return Some("a pane whose shell did not start is kept for its space's editors"),
             None => return Some("a pane is still starting"),
             Some(shell) if !crate::detect::descendants(procs, shell as i32).is_empty() => return Some("a program runs in a pane"),
             Some(_) => {}
@@ -1127,6 +1128,9 @@ mod tests {
         assert_eq!(super::pane_keeps(&app, &procs), None, "a shell with nothing below it keeps nothing");
         app.spaces[0].files.editors.panes.insert(5, pane(5, crate::pty::Pty::waiting(5, 80, 24, app.bell.clone())));
         assert_eq!(super::pane_keeps(&app, &procs), Some("a pane is still starting"), "the block's editor counts");
+        app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty = crate::pty::Pty::waiting(1, 80, 24, app.bell.clone());
+        app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty.give_up().unwrap();
+        assert_eq!(super::pane_keeps(&app, &procs), Some("a pane whose shell did not start is kept for its space's editors"), "the true reason");
         let mut ended = Vec::new();
         super::end_panes(&app, |id| ended.push(id));
         ended.sort();

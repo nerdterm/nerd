@@ -284,7 +284,8 @@ impl App {
             if let Err(e) = got.and_then(|(pid, fd)| pty.attach(fd, pid).map_err(|e| e.to_string())) {
                 self.open_failed(&e);
             }
-        } else if self.pane(id).is_none() {
+        } else if self.pane(id).is_none_or(|p| p.pty.gave_up()) {
+            // A pane given up on keeps its id: the shell that came late under it is nobody's.
             if let Some(b) = crate::broker::handle() {
                 b.kill(id);
             }
@@ -350,6 +351,10 @@ impl App {
     /// The broker says the pane's process left; a notice already settled on a pane that was given a new shell names a live process.
     pub fn exited(&mut self, (id, how): crate::broker::Exit) {
         let how = how.unwrap_or_else(|| "an older broker does not say how".into());
+        // The late shell sent away from a pane given up on: the pane itself stays.
+        if self.pane(id).is_some_and(|p| p.pty.gave_up()) {
+            return;
+        }
         if self.pane_mut(id).is_some_and(|p| p.pty.hold_exit()) {
             self.exit_how.insert(id, how);
             return;
