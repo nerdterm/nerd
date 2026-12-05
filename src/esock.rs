@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -23,19 +23,31 @@ const SUN_PATH: usize = 104;
 /// nvim: connects back for msgpack-RPC; a missing variable or socket leaves the editor as it was.
 pub const NVIM_BOOT: &str = "lua local p = os.getenv('NERD_ESOCK'); if p and p ~= '' then pcall(vim.fn.sockconnect, 'pipe', p, {rpc = true}) end";
 /// vim and vi: one line each, `.` and `execute` only, so `compatible` reads them too.
-pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l)\nlet g:nerd_ro = 0\naugroup nerd\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\ntry\nexecute 'silent hide drop ' . fnameescape(a:p)\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd\nendtry\nreturn r ==# 'done' && g:nerd_ro ? 'readonly' : r\nendfunction""#;
+pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l)\nlet g:nerd_ro = 0\naugroup nerd_open_once\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\ntry\nlet nb = bufadd(a:p)\nlet nw = win_findbuf(nb)\nif empty(nw) | execute 'silent hide buffer ' . nb | else | call win_gotoid(nw[0]) | endif\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd_open_once\nendtry\nreturn r ==# 'done' && g:nerd_ro ? 'readonly' : r\nendfunction""#;
 pub const VIM_BOOT: &str = "if has('channel') && !empty($NERD_ESOCK) | silent! let g:nerd_ch = ch_open('unix:' . $NERD_ESOCK, {'mode': 'json'}) | endif";
-/// What nvim runs for each open: the file in the current window, read-only when a swap file would ask.
-// ceiling: nvim fires no SwapExists for an RPC open, so a swap name other than `.swp` (nvim had to choose another) stands for "a swap file exists"; the way past is nvim firing SwapExists for RPC opens.
+/// What nvim runs for each open: the file in the window showing it, else in the current one, read-only when a swap
+/// file would ask; `bufadd` and `:buffer` leave 'wildignore' and the argument list alone.
+// ceiling: nvim fires no SwapExists for an RPC open, so its own swap named other than `.swp`, with the `.swp` beside it naming this file, stands for "a swap file exists"; the way past is nvim firing SwapExists for RPC opens.
 const LUA: &str = "local p, l = ...
 local ro = false
-local g = vim.api.nvim_create_augroup('nerd', {clear = true})
+local g = vim.api.nvim_create_augroup('nerd_open_once', {clear = true})
 vim.api.nvim_create_autocmd('SwapExists', {group = g, once = true, callback = function() vim.v.swapchoice = 'o'; ro = true end})
-local ok = pcall(vim.cmd, 'silent hide drop ' .. vim.fn.fnameescape(p))
+local ok = pcall(function()
+  local b = vim.fn.bufadd(p)
+  local w = vim.fn.win_findbuf(b)
+  if #w > 0 then vim.api.nvim_set_current_win(w[1]) else vim.cmd('silent hide buffer ' .. b) end
+end)
 pcall(vim.api.nvim_del_augroup_by_id, g)
 if not ok then return 'error' end
 local sw = vim.fn.swapname('%')
-if sw ~= '' and not vim.endswith(sw, '.swp') then vim.bo.readonly = true; ro = true end
+if not ro and sw ~= '' and not vim.endswith(sw, '.swp') and not vim.o.shortmess:find('A', 1, true) then
+  local info = vim.fn.swapinfo((sw:gsub('%.s%a%a$', '.swp')))
+  local here = vim.fn.resolve(vim.api.nvim_buf_get_name(0))
+  local f = type(info.fname) == 'string' and info.fname or ''
+  local mine
+  if f:sub(1, 1) == '~' then mine = (f:gsub('^~[^/]*/', '~/')) == vim.fn.fnamemodify(here, ':~') else mine = f ~= '' and vim.fn.resolve(vim.fn.fnamemodify(f, ':p')) == here end
+  if mine then vim.bo.readonly = true; ro = true end
+end
 if l then pcall(vim.api.nvim_win_set_cursor, 0, {l, 0}) end
 return ro and 'readonly' or 'done'";
 
@@ -71,6 +83,39 @@ pub struct Hello {
     pub started: Option<u64>,
     pub accepted: u64,
     pub at: Instant,
+    /// Counts it among the connections waiting for the loop until it is placed or closed.
+    pub _slot: Slot,
+}
+
+/// Connections the loop has not placed yet, at most: past this one is closed at once, so no pane can fill the
+/// server's descriptors through this socket.
+const WAITING: usize = 16;
+
+/// One of the `WAITING` places; given back when its connection is placed or closed.
+#[derive(Default)]
+pub struct Slot(Option<Arc<AtomicUsize>>);
+
+impl Slot {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Slot> {
+        if count.fetch_add(1, Ordering::SeqCst) >= WAITING {
+            count.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(Some(count.clone())))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 {
+            c.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Only the owner may connect: an editor nerd started runs as the owner.
+fn admitted(uid: Option<u32>, owner: u32) -> bool {
+    uid == Some(owner)
 }
 
 /// What the socket's threads tell the loop.
@@ -90,20 +135,33 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     crate::plugins::bind(path)
 }
 
-/// Hands every connection of the owner's to the loop, with its peer's pid; the loop decides.
-// ceiling: connections queue uncounted until the loop's next tick, which closes every one it refuses; a cap like msock's `CONNECTIONS` is the way past a pane that floods it.
+/// Hands every connection of the owner's to the loop, with its peer's pid, at most `WAITING` at a time; the loop decides.
 pub fn listen(listener: UnixListener, said: Sender<Said>, bell: crate::bell::Bell) {
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        let waiting = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    // Out of descriptors, say: trying again at once would spin.
+                    crate::log::warn_limited("editor socket accept", &format!("the editor socket could not accept: {e}"));
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
             let (at, accepted) = (Instant::now(), crate::msock::wall_micros());
             let uid = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::LocalPeerCred).ok().map(|c| c.uid());
-            if uid != Some(crate::policy::owner_uid()) {
+            if !admitted(uid, crate::policy::owner_uid()) {
                 crate::log::warn_limited("editor socket stranger", &format!("refused an editor connection from uid {}", uid.map_or("unknown".into(), |u| u.to_string())));
                 continue;
             }
+            let Some(slot) = Slot::take(&waiting) else {
+                crate::log::warn_limited("editor socket full", &format!("refused an editor connection: {WAITING} wait for the server already"));
+                continue;
+            };
             let Ok(pid) = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::LocalPeerPid) else { continue };
             let started = crate::transport::start_time(pid);
-            if said.send(Said::Hello(Hello { stream, pid, started, accepted, at })).is_err() {
+            if said.send(Said::Hello(Hello { stream, pid, started, accepted, at, _slot: slot })).is_err() {
                 return;
             }
             bell.ring();
@@ -135,8 +193,8 @@ pub struct Channel {
     wire: Wire,
     next: u32,
     stop: Arc<AtomicBool>,
-    /// Handed to the next build: closing it here would close it there too.
-    exported: bool,
+    /// The copy handed to the next build: shutting the connection here would shut it there too.
+    exported: Option<RawFd>,
     /// The request in flight and when it went.
     pub sent: Option<(u32, Instant)>,
 }
@@ -167,7 +225,7 @@ impl Channel {
                 bell.ring();
             }
         });
-        Ok(Channel { conn, stream, tx, wire, next: next.max(1), stop, exported: false, sent: None })
+        Ok(Channel { conn, stream, tx, wire, next: next.max(1), stop, exported: None, sent: None })
     }
 
     /// A channel the previous build handed over as `fd`.
@@ -202,16 +260,26 @@ impl Channel {
     /// A copy of the connection that survives exec, for the next build.
     pub fn export_fd(&mut self) -> std::io::Result<RawFd> {
         let fd = nix::unistd::dup(self.stream.as_raw_fd())?;
-        nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()))?;
-        self.exported = true;
+        if let Err(e) = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty())) {
+            let _ = nix::unistd::close(fd);
+            return Err(e.into());
+        }
+        self.exported = Some(fd);
         Ok(fd)
+    }
+
+    /// The exec did not happen: the copy for the next build is closed and this build owns the connection again.
+    pub fn unexport(&mut self) {
+        if let Some(fd) = self.exported.take() {
+            let _ = nix::unistd::close(fd);
+        }
     }
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if !self.exported {
+        if self.exported.is_none() {
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -548,6 +616,62 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         drop(theirs);
         assert_eq!(read(&ours, Wire::Json, &AtomicBool::new(false), |_, _| true), None, "the end of the connection");
+    }
+
+    #[test]
+    fn only_the_owner_may_connect() {
+        assert!(admitted(Some(501), 501));
+        assert!(!admitted(Some(502), 501), "another account");
+        assert!(!admitted(Some(0), 501), "not even root");
+        assert!(!admitted(None, 501), "a peer whose uid cannot be read");
+    }
+
+    #[test]
+    fn a_flood_of_connections_waits_sixteen_at_most_and_the_rest_are_closed_at_once() {
+        let mut template = *b"/private/tmp/nerd-es-XXXXXX\0";
+        // SAFETY: a NUL-terminated template that mkdtemp rewrites in place.
+        assert!(!unsafe { nix::libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        let dir = PathBuf::from(String::from_utf8_lossy(&template[..template.len() - 1]).into_owned());
+        struct Removed(PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _removed = Removed(dir.clone());
+        let sock = dir.join("e.sock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen(bind(&sock).unwrap(), tx, crate::bell::new().0);
+        let peers: Vec<UnixStream> = (0..100).map(|_| UnixStream::connect(&sock).unwrap()).collect();
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut closed = 0;
+        for p in &peers {
+            let _ = p.set_read_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(50))));
+            if matches!((&*p).read(&mut [0u8; 1]), Ok(0)) {
+                closed += 1;
+            }
+        }
+        let waiting: Vec<Said> = rx.try_iter().collect();
+        assert_eq!((waiting.len(), closed), (WAITING, 100 - WAITING), "the loop holds sixteen; the rest end at once");
+        drop(waiting);
+        let late = UnixStream::connect(&sock).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(got, Ok(Said::Hello(_))), "places are given back once the loop placed or closed them");
+        drop((late, peers));
+    }
+
+    #[test]
+    fn a_copy_made_for_an_update_that_did_not_happen_is_closed() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut c = Channel::open(ours, Wire::Json, 1, 1, tx, crate::bell::new().0).unwrap();
+        let fd = c.export_fd().unwrap();
+        assert!(nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).is_ok_and(|f| f & nix::libc::FD_CLOEXEC == 0), "kept open across exec");
+        c.unexport();
+        assert_eq!(nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD), Err(nix::errno::Errno::EBADF), "closed");
+        drop(c);
+        theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(matches!(theirs.read(&mut [0u8; 1]), Ok(0)), "this build owns the connection again and closes it");
     }
 
     #[test]

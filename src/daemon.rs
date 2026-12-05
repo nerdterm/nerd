@@ -674,6 +674,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             save_now(&mut app);
             app.plugins.stop_all();
             let e = handover_exec(&mut app, &sink, listener_fd, current);
+            app.handover_failed();
             error(&format!("update failed: {e}"));
             app.notice = Some(format!("update failed: {e}"));
             app.update_available = false;

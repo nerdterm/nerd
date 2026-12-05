@@ -182,6 +182,13 @@ impl Editors {
 }
 
 impl App {
+    /// The update's exec failed: the channels' copies made for the next build are closed.
+    pub fn handover_failed(&mut self) {
+        for c in self.editors.channels.values_mut() {
+            c.unexport();
+        }
+    }
+
     /// Editors connect to `listener` from now on.
     pub fn listen_editors(&mut self, listener: std::os::unix::net::UnixListener) {
         crate::esock::listen(listener, self.editors.tx.clone(), self.bell.clone());
@@ -212,10 +219,11 @@ impl App {
         }
     }
 
-    /// The focused pane when it is an editor nerd started, else the newest such pane in the tab.
+    /// The focused pane when it is an editor nerd started that is connected or still waiting to, else the newest such pane in the tab.
     pub(super) fn editor_target(&self) -> Option<PaneId> {
         let t = self.tab()?;
-        let takes = |id: &PaneId| t.panes.get(id).is_some_and(|p| editor_kind(&p.argv).is_some());
+        let reachable = |id: &PaneId| self.editors.channels.contains_key(id) || (self.editors.on && self.editors.waiting.contains_key(id));
+        let takes = |id: &PaneId| reachable(id) && t.panes.get(id).is_some_and(|p| editor_kind(&p.argv).is_some());
         let focused = t.layout.focused();
         if takes(&focused) {
             return Some(focused);
@@ -243,7 +251,11 @@ impl App {
         t.panes.insert(id, pane);
         let now = Instant::now();
         self.editors.started.insert(id, now);
-        self.editors.waiting.insert(id, now);
+        if self.editors.on {
+            self.editors.waiting.insert(id, now);
+        } else {
+            self.editor_unreachable(id, "its editor gets no channel: the editor socket is off");
+        }
         self.tell_unsupported(unsupported);
         self.dirty = true;
         crate::log::info("file opened in a new editor pane");
@@ -301,8 +313,7 @@ impl App {
         let late: Vec<PaneId> = self.editors.waiting.iter().filter(|(_, at)| at.elapsed() >= START).map(|(id, _)| *id).collect();
         for id in late {
             self.editors.waiting.remove(&id);
-            let why = if self.editors.on { format!("its editor did not connect within {} s", START.as_secs()) } else { "its editor did not connect: the editor socket is off".to_string() };
-            changed |= self.not_connected(id, &why);
+            changed |= self.not_connected(id);
         }
         changed
     }
@@ -387,17 +398,20 @@ impl App {
         }
         self.editors.channels.remove(&pane);
         match why {
-            None => {
-                crate::log::info(&format!("pane {pane}: its editor's channel ended"));
-                false
-            }
-            Some(w) => self.not_connected(pane, &format!("its editor's channel closed: {w}")),
+            None => crate::log::info(&format!("pane {pane}: its editor's channel ended")),
+            Some(w) => self.editor_unreachable(pane, &format!("its editor's channel closed: {w}")),
         }
+        false
     }
 
-    /// The notice that the pane's editor did not connect, with why in the log.
-    fn not_connected(&mut self, id: PaneId, why: &str) -> bool {
+    /// An editor pane nerd cannot send files to any more, or never could: the next file gets a new editor pane.
+    fn editor_unreachable(&mut self, id: PaneId, why: &str) {
         crate::log::warn(&format!("pane {id}: {why}"));
+    }
+
+    /// The notice that the pane's editor did not connect while it was waiting for its own connection.
+    fn not_connected(&mut self, id: PaneId) -> bool {
+        crate::log::warn(&format!("pane {id}: its editor did not connect within {} s", START.as_secs()));
         let Some(word) = self.pane(id).and_then(|p| marker(&p.argv).and_then(|m| p.argv.get(m + 1))).cloned() else { return false };
         self.notice = Some(format!("the editor {word} did not connect; files open in it only when it does"));
         true
@@ -506,7 +520,8 @@ mod tests {
         assert_eq!(editor_setting("nano", "", |_| None).0, "vim");
     }
 
-    /// Pane 1 a shell, focused, and pane 2 an editor pane of `setting` on terminals that go nowhere.
+    /// Pane 1 a shell, focused, and pane 2 an editor pane of `setting` just started, waiting for its connection, on
+    /// terminals that go nowhere; the editor socket is on.
     fn with_app(tag: &str, setting: &str, f: impl FnOnce(&mut App)) {
         crate::session::tests::with_temp_state_dir(&format!("editor-{tag}"), || {
             let null = || std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
@@ -523,6 +538,8 @@ mod tests {
             let tab = Tab { name: None, layout, panes: HashMap::from([(1, one), (2, two)]), isolation_new: None };
             app.spaces.push(Space { name: None, cwd: dir, tabs: vec![tab], active_tab: 0, isolation_new: None });
             app.next_id = 3;
+            app.editors.on = true;
+            app.editors.waiting.insert(2, Instant::now());
             f(&mut app);
         });
     }
@@ -538,6 +555,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let c = Channel::open(ours, wire, 1, 2, app.editors.tx.clone(), app.bell.clone()).unwrap();
         app.editors.channels.insert(2, c);
+        app.editors.waiting.remove(&2);
         theirs.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
         theirs
     }
@@ -599,16 +617,56 @@ mod tests {
     }
 
     #[test]
-    fn a_message_past_the_limits_closes_the_channel_with_the_did_not_connect_notice() {
+    fn a_message_past_the_limits_closes_the_channel_and_the_next_file_gets_a_new_pane() {
         with_app("broken", "nvim", |app| {
             let mut peer = fake_channel(app, Wire::Msgpack);
             peer.write_all(&[0x91; 64]).unwrap();
             tick_for(app, Duration::from_millis(200));
             assert!(!app.editors.channels.contains_key(&2), "closed");
-            assert_eq!(app.notice.as_deref(), Some("the editor nvim did not connect; files open in it only when it does"));
+            assert_eq!(app.notice, None, "no notice: its words are not decided yet");
             assert!(log().contains("pane 2: its editor's channel closed: a message nested over 8 deep"), "{}", log());
             let mut b = [0u8; 1];
             assert!(matches!(peer.read(&mut b), Ok(0)), "the other end sees it closed");
+            assert_eq!(app.editor_target(), None, "an editor nerd can no longer reach takes no file");
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), true), "{:?}", app.notice);
+        });
+    }
+
+    #[test]
+    fn an_answer_or_an_end_from_a_connection_that_was_replaced_is_passed_over() {
+        with_app("stale", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            assert_eq!(requests(&mut peer).len(), 1);
+            let conn = app.editors.channels[&2].conn();
+            app.editors.tx.send(Said::Reply { pane: 2, conn: conn + 1000, id: 1, result: Opened::ReadOnly }).unwrap();
+            app.editors.tx.send(Said::Gone { pane: 2, conn: conn + 1000, why: Some("x".into()) }).unwrap();
+            app.tick_editor();
+            assert_eq!(app.notice, None);
+            assert!(app.editors.channels.get(&2).is_some_and(|c| c.sent.is_some()), "still connected, the request still in flight");
+            app.editors.tx.send(Said::Reply { pane: 2, conn, id: 1, result: Opened::ReadOnly }).unwrap();
+            app.tick_editor();
+            assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "the same answer on its own connection");
+        });
+    }
+
+    #[test]
+    fn a_peer_started_after_its_connection_was_accepted_is_refused() {
+        with_app("reused", "vim", |app| {
+            let me = std::process::id() as i32;
+            app.tab_mut().unwrap().panes.get_mut(&2).unwrap().pty.child_pid = Some(me as u32);
+            let accepted = crate::msock::wall_micros();
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let h = Hello { stream: ours, pid: me, started: Some(accepted + 1), accepted, at: Instant::now(), _slot: Default::default() };
+            app.editors.tx.send(Said::Hello(h)).unwrap();
+            app.tick_editor();
+            assert_eq!((app.editors.refused, app.editors.channels.len()), (1, 0), "its pid was another process's at the accept");
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let h = Hello { stream: ours, pid: me, started: Some(accepted), accepted, at: Instant::now(), _slot: Default::default() };
+            app.editors.tx.send(Said::Hello(h)).unwrap();
+            app.tick_editor();
+            assert!(app.editors.channels.contains_key(&2), "started before: taken");
         });
     }
 
@@ -616,17 +674,17 @@ mod tests {
     fn an_editor_that_did_not_connect_within_two_seconds_gets_one_notice_and_its_file_when_it_does() {
         with_app("waiting", "vim -u NONE", |app| {
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
-            app.editors.waiting.insert(2, Instant::now());
+            assert_eq!(app.editors.wanted.get(&2), Some(&("/d/a.txt".to_string(), None)), "it waits for the editor");
             app.tick_editor();
             assert_eq!(app.notice, None, "not yet");
             app.editors.waiting.insert(2, ago(START));
-            app.editors.on = true;
             assert!(app.tick_editor());
             assert_eq!(app.notice.as_deref(), Some("the editor vim did not connect; files open in it only when it does"));
             assert!(log().contains("pane 2: its editor did not connect within 2 s"), "{}", log());
             app.notice = None;
             app.tick_editor();
             assert_eq!(app.notice, None, "once");
+            assert_eq!(app.editor_target(), None, "no longer waiting: the next file gets a new pane");
             let mut peer = fake_channel(app, Wire::Json);
             app.editor_send(2);
             assert_eq!(requests(&mut peer), [serde_json::json!(["call", "NerdOpen", ["/d/a.txt", 0], -1])], "the file waited for it");
@@ -634,25 +692,16 @@ mod tests {
     }
 
     #[test]
-    fn with_the_socket_off_an_editor_starts_without_the_bootstrap_and_its_notice_says_it_did_not_connect() {
+    fn with_the_socket_off_an_editor_starts_without_the_bootstrap_and_takes_no_later_file() {
         let long = PathBuf::from(format!("/private/tmp/{}.esock", "n".repeat(100)));
         assert!(crate::esock::bind(&long).is_err(), "a path of 104 bytes or more is refused");
         with_app("off", "vim", |app| {
-            assert!(!app.editors.on);
-            let t = app.tab_mut().unwrap();
-            t.panes.remove(&2);
-            t.layout.close(2);
+            app.editors.on = false;
+            assert_eq!(app.editor_target(), None, "an editor that cannot connect takes no file");
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
-            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "a new pane: {:?}", app.notice);
             assert!(!app.notice.as_deref().unwrap_or_default().contains("--cmd"), "no bootstrap");
-            app.notice = None;
-            let (editor, _out) = Pty::fake(2, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
-            let pane = Pane::new(2, Term::new(80, 24, 100), editor, PathBuf::from("/private/tmp"), editor_argv(&user_shell(), "vim", None, "/x", false));
-            app.tab_mut().unwrap().panes.insert(2, pane);
-            app.editors.waiting.insert(2, ago(START));
-            app.tick_editor();
-            assert_eq!(app.notice.as_deref(), Some("the editor vim did not connect; files open in it only when it does"));
-            assert!(log().contains("pane 2: its editor did not connect: the editor socket is off"), "{}", log());
+            assert!(app.editors.wanted.is_empty(), "nothing waits for an editor that cannot connect");
         });
     }
 
@@ -663,7 +712,7 @@ mod tests {
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, true);
             let (setting, _) = editor_setting("hx", "", found);
             assert!(kind_of(Some(&setting)).is_some(), "{setting}");
-            assert!(tried(app, &setting, Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            assert!(tried(app, &setting, Path::new("/d/a.txt"), true), "{:?}", app.notice);
             let notice = format!("the editor hx is not supported; using {}", base(&setting));
             app.tell_unsupported(Some(notice.clone()));
             assert_eq!(app.notice.as_deref(), Some(notice.as_str()));
@@ -681,7 +730,7 @@ mod tests {
             let me = std::process::id() as i32;
             let hello = |at: Instant| {
                 let (ours, theirs) = UnixStream::pair().unwrap();
-                (Hello { stream: ours, pid: me, started: None, accepted: crate::msock::wall_micros(), at }, theirs)
+                (Hello { stream: ours, pid: me, started: None, accepted: crate::msock::wall_micros(), at, _slot: Default::default() }, theirs)
             };
             let (h, _late) = hello(ago(START));
             app.editors.tx.send(Said::Hello(h)).unwrap();
@@ -701,7 +750,7 @@ mod tests {
     fn a_new_pane_is_opened_when_no_editor_takes_the_file_and_beside_another_account_nothing_starts() {
         with_app("new", "vim", |app| {
             app.run_action(Action::TreeEditNew, &MenuCtx::Tree(PathBuf::from("/d/a.txt")));
-            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), true), "{:?}", app.notice);
             app.open_in_editor(PathBuf::from("/d/a\x15b"), None, false);
             assert_eq!(app.notice.as_deref(), Some(CONTROL_NAME));
             assert!(app.editors.wanted.is_empty());
@@ -714,7 +763,7 @@ mod tests {
         with_app("other", "hx", |app| {
             assert_eq!(app.editor_target(), None, "an editor pane an older build started with helix");
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
-            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), true), "{:?}", app.notice);
         });
     }
 
@@ -768,14 +817,24 @@ mod tests {
         PathBuf::from(String::from_utf8_lossy(&template[..template.len() - 1]).into_owned())
     }
 
-    /// Kills its editors' process groups and removes its folder when dropped, so a failing run leaves nothing.
+    /// Kills its editors' process groups, and those of every process below them (nvim's server has a group of its
+    /// own), and removes its folder when dropped, so a failing run leaves nothing.
     struct Leaves(PathBuf, Vec<i32>);
+
+    /// `pid` and everything below it, each with its group.
+    fn kill_tree(pid: i32) {
+        for p in std::iter::once(pid).chain(crate::transport::descendants(pid, 64)) {
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(p), nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), nix::sys::signal::Signal::SIGKILL);
+        }
+    }
 
     impl Drop for Leaves {
         fn drop(&mut self) {
             for pid in &self.1 {
-                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(*pid), nix::sys::signal::Signal::SIGKILL);
+                kill_tree(*pid);
             }
+            std::thread::sleep(Duration::from_millis(100));
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -852,6 +911,9 @@ mod tests {
         let tab = Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None };
         app.spaces.push(Space { name: None, cwd: dir.to_path_buf(), tabs: vec![tab], active_tab: 0, isolation_new: None });
         app.next_id = 3;
+        if channel {
+            app.editors.waiting.insert(2, Instant::now());
+        }
         ed
     }
 
@@ -922,6 +984,13 @@ mod tests {
             assert!(exists_soon(&odd), "{name}: the name as written");
             assert!(!dir.join("hit").exists(), "{name}: the backticks ran nothing");
             assert_eq!(ed.probe(&dir, "winnr('$') . tabpagenr('$')"), "11", "{name}: the current window, no split, no tab page");
+            ed.keys(b":set wildignore=*.pyc,*/node_modules/*\r");
+            std::fs::create_dir(dir.join("node_modules")).unwrap();
+            open_and_wait(&mut app, &dir.join("x.pyc"));
+            assert_eq!(ed.probe(&dir, "fnamemodify(bufname('%'), ':t')"), "x.pyc", "{name}: a name 'wildignore' matches");
+            let module = dir.join("node_modules/m.js");
+            open_and_wait(&mut app, &module);
+            assert_eq!(ed.probe(&dir, "fnamemodify(bufname('%'), ':t') . argc() . argv(0)"), "m.js1notes.txt", "{name}: the argument list stays");
             ed.keys(b"ihello");
             let second = dir.join("second.txt");
             open_and_wait(&mut app, &second);
@@ -929,33 +998,48 @@ mod tests {
             assert_eq!(ed.probe(&dir, "len(filter(getbufinfo(), 'v:val.changed')) . fnamemodify(bufname('%'), ':t')"), "1second.txt", "{name}: from insert mode, the typed text kept unsaved");
             ed.keys(b":w\r");
             assert!(exists_soon(&second), "{name}");
-            assert_eq!(std::fs::read(&odd).unwrap(), b"", "{name}: the text typed into the other file stays in its buffer");
-            assert_eq!(ed.probe(&dir, "exists('#nerd#SwapExists')"), "0", "{name}: the handler went with the open");
+            assert!(!module.exists(), "{name}: the text typed into the other file stays in its buffer");
+            assert_eq!(ed.probe(&dir, "exists('#nerd_open_once#SwapExists')"), "0", "{name}: the handler went with the open");
 
             let mut holder = spawn(&exe, &["held.txt".to_string()], &dir, None, &mut leaves);
             holder.keys(b"ix");
             assert!(swap_of(&dir, "held.txt"), "{name}: the other editor's swap file");
             open_and_wait(&mut app, &dir.join("held.txt"));
             assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "{name}: held by another");
-            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd#SwapExists')"), "10", "{name}");
+            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd_open_once#SwapExists')"), "10", "{name}");
 
             let mut crashed = spawn(&exe, &["crash.txt".to_string()], &dir, None, &mut leaves);
-            crashed.keys(b"ix");
+            crashed.keys(b"ix\x1b:preserve\r");
             assert!(swap_of(&dir, "crash.txt"), "{name}: its swap file");
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(crashed.pid), nix::sys::signal::Signal::SIGKILL);
+            kill_tree(crashed.pid);
             let _ = crashed.child.wait();
             app.notice = None;
             open_and_wait(&mut app, &dir.join("crash.txt"));
             assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "{name}: a crash's swap file");
-            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd#SwapExists')"), "10", "{name}");
+            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd_open_once#SwapExists')"), "10", "{name}");
 
-            let locked = dir.join("locked.txt");
-            std::fs::write(&locked, "x").unwrap();
-            std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
-            open_and_wait(&mut app, &locked);
-            assert_eq!(ed.probe(&dir, "exists('#nerd#SwapExists')"), "0", "{name}: an open that fails leaves no handler");
+            ed.keys(b"\x1b:set winfixbuf\r");
+            open_and_wait(&mut app, &dir.join("fixed.txt"));
+            assert!(log().contains("pane 2: its editor could not open the file"), "{name}: E1513: {}", log());
+            assert_eq!(ed.probe(&dir, "exists('#nerd_open_once#SwapExists') . &winfixbuf"), "01", "{name}: an open that fails leaves no handler");
+            ed.keys(b":set nowinfixbuf\r");
+
+            // 'directory' without `//` names swap files by the file's name alone: another folder's same.txt is not this one.
+            let swaps = dir.join("sw");
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::create_dir(&swaps).unwrap();
+            let mut other = spawn(&exe, &["--cmd".to_string(), format!("set directory={}", swaps.display()), "sub/same.txt".to_string()], &dir, None, &mut leaves);
+            other.keys(b"ix");
+            assert!(swap_of(&swaps, "same.txt"), "{name}: the other folder's file's swap file");
+            ed.keys(format!(":set directory={}\r", swaps.display()).as_bytes());
+            app.notice = None;
+            open_and_wait(&mut app, &dir.join("same.txt"));
+            assert_eq!(app.notice, None, "{name}: a swap file of another file of that name");
+            assert_eq!(ed.probe(&dir, "&readonly . fnamemodify(bufname('%'), ':t')"), "0same.txt", "{name}");
             ed.keys(b":qa!\r");
-            holder.keys(b"\x1b:qa!\r");
+            for e in [&mut holder, &mut other] {
+                e.keys(b"\x1b:qa!\r");
+            }
         });
     }
 
