@@ -1080,6 +1080,7 @@ mod tests {
             ],
             active_tab: 0,
             isolation_new: Some(space_default.clone()),
+            files: Default::default(),
         });
         assert_eq!(app.isolation_for_new(0, Some(0), Some(1)), folder, "the pane split from");
         assert_eq!(app.isolation_for_new(0, Some(0), Some(99)), tab_default, "a pane that is gone: the tab's");
@@ -1097,7 +1098,7 @@ mod tests {
             let mut pane = Pane::new(1, crate::term::Term::new(80, 24, 100), pty, "/".into(), vec!["/bin/zsh".into()]);
             pane.isolation = Isolation { files: Files::Folder, network: Network::Providers(vec!["no-such-agent".into()]) };
             let tab = Tab { name: None, layout: crate::layout::Layout::new(1), panes: [(1, pane)].into(), isolation_new: None };
-            app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
             assert!(!app.restart_pane(1), "its shell is refused, never started unwrapped");
             let log = std::fs::read_to_string(crate::session::state_dir().join("daemon.log")).unwrap();
             assert!(log.contains("the shell would not start again: no-such-agent names no hosts"), "{log}");
@@ -1120,7 +1121,7 @@ mod tests {
             let mut layout = crate::layout::Layout::new(1);
             layout.split(crate::layout::Dir::Horizontal, 2);
             let tab = Tab { name: None, layout, panes: [(1, pane(1, &["pi/xyz"], Some("reader"))), (2, pane(2, &["pi/deepseek", "nobody"], None))].into(), isolation_new: None };
-            app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
             crate::session::save(&app.snapshot()).unwrap();
             let mut again = App::new(crate::config::Config::default());
             again.restore();

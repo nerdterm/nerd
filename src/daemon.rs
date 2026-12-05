@@ -351,7 +351,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             app.to_client.extend_from_slice(crate::proto::RELOAD_KEYS);
         }
         first = true;
-        let panes: usize = app.spaces.iter().flat_map(|s| s.tabs.iter()).map(|t| t.panes.len()).sum();
+        let panes = app.all_panes().count();
         info(&format!("handover: client {id} carried over, {panes} panes, graphics={}, {peer}", app.graphics));
         // A window of a build that switches becomes `nerd --resume` of this server again, so it runs the installed build too.
         if app.caps.connects && app.caps.switches && crate::client::can_switch() {
@@ -745,7 +745,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             }
         }
         if had_window && !sink.attached() {
-            let panes: usize = app.spaces.iter().flat_map(|s| s.tabs.iter()).map(|t| t.panes.len()).sum();
+            let panes = app.all_panes().count();
             info(&format!("no window now; {panes} panes keep running"));
             alone_since = Some(crate::clients::now());
         }
@@ -795,7 +795,7 @@ fn keep(untouched: &mut bool, id: &str, why: &str) {
 }
 
 fn keep_if_touched(untouched: &mut bool, app: &App, id: &str) {
-    let agent = app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values()).any(|p| p.agent.is_some());
+    let agent = app.all_panes().any(|p| p.agent.is_some());
     if crate::servers::touched(&app.snapshot(), agent) {
         keep(untouched, id, "something was done in it");
     }
@@ -822,7 +822,7 @@ fn discardable(untouched: &mut bool, app: &App, id: &str) -> bool {
         return kept("a window it opened is still on its way");
     }
     let Some(procs) = crate::detect::procs() else { return kept("the process table could not be read") };
-    for p in app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values()) {
+    for p in app.all_panes() {
         match p.pty.shell_pid() {
             None => return kept("a pane is still starting"),
             Some(shell) if !crate::detect::descendants(&procs, shell as i32).is_empty() => return kept("a program runs in a pane"),
@@ -840,7 +840,7 @@ fn discard(app: &mut App, id: &str) -> bool {
         return false;
     }
     if let Some(b) = crate::broker::handle() {
-        for p in app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.keys()) {
+        for p in app.all_panes().map(|p| &p.id) {
             b.kill(*p);
         }
     }
@@ -1324,7 +1324,7 @@ mod tests {
         use std::time::{Duration, Instant};
         crate::session::tests::with_temp_state_dir("rename-saved", || {
             let mut app = crate::app::App::new(crate::config::Config::default());
-            app.spaces.push(crate::app::Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(crate::app::Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
             let mut unsaved = false;
             // Generous bounds: the saver is a thread, and a loaded machine may be slow to run it.
             let within = |what: &str, done: &mut dyn FnMut() -> bool| {

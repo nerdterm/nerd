@@ -497,7 +497,7 @@ impl App {
         // programs that asked (mode 2031) hear that the theme turned, and ask again for its colours
         if was != self.theme_dark {
             let report = crate::term::theme_report(self.theme_dark);
-            for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+            for p in self.all_panes_mut() {
                 if p.term.theme_notify {
                     p.pty.reply(&report);
                 }
@@ -1144,6 +1144,7 @@ mod tests {
             ],
             active_tab: 0,
             isolation_new: None,
+            files: Default::default(),
         });
         app.screen = Rect::new(0, 0, 120, 40);
         app
@@ -1898,7 +1899,7 @@ mod tests {
         std::fs::remove_file(dir.join("a.ppm")).unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.caps.mux = true;
         app.toggle_tree();
@@ -2267,7 +2268,7 @@ mod tests {
         std::fs::write(dir.join("\u{1F469}\u{200D}\u{1F4BB}.txt"), "x").unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
         app.notice = Some("x\u{202E}y\u{200B}z".into());
@@ -2296,7 +2297,7 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "x").unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
         until(&mut app, "the file", |a| screen(a).contains("f.txt"));
@@ -2334,7 +2335,7 @@ mod tests {
         std::fs::write(dir.join("README.md"), "test\nchanged\n").unwrap();
         let mut app = App::new(Config::default());
         app.learn_repo(&dir);
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
         app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
@@ -2405,7 +2406,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "a").unwrap();
         let mut app = App::new(Config::default());
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.preview = crate::worker::Worker::spawn("failing", app.bell.clone(), |_: Vec<PreviewAsk>| -> Vec<PreviewFound> { panic!("boom") }, preview_failed);
         app.toggle_tree();
@@ -2424,7 +2425,7 @@ mod tests {
         }
         let dir = dir.canonicalize().unwrap();
         let mut app = App::new(Config::default());
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         (app, dir)
     }
@@ -2635,7 +2636,7 @@ mod tests {
         let mut app = App::new(Config::default());
         for _ in 0..2 {
             app.learn_repo(&dir);
-            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         }
         app.repos.get_mut(&dir).unwrap().branch = Some("main".into());
         app.perform(Pending::RemoveWorktree(0));
@@ -3180,8 +3181,8 @@ mod tests {
         let research = Tab { name: None, layout: Layout::new(3), panes: HashMap::from([(3, pane(&app, 3, Some("reader")))]), isolation_new: None };
         // A folder that is not there: Search walks nothing for these spaces, not the real `/`.
         let cwd = std::env::temp_dir().join("nerd-test-no-such-folder");
-        app.spaces.push(Space { name: Some("work".into()), cwd: cwd.clone(), tabs: vec![main, two], active_tab: 0, isolation_new: None });
-        app.spaces.push(Space { name: Some("research".into()), cwd, tabs: vec![research], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: Some("work".into()), cwd: cwd.clone(), tabs: vec![main, two], active_tab: 0, isolation_new: None, files: Default::default() });
+        app.spaces.push(Space { name: Some("research".into()), cwd, tabs: vec![research], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 5;
         // tall enough for the whole Messages window at its 80 columns
         app.screen = Rect::new(0, 0, 160, 40);
@@ -5107,7 +5108,7 @@ mod tests {
         std::fs::write(linked.join(".git"), "gitdir: x").unwrap();
         let mut app = App::new(Config::default());
         for (i, d) in [&plain, &main, &linked, &other].into_iter().enumerate() {
-            app.spaces.push(Space { name: None, cwd: d.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: d.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
             app.view.hits.sidebar_spaces.push((Rect::new(0, i as u16, 10, 1), i));
         }
         let menu = |app: &App, i| rows(app.space_menu(i, (1, 1)).unwrap());
@@ -5140,7 +5141,7 @@ mod tests {
     #[test]
     fn a_new_tab_from_the_space_menu_is_started_in_that_space() {
         let mut app = with_one_space();
-        app.spaces.push(Space { name: None, cwd: std::env::temp_dir(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: std::env::temp_dir(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.run_action(Action::NewTab, &MenuCtx::Space(1));
         // No broker in a unit test: the launch is tried and refused, and only the named space could have grown.
         assert!(app.notice.as_deref().is_some_and(|n| n.starts_with("failed to launch")), "{:?}", app.notice);
@@ -5908,6 +5909,106 @@ mod tests {
     }
 
     #[test]
+    fn a_block_editor_is_pumped_and_closes_with_its_editor_while_its_space_stays() {
+        let mut app = with_one_space();
+        let (shell, _shell_tx) = fed_pane(&app, 1, None);
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        for id in [5, 6] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].files.editors.add(pane);
+        }
+        let (pane, tx) = fed_pane(&app, 7, None);
+        app.spaces[0].files.editors.add(pane);
+        tx.send(b"block editor here".to_vec()).unwrap();
+        app.pump_pty(Duration::from_millis(50));
+        assert!(app.pane(7).unwrap().term.screen().live_contents().contains("block editor here"), "pumped like a tab pane");
+        assert_eq!(app.locate(7), Some(Place::Files(0)));
+        assert!(!app.tab_panes().any(|p| p.id == 7) && app.all_panes().any(|p| p.id == 7), "no one reaches it, nerd runs it");
+        app.exited((7, Some("code 0".into())));
+        drop(tx);
+        while app.pump_pty(Duration::from_millis(50)).1 {}
+        assert!(app.settle_exits_at(Instant::now() + Duration::from_secs(1)), "its exit closes it");
+        assert!(app.pane(7).is_none() && app.spaces.len() == 1 && app.spaces[0].tabs.len() == 2, "the space and its tabs stay");
+        let e = &app.spaces[0].files.editors;
+        assert_eq!(e.layout.as_ref().map(|l| l.pane_ids().len()), Some(2), "its place in the block goes");
+        for id in [5, 6] {
+            app.drop_pane(id, None);
+        }
+        assert!(app.spaces[0].files.editors.layout.is_none() && app.pane(1).is_some(), "the last editor leaves no layout; the shell stays");
+    }
+
+    #[test]
+    fn a_block_editor_gets_its_spawn_answer_and_a_failed_one_closes_it_alone() {
+        let mut app = with_one_space();
+        let (shell, _tx) = fed_pane(&app, 1, None);
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let pane = starting_pane(&app, 5, &["/bin/sh"]);
+        app.spaces[0].files.editors.add(pane);
+        assert!(app.spawn_wait().is_some(), "an Update waits for it too");
+        assert!(!app.spawned((5, Ok((None, master().0)))));
+        assert!(app.pane(5).is_some_and(|p| !p.pty.starting()), "attached");
+        let pane = starting_pane(&app, 6, &["/bin/sh"]);
+        app.spaces[0].files.editors.add(pane);
+        app.pane_mut(6).unwrap().pty.overdue();
+        assert!(app.tick_spawns());
+        assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only the failed one closed");
+        assert!(!app.restart_pane(5), "a block editor is never given a shell");
+    }
+
+    #[test]
+    fn a_restart_brings_no_block_editor_back() {
+        crate::session::tests::with_temp_state_dir("restore-block", || {
+            let mut app = with_one_space();
+            app.spaces[0].tabs.truncate(1);
+            let (shell, _tx) = fed_pane(&app, 1, None);
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            let (mut ed, _) = fed_pane(&app, 5, None);
+            ed.argv = editor::editor_argv(&user_shell(), "vim", None, "/x", true);
+            app.spaces[0].files.editors.add(ed);
+            app.spaces[0].files.editors.opened.insert(5, [PathBuf::from("/x")].into());
+            crate::session::save(&app.snapshot()).unwrap();
+            // No broker in a unit test: every pane a restore tries fails and is named, so the notice says which were tried.
+            let mut again = App::new(Config::default());
+            again.restore();
+            assert_eq!(again.notice.as_deref().map(|n| n.starts_with("1 pane not restored: ")), Some(true), "only the tab's shell: {:?}", again.notice);
+            let snap = crate::session::load().unwrap();
+            assert_eq!(snap.spaces[0].files.panes.len(), 1, "it is in the snapshot, for an Update");
+            let mut made = Vec::new();
+            let mut back = App::new(Config::default());
+            back.rebuild_tabs(&snap, false, |a, ps| {
+                made.push(ps.id);
+                Some(fed_pane(a, ps.id, None).0)
+            });
+            assert_eq!(made, [1], "no editor, and no shell in its place");
+            let e = &back.spaces[0].files.editors;
+            assert!(e.panes.is_empty() && e.layout.is_none() && e.opened.is_empty());
+        });
+    }
+
+    #[test]
+    fn closing_a_space_or_its_last_tab_counts_the_block_editors_it_takes() {
+        let mut app = with_one_space();
+        for id in [1, 2] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].tabs[id - 1].panes.insert(id, pane);
+        }
+        for id in [5, 6] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].files.editors.add(pane);
+        }
+        let body = |app: &mut App, what: Pending| match app.confirm_overlay(what) {
+            Overlay::Confirm(c, _) => c.body.clone(),
+            _ => panic!("a close that does not ask"),
+        };
+        assert!(body(&mut app, Pending::CloseSpace(0)).starts_with("4 panes will close"), "two tab panes and two editors");
+        assert!(body(&mut app, Pending::RemoveWorktree(0)).contains("4 panes will close"));
+        assert!(body(&mut app, Pending::CloseTab(0)).starts_with("1 pane will close"), "the space keeps its block while a tab is left");
+        app.close_tab(0, 1);
+        assert!(body(&mut app, Pending::CloseTab(0)).starts_with("3 panes will close"), "its last tab takes the block with it");
+        assert!(matches!(app.stop_overlay(), Overlay::Confirm(c, _) if c.body.starts_with("3 panes close")), "stopping the server counts them too");
+    }
+
+    #[test]
     fn each_chunk_is_answered_from_where_it_left_the_cursor() {
         use std::io::Read;
         let mut app = with_one_space();
@@ -6062,7 +6163,7 @@ mod tests {
     fn a_failed_last_pane_does_not_detach_and_a_fresh_space_is_tried_once() {
         let mut app = App::new(Config::default());
         let pane = starting_pane(&app, 1, &["/bin/sh"]);
-        app.spaces.push(Space { name: None, cwd: PathBuf::from("/nonexistent"), tabs: vec![Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: PathBuf::from("/nonexistent"), tabs: vec![Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 2;
         app.spawned((1, Err("no such directory".into())));
         assert!(app.quit.is_none(), "the client stays");
@@ -6070,7 +6171,7 @@ mod tests {
         assert_eq!((app.fresh, app.next_id), (Some(2), 3), "one fresh space was tried");
         assert!(app.spaces.is_empty());
         let pane = starting_pane(&app, 2, &["/bin/sh"]);
-        app.spaces.push(Space { name: None, cwd: PathBuf::from("/"), tabs: vec![Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: PathBuf::from("/"), tabs: vec![Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None, files: Default::default() });
         app.spawned((2, Err("again".into())));
         assert_eq!(app.next_id, 3, "the fresh space failing is not tried again");
         assert!(app.quit.is_none());

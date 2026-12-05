@@ -58,7 +58,7 @@ impl App {
             return false;
         }
         let (mut restored, mut failed) = (0usize, Vec::new());
-        self.rebuild_tabs(&snap, |app, ps| {
+        self.rebuild_tabs(&snap, false, |app, ps| {
             let launch = restore_launch(ps);
             // Whatever the pane was running, its own process is the shell again.
             let argv = shell_argv();
@@ -107,7 +107,7 @@ impl App {
         let trace = self.trace;
         let theme = self.theme;
         let deadline = Some(Instant::now() + DRAIN_BUDGET);
-        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
             // Only what is queued now: a pane that keeps printing must not hold the Update.
             p.drain(deadline, trace, &theme);
             let fd = p.pty.export_fd()?;
@@ -136,7 +136,7 @@ impl App {
     pub fn adopt(&mut self, h: &crate::session::Handover) -> bool {
         self.next_id = self.next_id.max(h.next_id);
         self.clients = crate::clients::carry(h.clients.clone(), h.client.map(|c| c.0), crate::clients::now());
-        self.rebuild_tabs(&h.snapshot, |app, ps| {
+        self.rebuild_tabs(&h.snapshot, true, |app, ps| {
             let ph = h.panes.iter().find(|p| p.id == ps.id)?;
             let mut pty = Pty::adopt(ps.id, ph.fd, ph.pid, ph.cols, ph.rows, app.bell.clone()).ok()?;
             pty.wrapped = ph.wrapped;
@@ -162,7 +162,8 @@ impl App {
     }
 
     /// Spaces and tabs from a snapshot, with panes from `make`; a pane it cannot make is left out.
-    pub(super) fn rebuild_tabs(&mut self, snap: &WorkspaceSnapshot, mut make: impl FnMut(&mut Self, &PaneSnapshot) -> Option<Pane>) {
+    /// `editors`: the block's editors are made too (an Update); a restart brings none back.
+    pub(super) fn rebuild_tabs(&mut self, snap: &WorkspaceSnapshot, editors: bool, mut make: impl FnMut(&mut Self, &PaneSnapshot) -> Option<Pane>) {
         for ss in &snap.spaces {
             let mut tabs = Vec::new();
             for ts in &ss.tabs {
@@ -175,26 +176,32 @@ impl App {
                 if panes.is_empty() {
                     continue;
                 }
-                let mut layout = crate::layout::Layout::from_snapshot(&ts.layout)
-                    .unwrap_or_else(|| Layout::new(*panes.keys().next().unwrap()));
-                // Panes that failed to start are dropped from the layout: a hole there
-                // would let focus land on a dead id and swallow input.
-                for id in layout.pane_ids() {
-                    if !panes.contains_key(&id) {
-                        layout.close(id);
-                    }
-                }
-                if panes.contains_key(&ts.focused) {
-                    layout.focus(ts.focused);
-                }
+                let layout = rebuilt_layout(Some(&ts.layout), &panes, ts.focused);
                 tabs.push(Tab { name: ts.name.clone(), layout, panes, isolation_new: ts.isolation_new.clone() });
             }
             if tabs.is_empty() {
                 continue;
             }
+            let mut files = Files::default();
+            for ps in ss.files.panes.iter().filter(|_| editors) {
+                let Some(pane) = make(self, ps) else { continue };
+                self.next_id = self.next_id.max(ps.id + 1);
+                // The block holds only editors nerd started: anything else handed over is ended, never kept as a shell.
+                if !super::editor::started_editor(&pane.argv) {
+                    crate::log::warn(&format!("pane {}: not an editor, so not kept in the file block", ps.id));
+                    continue;
+                }
+                files.editors.panes.insert(ps.id, pane);
+            }
+            let e = &mut files.editors;
+            if !e.panes.is_empty() {
+                e.layout = Some(rebuilt_layout(ss.files.layout.as_ref(), &e.panes, ss.files.focused));
+                e.opened = ss.files.opened.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect();
+                crate::log::info(&format!("block editor carried over: {}", e.panes.len()));
+            }
             let active_tab = ss.active_tab.min(tabs.len() - 1);
             self.learn_repo(&ss.cwd);
-            self.spaces.push(Space { name: ss.name.clone(), cwd: ss.cwd.clone(), tabs, active_tab, isolation_new: ss.isolation_new.clone() });
+            self.spaces.push(Space { name: ss.name.clone(), cwd: ss.cwd.clone(), tabs, active_tab, isolation_new: ss.isolation_new.clone(), files });
         }
         self.active = snap.active_space.min(self.spaces.len().saturating_sub(1));
     }
@@ -211,7 +218,7 @@ impl App {
         let trace = self.trace;
         let theme = self.theme;
         let deadline = Some(Instant::now() + DRAIN_BUDGET);
-        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
             p.drain(deadline, trace, &theme);
             let text = p.term.text(SCREEN_TEXT_LIMIT);
             if let Err(e) = crate::paths::write_private(&crate::session::screen_path(p.id), "tmp", &text) {
@@ -238,7 +245,7 @@ impl App {
         let deadline = Some(start + budget);
         loop {
             let mut more = false;
-            for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+            for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
                 let (parsed, left) = p.pump(QUANTUM, deadline, trace, &theme);
                 changed |= parsed;
                 more |= left;
@@ -251,7 +258,7 @@ impl App {
 
     /// The broker's answer to a spawn goes to the pane or the `open` helper waiting on that id; true when nobody waited and the process was sent away.
     pub fn spawned(&mut self, (id, got): crate::broker::Spawned) -> bool {
-        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
             p.pty.heard();
         }
         if let Some(pty) = self.opening.as_mut().and_then(|o| o.pty.as_mut()) {
@@ -286,10 +293,7 @@ impl App {
         let (now, gone) = (Instant::now(), crate::broker::gone());
         let why = if gone { "the broker is gone" } else { "the broker did not answer" };
         let late: Vec<PaneId> = self
-            .spaces
-            .iter()
-            .flat_map(|s| s.tabs.iter())
-            .flat_map(|t| t.panes.values())
+            .all_panes()
             .filter(|p| p.pty.until().is_some_and(|u| gone || now >= u))
             .map(|p| p.id)
             .collect();
@@ -305,7 +309,7 @@ impl App {
 
     /// The latest a spawn still in flight may be answered by; None when nothing waits.
     pub fn spawn_wait(&self) -> Option<Instant> {
-        let panes = self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values()).map(|p| &p.pty);
+        let panes = self.all_panes().map(|p| &p.pty);
         panes.chain(self.opening.as_ref().and_then(|o| o.pty.as_ref())).filter_map(|p| p.until()).max()
     }
 
@@ -313,7 +317,7 @@ impl App {
     /// A failure never detaches the client: the last space gone, one fresh space is tried, as an attach to nothing does.
     fn spawn_failed(&mut self, id: PaneId, why: &str) {
         let what = self.pane(id).map(|p| p.argv.join(" ")).unwrap_or_default();
-        let cwd = self.locate(id).map(|(si, _)| self.spaces[si].cwd.clone());
+        let cwd = self.locate(id).map(|at| self.spaces[at.space()].cwd.clone());
         let program = self.pane(id).map(|p| program_only(&p.argv)).unwrap_or_default();
         crate::log::error(&format!("pane {id}: failed to launch {program}: {why}"));
         self.notice = Some(format!("failed to launch {what}: {why}"));
@@ -393,7 +397,7 @@ impl App {
             return;
         }
         self.probed_at = Instant::now();
-        let panes = self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values());
+        let panes = self.spaces.iter().flat_map(Space::all_panes);
         self.probe.ask(panes.map(|p| ProbeAsk { id: p.id, pid: p.pty.shell_pid().map(|c| c as i32), agent: p.agent.clone(), key: p.activity_key }).collect());
         if let Some(run) = &self.run
             && let Some((_, session)) = self.pane(run.pane).and_then(|p| p.agent_session.as_ref()).filter(|(a, _)| a == "claude")
@@ -473,6 +477,12 @@ impl App {
                         seen.push((p.id, p.term.shown(), is_focused));
                     }
                 }
+            }
+            // The block's editors keep their screens' state; plugins and notices are told of tab panes only.
+            for p in sp.files.editors.panes.values_mut() {
+                p.term.release_stale(now);
+                stalled |= std::mem::take(&mut p.pty.stalled);
+                changed |= p.term.tick_state();
             }
         }
         // the sidebar counts how long agents wait: once a second a frame, while any does
@@ -986,6 +996,22 @@ impl App {
         }
         changed
     }
+}
+
+/// The saved layout over the panes that were made; `panes` is not empty.
+fn rebuilt_layout(saved: Option<&crate::layout::Snapshot>, panes: &HashMap<PaneId, Pane>, focused: PaneId) -> Layout {
+    let mut layout = saved.and_then(Layout::from_snapshot).unwrap_or_else(|| Layout::new(*panes.keys().next().unwrap()));
+    // Panes that failed to start are dropped from the layout: a hole there
+    // would let focus land on a dead id and swallow input.
+    for id in layout.pane_ids() {
+        if !panes.contains_key(&id) {
+            layout.close(id);
+        }
+    }
+    if panes.contains_key(&focused) {
+        layout.focus(focused);
+    }
+    layout
 }
 
 /// A pane as the probe worker needs to know it.

@@ -3,7 +3,7 @@ use super::*;
 impl App {
     /// A subagent's run opens in its agent's pane, which takes the focus, as a click on its row gives it.
     pub(super) fn open_run(&mut self, pane: PaneId, id: String) {
-        if let Some((si, ti)) = self.locate(pane) {
+        if let Some((si, ti)) = self.locate(pane).and_then(Place::tab) {
             self.go_to(si, ti, pane);
             self.run = Some(crate::run::Run::new(pane, id));
             self.view.run = Default::default();
@@ -277,10 +277,14 @@ impl App {
     }
 
     fn panes_affected(&self, what: &Pending) -> usize {
-        let of_space = |sp: &Space| sp.tabs.iter().map(|t| t.panes.len()).sum::<usize>();
+        // The block's editors close with their space: its last tab takes them too.
+        let of_space = |sp: &Space| sp.all_panes().count();
         match what {
             Pending::ClosePane => 1,
-            Pending::CloseTab(i) => self.space().and_then(|sp| sp.tabs.get(*i)).map(|t| t.panes.len()).unwrap_or(0),
+            Pending::CloseTab(i) => self
+                .space()
+                .and_then(|sp| Some(sp.tabs.get(*i)?.panes.len() + if sp.tabs.len() == 1 { sp.files.editors.panes.len() } else { 0 }))
+                .unwrap_or(0),
             Pending::CloseSpace(i) | Pending::RemoveWorktree(i) => self.spaces.get(*i).map(of_space).unwrap_or(0),
             Pending::DeletePath(_) => 0,
             // Detach never reaches here: its dialog is built on its own.
@@ -342,7 +346,7 @@ impl App {
     /// The way back names the server's own Mac: a window from another one would otherwise read it as its own.
     pub(super) fn stop_overlay(&mut self) -> Overlay {
         self.dirty = true;
-        let panes: usize = self.spaces.iter().flat_map(|s| &s.tabs).map(|t| t.panes.len()).sum();
+        let panes = self.all_panes().count();
         let id = crate::session::instance_name();
         let back = if id.is_empty() { "nerd".to_string() } else { format!("nerd --resume {}", crate::session::instance_label(&id)) };
         let host = nix::unistd::gethostname().ok().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1010,7 +1014,7 @@ impl App {
     }
 
     fn space_panes(&self, i: usize) -> Option<usize> {
-        self.spaces.get(i).map(|sp| sp.tabs.iter().map(|t| t.panes.len()).sum())
+        self.spaces.get(i).map(|sp| sp.all_panes().count())
     }
 
     /// A space of one pane: the sidebar folds that pane into the space's row, which then names it.
@@ -1078,7 +1082,10 @@ impl App {
     pub fn pane_menu(&self, id: PaneId, at: (u16, u16)) -> Overlay {
         use crate::menu::{Item, Menu};
         // The pane's own tab, not the active one: a sidebar row can name a pane in another space/tab.
-        let layout = self.locate(id).map(|(si, ti)| &self.spaces[si].tabs[ti].layout);
+        let layout = self.locate(id).and_then(|at| match at {
+            Place::Tab(si, ti) => Some(&self.spaces[si].tabs[ti].layout),
+            Place::Files(si) => self.spaces[si].files.editors.layout.as_ref(),
+        });
         let split = layout.is_some_and(|l| l.pane_count() > 1);
         let zoomed = layout.is_some_and(|l| l.is_zoomed());
         let pane = self.pane(id);

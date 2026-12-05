@@ -67,6 +67,28 @@ pub struct SpaceSnapshot {
     pub active_tab: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_new: Option<crate::policy::Isolation>,
+    #[serde(default, skip_serializing_if = "FilesSnapshot::is_empty")]
+    pub files: FilesSnapshot,
+}
+
+/// A space's file block: its editors cross an Update; a restart brings none of them back.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FilesSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Snapshot>,
+    #[serde(default)]
+    pub focused: PaneId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<PaneSnapshot>,
+    /// The files each editor was asked to open, by pane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub opened: std::collections::BTreeMap<PaneId, Vec<PathBuf>>,
+}
+
+impl FilesSnapshot {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One pane crossing exec: its master fd stays open, the screen replays from a dump.
@@ -714,6 +736,7 @@ pub(crate) mod tests {
                     focused: 0,
                     isolation_new: None,
                 }],
+                files: Default::default(),
             }],
             active_space: 0,
         }
@@ -750,7 +773,7 @@ pub(crate) mod tests {
                 active_space: 0,
                 spaces: cwds
                     .iter()
-                    .map(|cwd| SpaceSnapshot { name: None, cwd: cwd.to_path_buf(), tabs: Vec::new(), active_tab: 0, isolation_new: None })
+                    .map(|cwd| SpaceSnapshot { name: None, cwd: cwd.to_path_buf(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() })
                     .collect(),
             };
             let write = |dir: &Path, snap: &WorkspaceSnapshot| {
@@ -995,7 +1018,7 @@ pub(crate) mod tests {
         };
         let layout = Snapshot::Split { dir: Dir::Horizontal, ratio: 0.5, first: Box::new(Snapshot::Pane(1)), second: Box::new(Snapshot::Pane(2)) };
         let tab = TabSnapshot { name: Some("main".into()), layout, panes: vec![pane(1, &["/bin/zsh"], None), pane(2, &["claude"], Some("0b5e7c3a-1d2f-4e6a-9b8c-7d6e5f4a3b2c"))], focused: 2, isolation_new: None };
-        let space = SpaceSnapshot { name: Some("proj".into()), cwd: "/Users/me/proj".into(), tabs: vec![tab], active_tab: 0, isolation_new: None };
+        let space = SpaceSnapshot { name: Some("proj".into()), cwd: "/Users/me/proj".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() };
         WorkspaceSnapshot { version: 2, spaces: vec![space], active_space: 0 }
     }
 

@@ -675,7 +675,7 @@ impl App {
             return POINTER.into();
         }
         if let Some(p) = h.panes.iter().find(|p| hit(&p.inner)) {
-            let asked = self.tab().and_then(|t| t.panes.get(&p.id)).and_then(|p| p.term.pointer.clone());
+            let asked = self.shown_pane(p.id).and_then(|p| p.term.pointer.clone());
             return asked.unwrap_or_else(|| TEXT.into());
         }
         DEFAULT.into()
@@ -819,7 +819,7 @@ impl App {
             }
             // Sidebar rows name panes in any space and tab, not just the open one.
             Action::FocusPane(id) => {
-                if let Some((si, ti)) = self.locate(id) {
+                if let Some((si, ti)) = self.locate(id).and_then(Place::tab) {
                     self.go_to(si, ti, id);
                 }
             }
@@ -892,7 +892,7 @@ impl App {
                 self.dirty = true;
             }
             Action::Scroll { id, lines } => {
-                if let Some(p) = self.tab_mut().and_then(|t| t.panes.get_mut(&id))
+                if let Some(p) = self.shown_pane_mut(id)
                     && p.term.scroll_by(lines) {
                         self.dirty = true;
                     }
@@ -906,7 +906,7 @@ impl App {
                 } else if matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)) && press != Some(id) {
                     return;
                 }
-                if let Some(p) = self.tab_mut().and_then(|t| t.panes.get_mut(&id)) {
+                if let Some(p) = self.shown_pane_mut(id) {
                     p.pty.write(&bytes);
                 }
             }
@@ -925,10 +925,7 @@ impl App {
             }
             Action::SelectWord { id, row, col } => {
                 self.focus_pane(id);
-                let word = self
-                    .tab()
-                    .and_then(|t| t.panes.get(&id))
-                    .and_then(|p| crate::select::word_at(p.term.screen(), row, col));
+                let word = self.shown_pane(id).and_then(|p| crate::select::word_at(p.term.screen(), row, col));
                 if let Some((start, end)) = word {
                     let sel = crate::select::Selection { pane: id, start, end };
                     self.copy_selection(&sel);
@@ -942,10 +939,7 @@ impl App {
             }
             // A drag after a double-click grows whole words from the anchor.
             Action::SelectExtendWord { id, row, col } => {
-                let word = self
-                    .tab()
-                    .and_then(|t| t.panes.get(&id))
-                    .and_then(|p| crate::select::word_at(p.term.screen(), row, col));
+                let word = self.shown_pane(id).and_then(|p| crate::select::word_at(p.term.screen(), row, col));
                 if let (Some((ws, we)), Some((a_s, a_e))) = (word, self.word_anchor)
                     && let Some(sel) = self.selection.as_mut().filter(|s| s.pane == id) {
                         sel.start = a_s.min(ws);
@@ -955,10 +949,7 @@ impl App {
             }
             Action::SelectLine { id, row } => {
                 self.focus_pane(id);
-                let line = self
-                    .tab()
-                    .and_then(|t| t.panes.get(&id))
-                    .map(|p| crate::select::line_at(p.term.screen(), row));
+                let line = self.shown_pane(id).map(|p| crate::select::line_at(p.term.screen(), row));
                 if let Some((start, end)) = line {
                     let sel = crate::select::Selection { pane: id, start, end };
                     self.copy_selection(&sel);
@@ -970,10 +961,7 @@ impl App {
             }
             // Ctrl+click: a link or path under the cursor opens in the system; nothing found behaves like a plain click.
             Action::OpenLink { id, row, col } => {
-                let found = self
-                    .tab()
-                    .and_then(|t| t.panes.get(&id))
-                    .and_then(|p| crate::links::link_at(p.term.screen(), row, col).map(|l| (l, p.cwd.clone())));
+                let found = self.shown_pane(id).and_then(|p| crate::links::link_at(p.term.screen(), row, col).map(|l| (l, p.cwd.clone())));
                 match found {
                     Some((link, cwd)) => match crate::links::open(&link, &cwd) {
                         Ok(()) => self.toast = Some("opened".to_string()),
@@ -991,7 +979,7 @@ impl App {
             Action::SelectExtendLine { id, row } => {
                 let Some(anchor) = self.line_anchor else { return };
                 let (lo, hi) = (anchor.min(row), anchor.max(row));
-                let end = self.tab().and_then(|t| t.panes.get(&id)).map(|p| crate::select::line_at(p.term.screen(), hi).1);
+                let end = self.shown_pane(id).map(|p| crate::select::line_at(p.term.screen(), hi).1);
                 if let (Some(end), Some(sel)) = (end, self.selection.as_mut().filter(|s| s.pane == id)) {
                     sel.start = (lo, 0);
                     sel.end = end;

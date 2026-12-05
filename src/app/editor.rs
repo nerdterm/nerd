@@ -327,7 +327,7 @@ impl App {
         }
         let mut starting = false;
         let mut found = None;
-        for p in self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values()) {
+        for p in self.spaces.iter().flat_map(Space::all_panes) {
             let Some(kind) = editor_kind(&p.argv) else { continue };
             if self.editors.channels.contains_key(&p.id) {
                 continue;
@@ -536,7 +536,7 @@ mod tests {
             layout.split(Dir::Horizontal, 2);
             layout.focus(1);
             let tab = Tab { name: None, layout, panes: HashMap::from([(1, one), (2, two)]), isolation_new: None };
-            app.spaces.push(Space { name: None, cwd: dir, tabs: vec![tab], active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: dir, tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
             app.next_id = 3;
             app.editors.on = true;
             app.editors.waiting.insert(2, Instant::now());
@@ -909,7 +909,7 @@ mod tests {
         ed._out = Some(out);
         let pane = Pane::new(2, Term::new(120, 30, 100), pty, dir.to_path_buf(), argv);
         let tab = Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.to_path_buf(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.to_path_buf(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 3;
         if channel {
             app.editors.waiting.insert(2, Instant::now());
@@ -1131,6 +1131,67 @@ mod tests {
             ed.keys(b"\x1b:w\r");
             assert!(exists_soon(&after), "{name}: the open reached the editor through the adopted channel");
             ed.keys(b":qa!\r");
+        });
+    }
+
+    /// A pane whose terminal is one end of a socket pair: a real descriptor an Update can hand on. The other end comes back.
+    fn socket_pane(id: PaneId, argv: Vec<String>) -> (Pane, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (pty, _) = Pty::fake(id, std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+        (Pane::new(id, Term::new(80, 24, 100), pty, PathBuf::from("/private/tmp"), argv), theirs)
+    }
+
+    #[test]
+    fn a_block_editor_crosses_an_update_with_its_channel_and_a_shell_never_lands_in_the_block() {
+        crate::session::tests::with_temp_state_dir("block-update", || {
+            let mut old = App::new(Config::default());
+            let (shell, _t1) = socket_pane(1, shell_argv());
+            let (ed, _t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
+            // Nothing nerd does puts a shell in the block; a handover that names one must not bring it in.
+            let (stray, _t3) = socket_pane(3, shell_argv());
+            let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None };
+            old.spaces.push(Space { name: None, cwd: "/private/tmp".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
+            let e = &mut old.spaces[0].files.editors;
+            e.add(ed);
+            e.add(stray);
+            e.layout.as_mut().unwrap().focus(2);
+            e.opened.insert(2, [PathBuf::from("/x"), PathBuf::from("/y")].into());
+            let (ours, _editor) = UnixStream::pair().unwrap();
+            old.editors.channels.insert(2, Channel::open(ours, Wire::Json, 5, 2, old.editors.tx.clone(), old.bell.clone()).unwrap());
+            let panes = old.handover_panes().unwrap();
+            let ph = panes.iter().find(|p| p.id == 2).expect("the block editor is handed over").clone();
+            assert!(ph.channel.is_some() && ph.channel_next == 5, "{ph:?}");
+            let snapshot = old.snapshot();
+            assert_eq!(snapshot.spaces[0].files.panes.len(), 2);
+            // What exec does to this build: nothing of it closes the descriptors handed over.
+            old.editors.channels.clear();
+            std::mem::forget(old);
+            let h = crate::session::Handover {
+                snapshot: serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap(),
+                panes,
+                broker_fd: -1,
+                broker_pid: 0,
+                broker_protocol: 0,
+                listener_fd: -1,
+                client: None,
+                caps: Default::default(),
+                clients: Vec::new(),
+                next_id: 4,
+                from: String::new(),
+            };
+            let mut new = App::new(Config::default());
+            assert!(new.adopt(&h));
+            let e = &new.spaces[0].files.editors;
+            assert_eq!(e.panes.keys().copied().collect::<Vec<_>>(), [2], "the editor came back, the shell did not");
+            assert_eq!(e.layout.as_ref().map(|l| (l.pane_ids(), l.focused())), Some((vec![2], 2)));
+            assert_eq!(e.opened.get(&2).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec![PathBuf::from("/x"), PathBuf::from("/y")]), "what it opened came along");
+            assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(5), "its channel and next id came with it");
+            assert!(new.pane(1).is_some() && new.pane(3).is_none());
+            assert!(new.all_panes().filter(|p| new.locate(p.id) == Some(Place::Files(0))).all(|p| started_editor(&p.argv)), "no shell in the block");
+            let again = new.handover_panes().unwrap();
+            assert!(again.iter().any(|p| p.id == 2 && p.channel.is_some()), "and it is handed on at the next Update");
+            new.handover_failed();
+            assert!(log().contains("block editor carried over: 1"), "{}", log());
         });
     }
 

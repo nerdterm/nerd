@@ -817,7 +817,7 @@ mod tests {
         layout.split(crate::layout::Dir::Horizontal, 2);
         layout.split(crate::layout::Dir::Horizontal, 3);
         let tab = Tab { name: None, layout, panes: std::collections::HashMap::from([(1, one), (2, two), (3, rev)]), isolation_new: None };
-        app.spaces.push(Space { name: Some("nerd".into()), cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: Some("nerd".into()), cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         let (waiting, _, _) = super::sidebar_data(&app);
         let rows: Vec<(usize, &str)> = waiting.iter().map(|w| (w.pane, w.name.as_str())).collect();
         assert_eq!(rows, [(1, "claude 1"), (2, "claude 2"), (3, "rev")]);

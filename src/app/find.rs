@@ -158,7 +158,7 @@ impl App {
         };
         match t {
             Target::Pane(id) | Target::Line(id, ..) => {
-                let Some((si, ti)) = self.locate(id) else { return gone(self, f) };
+                let Some((si, ti)) = self.locate(id).and_then(Place::tab) else { return gone(self, f) };
                 self.go_to(si, ti, id);
                 if let Target::Line(_, row, q, line) = t {
                     let mut s = crate::search::Search::new();
@@ -180,7 +180,7 @@ impl App {
                 let ctx = match ctx {
                     Ctx::Global => MenuCtx::Global,
                     Ctx::Space(id) | Ctx::Tab(id) | Ctx::Pane(id) => {
-                        let Some((si, ti)) = self.locate(id) else { return gone(self, f) };
+                        let Some((si, ti)) = self.locate(id).and_then(Place::tab) else { return gone(self, f) };
                         match ctx {
                             Ctx::Space(_) => MenuCtx::Space(si),
                             // A tab's commands act on the space shown, as its menu does.

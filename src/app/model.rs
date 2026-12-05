@@ -224,9 +224,88 @@ pub struct Space {
     pub active_tab: usize,
     /// The isolation a new pane here starts with; None: everything open.
     pub isolation_new: Option<crate::policy::Isolation>,
+    /// The file tree and the editors beside it: this space's own, shown only while it is the active one.
+    pub files: Files,
+}
+
+/// A space's file block: the editor panes nerd opened beside its tree.
+#[derive(Default)]
+pub struct Files {
+    pub editors: BlockEditors,
+}
+
+/// The block's editor panes: never a shell, never a message recipient, never in the sidebar or Search.
+#[derive(Default)]
+pub struct BlockEditors {
+    /// None while the block holds no editor: a layout cannot be empty.
+    pub layout: Option<Layout>,
+    pub panes: HashMap<PaneId, Pane>,
+    /// The files each editor was asked to open.
+    pub opened: HashMap<PaneId, std::collections::BTreeSet<PathBuf>>,
+}
+
+impl BlockEditors {
+    /// A pane under the block's focused one, taking the focus.
+    #[cfg(test)]
+    pub(super) fn add(&mut self, pane: Pane) {
+        match self.layout.as_mut() {
+            Some(l) => l.split(Dir::Vertical, pane.id),
+            None => self.layout = Some(Layout::new(pane.id)),
+        }
+        self.panes.insert(pane.id, pane);
+    }
+
+    /// Takes a pane out of the block; the last one leaves no layout.
+    pub(super) fn remove(&mut self, id: PaneId) -> Option<Pane> {
+        let pane = self.panes.remove(&id)?;
+        self.opened.remove(&id);
+        if let Some(l) = self.layout.as_mut().filter(|l| l.pane_count() > 1) {
+            l.close(id);
+        } else {
+            self.layout = None;
+        }
+        Some(pane)
+    }
+}
+
+/// Where a pane lives: a tab of a space, or that space's file block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Tab(usize, usize),
+    Files(usize),
+}
+
+impl Place {
+    /// The space and tab of a pane in a tab; None for a block editor.
+    pub fn tab(self) -> Option<(usize, usize)> {
+        match self {
+            Place::Tab(si, ti) => Some((si, ti)),
+            Place::Files(_) => None,
+        }
+    }
+
+    pub fn space(self) -> usize {
+        match self {
+            Place::Tab(si, _) | Place::Files(si) => si,
+        }
+    }
 }
 
 impl Space {
+    /// The panes in this space's tabs: the ones mail, `nerd agents`, the sidebar and Search may reach.
+    pub fn tab_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.tabs.iter().flat_map(|t| t.panes.values())
+    }
+
+    /// Every pane of the space, the block's editors included: for nerd's own lifecycle, never for who may reach a pane.
+    pub fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.tab_panes().chain(self.files.editors.panes.values())
+    }
+
+    pub fn all_panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        self.tabs.iter_mut().flat_map(|t| t.panes.values_mut()).chain(self.files.editors.panes.values_mut())
+    }
+
     pub fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| {
             self.cwd
@@ -262,16 +341,43 @@ impl App {
         self.space_mut()?.tab_mut()
     }
 
+    /// Every pane nerd runs, the block editors included: only for the app's own lifecycle (pump, spawn answers,
+    /// probes, states, exits, handover, dumps, theme), never for who may reach a pane.
+    pub fn all_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.spaces.iter().flat_map(Space::all_panes)
+    }
+
+    pub fn all_panes_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        self.spaces.iter_mut().flat_map(Space::all_panes_mut)
+    }
+
+    /// The panes in tabs: the only ones mail, `nerd agents`, the sidebar, Search and plugins may reach.
+    pub fn tab_panes(&self) -> impl Iterator<Item = &Pane> {
+        self.spaces.iter().flat_map(Space::tab_panes)
+    }
+
+    /// A pane the screen shows: in the active tab, or an editor in the active space's block. The mouse acts only on these.
+    pub(super) fn shown_pane(&self, id: PaneId) -> Option<&Pane> {
+        let sp = self.space()?;
+        sp.tab().and_then(|t| t.panes.get(&id)).or_else(|| sp.files.editors.panes.get(&id))
+    }
+
+    pub(super) fn shown_pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        let Space { tabs, active_tab, files, .. } = self.spaces.get_mut(self.active)?;
+        tabs.get_mut(*active_tab).and_then(|t| t.panes.get_mut(&id)).or_else(|| files.editors.panes.get_mut(&id))
+    }
+
+    /// A pane by id wherever it lives, the block included; who may reach it is the caller's to ask of `tab_panes`.
     pub fn pane(&self, id: PaneId) -> Option<&Pane> {
-        self.spaces.iter().flat_map(|sp| sp.tabs.iter()).find_map(|t| t.panes.get(&id))
+        self.spaces.iter().find_map(|sp| sp.tabs.iter().find_map(|t| t.panes.get(&id)).or_else(|| sp.files.editors.panes.get(&id)))
     }
 
     /// A pane by id across every workspace and tab: output arrives from a thread that knows nothing about the layout.
     pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
-        self.spaces
-            .iter_mut()
-            .flat_map(|sp| sp.tabs.iter_mut())
-            .find_map(|t| t.panes.get_mut(&id))
+        self.spaces.iter_mut().find_map(|sp| {
+            let Space { tabs, files, .. } = sp;
+            tabs.iter_mut().find_map(|t| t.panes.get_mut(&id)).or_else(|| files.editors.panes.get_mut(&id))
+        })
     }
 
     /// Jump to a pane wherever it is: workspace, tab, focus.
@@ -299,7 +405,21 @@ impl App {
             self.run_zoom = false;
         }
         self.run_widths.retain(|p, _| *p != id);
-        let Some((si, ti)) = self.locate(id) else { return };
+        let (si, ti) = match self.locate(id) {
+            None => return,
+            Some(Place::Tab(si, ti)) => (si, ti),
+            // A block editor closes with its editor and never takes the space down.
+            Some(Place::Files(si)) => {
+                if let Some(how) = exit {
+                    self.editor_left(id, how);
+                    crate::log::info(&format!("pane {id} closed: its process left ({how})"));
+                }
+                self.spaces[si].files.editors.remove(id);
+                self.forget_closed_panes();
+                self.dirty = true;
+                return;
+            }
+        };
         // A pane whose own process was a command - an agent launched as the pane itself -
         // goes back to a prompt instead of taking the tab down with it. Quitting the agent
         // is not closing the window, and the human who does it expects the shell back.
@@ -324,7 +444,7 @@ impl App {
 
     /// The owner's last keys into panes that are gone no longer hold anything.
     fn forget_closed_panes(&mut self) {
-        let live: std::collections::HashSet<PaneId> = self.spaces.iter().flat_map(|s| s.tabs.iter().flat_map(|t| t.panes.keys().copied())).collect();
+        let live: std::collections::HashSet<PaneId> = self.all_panes().map(|p| p.id).collect();
         self.mail.owner_typed.retain(|p, _| live.contains(p));
         self.editors.forget(&live);
     }
@@ -366,7 +486,8 @@ impl App {
     /// The pane's program stops and its shell starts again, under a new id: the broker keys exit
     /// notices by id, and the old program's arrives after the kill. False: no such pane, or still starting.
     pub(crate) fn restart_pane(&mut self, id: PaneId) -> bool {
-        let Some((si, ti)) = self.locate(id) else { return false };
+        // A block editor is never given a shell.
+        let Some((si, ti)) = self.locate(id).and_then(Place::tab) else { return false };
         let Some(old) = self.spaces[si].tabs[ti].panes.get(&id) else { return false };
         if old.pty.starting() {
             return false;
@@ -394,7 +515,7 @@ impl App {
 
     /// Pane `id` becomes pane `new` in the same place, with `pty` and what it keeps of the old one.
     pub(super) fn restarted(&mut self, id: PaneId, new: PaneId, pty: Pty, agent_session: Option<(String, String)>, command: String) -> bool {
-        let Some((si, ti)) = self.locate(id) else { return false };
+        let Some((si, ti)) = self.locate(id).and_then(Place::tab) else { return false };
         let Some(old) = self.spaces[si].tabs[ti].panes.remove(&id) else { return false };
         // The old pty drops here: the broker kills its program.
         let Pane { mut term, cwd, label, isolation, .. } = old;
@@ -423,20 +544,16 @@ impl App {
         true
     }
 
-    /// Which space and tab hold a pane; panes live in any of them, not just the open one.
-    pub(super) fn locate(&self, id: PaneId) -> Option<(usize, usize)> {
-        self.spaces
-            .iter()
-            .enumerate()
-            .find_map(|(si, sp)| sp.tabs.iter().position(|t| t.panes.contains_key(&id)).map(|ti| (si, ti)))
+    /// Where a pane lives: a tab or a space's file block, in any space, not just the open one.
+    pub(super) fn locate(&self, id: PaneId) -> Option<Place> {
+        self.spaces.iter().enumerate().find_map(|(si, sp)| match sp.tabs.iter().position(|t| t.panes.contains_key(&id)) {
+            Some(ti) => Some(Place::Tab(si, ti)),
+            None => sp.files.editors.panes.contains_key(&id).then_some(Place::Files(si)),
+        })
     }
 
     pub(super) fn pane_screen(&self, id: PaneId) -> Option<crate::term::Screen<'_>> {
-        self.spaces
-            .iter()
-            .flat_map(|sp| sp.tabs.iter())
-            .find_map(|t| t.panes.get(&id))
-            .map(|p| p.term.screen())
+        self.pane(id).map(|p| p.term.screen())
     }
 
     /// Snapshot for restoring; no environment or scrollback — secrets can end up in either, and history already lives in the transcript.
@@ -463,6 +580,7 @@ impl App {
                             panes: t.panes.values().map(pane_snapshot).collect(),
                         })
                         .collect(),
+                    files: files_snapshot(&sp.files),
                 })
                 .collect(),
         }
@@ -512,6 +630,7 @@ impl App {
                 tabs: vec![Tab { name: None, layout, panes, isolation_new: None }],
                 active_tab: 0,
                 isolation_new: None,
+                files: Files::default(),
             });
             self.active = self.spaces.len() - 1;
             self.dirty = true;
@@ -568,6 +687,17 @@ fn pane_snapshot(p: &Pane) -> PaneSnapshot {
         cols: p.pty.cols,
         rows: p.pty.rows,
         isolation: p.isolation.clone(),
+    }
+}
+
+/// What a snapshot keeps of the block: its editors for an Update, which a restart leaves out.
+fn files_snapshot(f: &Files) -> crate::session::FilesSnapshot {
+    let e = &f.editors;
+    crate::session::FilesSnapshot {
+        layout: e.layout.as_ref().map(Layout::snapshot),
+        focused: e.layout.as_ref().map_or(0, Layout::focused),
+        panes: e.panes.values().map(pane_snapshot).collect(),
+        opened: e.opened.iter().map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect(),
     }
 }
 
