@@ -122,16 +122,12 @@ pub struct App {
     plugins_asked: HashSet<String>,
     /// config.json did not parse: the last good settings stay and nothing writes the file.
     pub cfg_broken: bool,
-    /// Right-hand file tree panel; None means hidden.
-    pub tree: Option<crate::tree::Tree>,
     /// Which area has the keys. The tree is visible even when it does not.
     pub focus: Focus,
     /// The prefix chord was pressed and the next key is its second half; the top row says so.
     pub prefix: bool,
     /// The sidebar row the keys are on, while the sidebar has them.
     pub sidebar_sel: Option<SidebarSel>,
-    /// The tree and its preview take the whole screen; panes are not drawn.
-    pub tree_zoom: bool,
     /// The editors nerd started and their channels.
     editors: editor::Editors,
     /// What the last frame drew where; draw writes it, the mouse and the keys read it.
@@ -246,10 +242,9 @@ pub struct App {
     pub battery_hover: Option<Instant>,
     /// The critical charge was told once; told again only after the battery left it.
     battery_warned: bool,
-    /// The preview last asked of a plugin or a public built-in, and the number the next request takes.
-    preview_asked: Option<Asked>,
     /// The view of its previews the user chose last, per plugin: asked for again with every file.
     preview_modes: HashMap<String, String>,
+    /// The number the next preview request of a plugin or a public built-in takes.
     preview_req: u64,
     /// Comments of Review changes not sent yet, per pane: they outlive the window, not the server.
     pub(crate) reviews: HashMap<PaneId, Vec<crate::review::Comment>>,
@@ -363,10 +358,8 @@ impl App {
             servers: crate::worker::Worker::spawn("servers", bell.clone(), crate::server_list::work, crate::server_list::failed),
             plugin_job: None,
             cfg_broken: false,
-            tree: None,
             focus: Focus::default(),
             sidebar_sel: None,
-            tree_zoom: false,
             editors: editor::Editors::new(),
             view: ViewState::default(),
             repos: HashMap::new(),
@@ -388,7 +381,6 @@ impl App {
             battery: None,
             battery_hover: None,
             battery_warned: false,
-            preview_asked: None,
             preview_modes: HashMap::new(),
             preview_req: 0,
             reviews: HashMap::new(),
@@ -516,9 +508,7 @@ impl App {
         if self.view.logo_at.take().is_some() {
             self.to_client.extend(crate::preview::clear_image_bytes(crate::ui::LOGO_ID));
         }
-        if self.tree.is_some() {
-            self.view.tree.forget_image();
-        }
+        self.view.tree.forget_image();
     }
 }
 
@@ -1734,7 +1724,7 @@ mod tests {
             ("no sidebar", 28, |a| a.sidebar = false),
             ("tree zoom", 120, |a| {
                 a.toggle_tree();
-                a.tree_zoom = true;
+                a.set_tree_zoom(true);
             }),
         ];
         for (tag, w, set) in layouts {
@@ -1786,7 +1776,7 @@ mod tests {
         for c in ['t', 'е'] {
             let mut app = with_one_space();
             app.key(alt(c));
-            assert!(app.tree.is_some(), "⌥+T opened the tree, pressed as {c:?}");
+            assert!(app.tree().is_some(), "⌥+T opened the tree, pressed as {c:?}");
         }
         for c in ['k', 'л'] {
             let mut app = with_one_space();
@@ -1805,7 +1795,7 @@ mod tests {
 
         let mut app = with_one_space();
         app.key(alt('y'));
-        assert!(app.tree.is_none() && matches!(app.overlay, Overlay::None), "a letter bound to nothing does nothing");
+        assert!(app.tree().is_none() && matches!(app.overlay, Overlay::None), "a letter bound to nothing does nothing");
     }
 
     #[test]
@@ -2282,8 +2272,8 @@ mod tests {
         let mut paths = Vec::new();
         // Every row, whatever order the names sort in.
         for key in [KeyCode::Home, KeyCode::Down, KeyCode::Down] {
-            app.tree.as_mut().unwrap().key(&view, KeyEvent::new(key, KeyModifiers::NONE));
-            if let crate::tree::Outcome::InsertPath(p) = app.tree.as_mut().unwrap().key(&view, alt_i) {
+            app.tree_mut().unwrap().key(&view, KeyEvent::new(key, KeyModifiers::NONE));
+            if let crate::tree::Outcome::InsertPath(p) = app.tree_mut().unwrap().key(&view, alt_i) {
                 paths.push(p);
             }
         }
@@ -2338,8 +2328,8 @@ mod tests {
         app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
-        assert!(until(&mut app, "marks", |a| a.tree.as_ref().is_some_and(|t| t.wanted().is_some())), "the marks came back and redraw");
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
+        assert!(until(&mut app, "marks", |a| a.tree().is_some_and(|t| t.wanted().is_some())), "the marks came back and redraw");
         let _ = screen(&mut app);
         until(&mut app, "diff", |a| screen(a).contains("+changed"));
         assert!(app.repos[&dir].branch.as_deref() == Some("main"), "the branch was read when the space opened");
@@ -2380,13 +2370,13 @@ mod tests {
         let mut app = with_one_space();
         app.spaces[0].cwd = dir.clone();
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         let marks: HashMap<PathBuf, char> = [(dir.join("a.txt"), 'N'), (dir.join("b.txt"), 'N')].into();
         app.apply_git(GitFound::Marks(dir.clone(), marks));
         let asked = recording_preview(&mut app);
-        let stale = app.tree.as_ref().unwrap().wanted().unwrap();
-        app.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        let now = app.tree.as_ref().unwrap().wanted().unwrap();
+        let stale = app.tree().unwrap().wanted().unwrap();
+        app.spaces[0].files.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let now = app.tree().unwrap().wanted().unwrap();
         assert_ne!(stale.path, now.path);
         app.apply_git(GitFound::Diff(stale, String::new()));
         app.apply_git(GitFound::Diff(now.clone(), String::new()));
@@ -2411,7 +2401,7 @@ mod tests {
         app.preview = crate::worker::Worker::spawn("failing", app.bell.clone(), |_: Vec<PreviewAsk>| -> Vec<PreviewFound> { panic!("boom") }, preview_failed);
         app.toggle_tree();
         until(&mut app, "the failure", |a| screen(a).contains("the preview failed"));
-        assert!(app.tree.as_mut().unwrap().next_ask().is_none(), "answered: nothing is asked again");
+        assert!(app.tree_mut().unwrap().next_ask().is_none(), "answered: nothing is asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2431,8 +2421,77 @@ mod tests {
     }
 
     fn select(app: &mut App, p: &std::path::Path) {
-        app.tree.as_mut().unwrap().select_path(p);
+        app.tree_mut().unwrap().select_path(p);
         screen(app);
+    }
+
+    #[test]
+    fn each_space_shows_its_own_tree_and_a_hidden_one_drops_its_answers_and_asks_again_when_shown() {
+        let (mut app, a) = tree_on("tree-per-space-a", &[("one.txt", "first file"), ("two.txt", "second file")]);
+        let b = a.with_file_name(format!("{}-b", a.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("three.txt"), "third file").unwrap();
+        app.spaces.push(Space { name: None, cwd: b.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        // Loads wait for the test's word, so an answer can arrive while its space is hidden.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asked, mut load) = (loads.clone(), preview_work());
+        app.preview = crate::worker::Worker::spawn(
+            "gated",
+            app.bell.clone(),
+            move |jobs: Vec<PreviewAsk>| {
+                asked.fetch_add(jobs.iter().filter(|j| matches!(j, PreviewAsk::Load(..))).count(), std::sync::atomic::Ordering::SeqCst);
+                let _ = gate.recv();
+                load(jobs)
+            },
+            preview_failed,
+        );
+        let loaded = |n| {
+            let t = Instant::now();
+            while loads.load(std::sync::atomic::Ordering::SeqCst) < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "load {n} was never asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.toggle_tree();
+        screen(&mut app);
+        loaded(1);
+        go.send(()).unwrap();
+        until(&mut app, "a's first preview", |a| screen(a).contains("first file"));
+        select(&mut app, &a.join("two.txt"));
+        loaded(2);
+
+        app.active = 1;
+        assert!(!screen(&mut app).contains("two.txt"), "space b shows no tree");
+        assert!(app.tree().is_none() && app.focus == Focus::Panes, "the keys left the tree b does not have");
+        go.send(()).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(300) {
+            app.take_results();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hidden = app.spaces[0].files.tree.as_ref().unwrap();
+        assert!(hidden.shown_preview().is_some_and(|p| p.path == a.join("one.txt")), "a's answer came while a was hidden: dropped");
+
+        app.toggle_tree();
+        screen(&mut app);
+        loaded(3);
+        go.send(()).unwrap();
+        until(&mut app, "b's own tree", |a| screen(a).contains("third file"));
+        assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(b.join("three.txt").as_path()));
+
+        app.active = 0;
+        screen(&mut app);
+        loaded(4);
+        assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(a.join("two.txt").as_path()), "a's tree is as a left it");
+        go.send(()).unwrap();
+        until(&mut app, "a asked again once shown", |a| screen(a).contains("second file"));
+        assert!(app.spaces[1].files.tree.is_some(), "b's tree stays open while a shows");
+        app.close_tree();
+        assert!(app.tree().is_none() && app.spaces[1].files.tree.is_some(), "closing a's tree leaves b's");
+        drop(go);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
@@ -2442,14 +2501,14 @@ mod tests {
         app.builtins = true;
         app.toggle_tree();
         select(&mut app, &dir.join("folder.csv"));
-        assert!(app.preview_asked.is_none(), "a folder is never asked about");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "a folder is never asked about");
         select(&mut app, &dir.join("a.csv"));
         until(&mut app, "the table", |a| screen(a).contains("a.rs │ 12"));
         assert!(screen(&mut app).contains("a.csv · 15B · csv table"), "{}", screen(&mut app));
         // A search hit shows its line in the plain preview: nothing is asked.
         {
             let view = std::mem::take(&mut app.view.tree);
-            let t = app.tree.as_mut().unwrap();
+            let t = app.tree_mut().unwrap();
             t.key(&view, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
             for c in "a.rs".chars() {
                 t.key(&view, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -2458,17 +2517,17 @@ mod tests {
             app.view.tree = view;
         }
         screen(&mut app);
-        assert!(!app.tree.as_ref().unwrap().whole_file() && app.tree.as_ref().unwrap().selected_path() == Some(dir.join("a.csv").as_path()), "a hit is selected");
-        assert!(app.preview_asked.is_none(), "a search hit is never asked about");
-        app.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.tree().unwrap().whole_file() && app.tree().unwrap().selected_path() == Some(dir.join("a.csv").as_path()), "a hit is selected");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "a search hit is never asked about");
+        app.spaces[0].files.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         select(&mut app, &dir.join("b.txt"));
-        assert!(app.preview_asked.is_none(), "no source previews .txt");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "no source previews .txt");
         until(&mut app, "the text", |a| screen(a).contains("plain words"));
         select(&mut app, &dir.join("c.CSV"));
         until(&mut app, "the upper-case one", |a| screen(a).contains("x │ y"));
         app.builtins = false;
         select(&mut app, &dir.join("a.csv"));
-        assert!(app.preview_asked.is_none(), "with the built-ins off, master's preview");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "with the built-ins off, master's preview");
         until(&mut app, "the plain csv", |a| screen(a).contains("name,n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2528,7 +2587,7 @@ mod tests {
                 modes: views(),
                 mode: mode.into(),
             };
-            let req = app.preview_asked.as_ref().unwrap().req;
+            let req = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             app.plugins.slot("viewer", answer(req, "as a chat", "chat"));
             let s = screen(&mut app);
             assert!(s.contains("as a chat") && s.contains("viewer · conversation · records"), "the views are named in the header: {s}");
@@ -2537,7 +2596,7 @@ mod tests {
             // The menu item and v run the same; the key's mapping is checked in the tree's own test.
             app.run_action(Action::NextView, &MenuCtx::Global);
             assert_eq!(app.preview_modes.get("viewer").map(String::as_str), Some("raw"), "remembered for the plugin");
-            let again = app.preview_asked.as_ref().unwrap().req;
+            let again = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             assert!(again > req, "the file is asked for again, in that view");
             app.plugins.slot("viewer", answer(again, "as records", "raw"));
             let s = screen(&mut app);
@@ -2546,7 +2605,7 @@ mod tests {
             let r = app.view.tree.views.iter().find(|(_, i)| *i == 0).expect("Conversation is clickable").0;
             mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (r.x, r.y));
             assert_eq!(app.preview_modes.get("viewer").map(String::as_str), Some("chat"));
-            let again = app.preview_asked.as_ref().unwrap().req;
+            let again = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
 
             // A plugin that names a view it does not offer is refused, and an answer with one view shows no view at all.
             assert!(crate::slots::over_cap(&answer(again, "x", "table")).is_some());
@@ -2585,7 +2644,7 @@ mod tests {
             let t = Instant::now();
             select(&mut app, &dir.join("a.xyz"));
             assert!(t.elapsed() < Duration::from_millis(250), "the loop asked and went on: {:?}", t.elapsed());
-            let asked = app.preview_asked.as_ref().expect("asked");
+            let asked = app.files().and_then(|f| f.asked.as_ref()).expect("asked");
             let req = asked.req;
             assert_eq!(asked.by, (true, "viewer".to_string()));
             let answer = |req, text: &str| crate::proto::PluginMsg::Preview { req, lines: vec![vec![crate::proto::TextSpan { text: text.into(), role: "ok".into() }]], cut: false, modes: vec![], mode: String::new() };
@@ -2603,7 +2662,7 @@ mod tests {
             assert!(screen(&mut app).contains("from the plugin"));
 
             select(&mut app, &dir.join("b.xyz"));
-            let req2 = app.preview_asked.as_ref().unwrap().req;
+            let req2 = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             assert!(req2 > req);
             app.plugins.slot("viewer", answer(req, "late"));
             until(&mut app, "b's plain preview", |a| screen(a).contains("beta plain"));
@@ -2614,14 +2673,14 @@ mod tests {
             // A plugin that never answers: the plain preview comes, and nothing waits on it.
             select(&mut app, &dir.join("a.xyz"));
             until(&mut app, "a's plain preview", |a| screen(a).contains("alpha plain"));
-            assert!(app.preview_asked.as_ref().is_some_and(|a| !a.shown));
+            assert!(app.files().and_then(|f| f.asked.as_ref()).is_some_and(|a| !a.shown));
 
             // The Changes view shows the diff, or the file when it has none; a plugin is never asked there.
-            app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+            app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
             app.apply_git(GitFound::Marks(dir.clone(), [(dir.join("a.xyz"), 'N'), (dir.join("b.xyz"), 'N')].into()));
             screen(&mut app);
-            assert!(app.tree.as_ref().unwrap().wanted().is_some_and(|w| w.diff));
-            assert!(app.preview_asked.is_none(), "no request in Changes");
+            assert!(app.tree().unwrap().wanted().is_some_and(|w| w.diff));
+            assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "no request in Changes");
             until(&mut app, "the file, its diff being empty", |a| screen(a).contains("alpha plain") || screen(a).contains("beta plain"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::remove_dir_all(&pdir).unwrap();
@@ -2978,10 +3037,10 @@ mod tests {
             screen(&mut app);
             assert_eq!(app.focus, Focus::Tree);
             app.paste("main.rs\nmore");
-            assert_eq!(app.tree.as_ref().map(|t| t.query()), Some("main.rs"), "the tree's filter");
+            assert_eq!(app.tree().map(|t| t.query()), Some("main.rs"), "the tree's filter");
             app.focus = Focus::Sidebar;
             app.paste("dropped");
-            assert_eq!(app.tree.as_ref().map(|t| t.query()), Some("main.rs"), "the sidebar takes none");
+            assert_eq!(app.tree().map(|t| t.query()), Some("main.rs"), "the sidebar takes none");
         });
     }
 
@@ -3014,14 +3073,14 @@ mod tests {
             assert!(!app.overlay.is_open());
             assert_eq!(app.focus, Focus::Tree);
             let want = std::fs::canonicalize(dir.join("src/needle.rs")).unwrap();
-            assert_eq!(app.tree.as_ref().and_then(|t| t.selected_path()), Some(want.as_path()));
+            assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(want.as_path()));
 
             std::fs::write(dir.join("other.rs"), "").unwrap();
             app.focus = Focus::Panes;
             search_for(&mut app, "other");
             press(&mut app, KeyCode::Enter);
             let want = std::fs::canonicalize(dir.join("other.rs")).unwrap();
-            assert_eq!((app.focus, app.tree.as_ref().and_then(|t| t.selected_path())), (Focus::Tree, Some(want.as_path())), "the tree already open");
+            assert_eq!((app.focus, app.tree().and_then(|t| t.selected_path())), (Focus::Tree, Some(want.as_path())), "the tree already open");
         });
     }
 
@@ -4184,12 +4243,12 @@ mod tests {
         let mut app = with_one_space();
         app.spaces[0].cwd = dir.clone();
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         let marks: HashMap<PathBuf, char> = [(dir.join("a.txt"), 'M')].into();
         assert!(!app.apply_git(GitFound::Marks(PathBuf::from("/elsewhere"), marks.clone())), "another space's marks");
-        assert!(app.tree.as_ref().unwrap().wanted().is_none(), "nothing listed from them");
+        assert!(app.tree().unwrap().wanted().is_none(), "nothing listed from them");
         assert!(app.apply_git(GitFound::Marks(dir.clone(), marks)), "the active space's marks");
-        assert!(app.tree.as_ref().unwrap().wanted().is_some());
+        assert!(app.tree().unwrap().wanted().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4322,13 +4381,13 @@ mod tests {
         assert!(app.prefix, "control and the B key arms it on a Russian layout");
         app.key(ctrl('и'));
         assert_eq!(written(&mut pane), [0x02], "and twice reaches the pane there too");
-        let tree = app.tree.is_some();
+        let tree = app.tree().is_some();
         app.key(ctrl('и'));
         app.key(bare('е'));
-        assert_eq!(app.tree.is_some(), !tree, "then the T key, printing е, is option+T");
+        assert_eq!(app.tree().is_some(), !tree, "then the T key, printing е, is option+T");
         app.key(ctrl('b'));
         app.key(bare('T'));
-        assert_eq!(app.tree.is_some(), tree, "and its case does not matter");
+        assert_eq!(app.tree().is_some(), tree, "and its case does not matter");
         app.key(ctrl('b'));
         app.key(bare('s'));
         assert_eq!(app.sidebar, !sidebar, "on: then s is option+S");
@@ -5172,8 +5231,8 @@ mod tests {
         assert_eq!(menu(&app, &dir.join("sub")), expect(&folder, "Show changes", "~Changes as a list", show, &on), "a folder");
         app.cfg.preview = false;
         assert_eq!(menu(&app, &dir.join("a.txt")), expect(&file, "Show changes", "~Changes as a list", show, &off), "preview off greys both");
-        app.tree.as_mut().unwrap().toggle_hidden();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().toggle_hidden();
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         assert_eq!(menu(&app, &dir.join("a.txt")), expect(&file, "Show files", "Changes as a list", "Hide hidden files [⌥+H]", &off), "changes view");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5224,7 +5283,7 @@ mod tests {
     fn a_tree_opens_with_hidden_files_as_tree_hidden_says() {
         let (mut only, dot_dir) = tree_on("tree-hidden-only", &[(".first", "x"), (".second", "x")]);
         only.toggle_tree();
-        let t = only.tree.as_ref().unwrap();
+        let t = only.tree().unwrap();
         assert_eq!(t.selected_path().map(|p| p.file_name().unwrap().to_owned()), Some(".first".into()), "the cursor is on the first dot entry, not ../");
         let _ = std::fs::remove_dir_all(&dot_dir);
         let (mut app, dir) = tree_on("tree-hidden-cfg", &[(".dot", "x"), ("a.txt", "x")]);
@@ -5257,7 +5316,7 @@ mod tests {
         app.toggle_tree();
         let ctx = MenuCtx::Tree(dir.join("sub"));
         app.run_action(Action::TreeHidden, &ctx);
-        assert!(app.tree.as_ref().unwrap().hidden());
+        assert!(app.tree().unwrap().hidden());
         std::fs::write(dir.join("new.txt"), "x").unwrap();
         app.run_action(Action::TreeReload, &ctx);
         assert!(screen(&mut app).contains("new.txt"), "reread from disk");
@@ -5322,7 +5381,7 @@ mod tests {
     #[test]
     fn from_the_tab_bar_shift_option_and_an_arrow_reaches_the_areas_beside_it() {
         let mut app = with_one_space();
-        app.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
+        app.spaces[0].files.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
         app.view.tree_rect = Some(Rect::new(80, 1, 40, 30));
 
         app.focus = Focus::Tabs;
@@ -5349,7 +5408,7 @@ mod tests {
     #[test]
     fn shift_option_and_an_arrow_leaves_the_tree_and_never_walks_it() {
         let mut app = with_one_space();
-        app.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
+        app.spaces[0].files.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
         app.view.tree_rect = Some(Rect::new(80, 1, 40, 30));
         app.focus = Focus::Tree;
 
@@ -5363,7 +5422,7 @@ mod tests {
             assert_eq!(app.focus, Focus::Tree, "option+{code:?} stays put");
         }
         // and the tree never saw those arrows: they are the modifier's, not its own
-        assert!(app.tree.is_some(), "the tree is still open and still holds the keys");
+        assert!(app.tree().is_some(), "the tree is still open and still holds the keys");
     }
 
     #[test]
@@ -5396,7 +5455,7 @@ mod tests {
         for n in 1..=12 {
             app.key(KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE));
         }
-        assert!(app.tree.is_none(), "no F key opens anything");
+        assert!(app.tree().is_none(), "no F key opens anything");
         assert!(matches!(app.overlay, Overlay::None), "and none of them opens an overlay");
     }
 
@@ -5983,6 +6042,38 @@ mod tests {
             let e = &back.spaces[0].files.editors;
             assert!(e.panes.is_empty() && e.layout.is_none() && e.opened.is_empty());
         });
+    }
+
+    #[test]
+    fn the_tree_as_each_space_left_it_comes_back_after_a_restart_and_an_update() {
+        let (mut app, a) = tree_on("tree-kept", &[("top.txt", "t")]);
+        std::fs::create_dir_all(a.join("sub/inner")).unwrap();
+        std::fs::write(a.join("sub/inner/deep.txt"), "d").unwrap();
+        app.spaces.push(Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        for (si, id) in [(0, 1), (1, 2)] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[si].tabs.push(Tab { name: None, layout: Layout::new(id), panes: HashMap::from([(id, pane)]), isolation_new: None });
+        }
+        app.toggle_tree();
+        let t = app.tree_mut().unwrap();
+        t.goto_root(a.join("sub"));
+        t.select_path(&a.join("sub/inner/deep.txt"));
+        app.spaces[0].files.folded = true;
+        let snap: WorkspaceSnapshot = serde_json::from_slice(&serde_json::to_vec(&app.snapshot()).unwrap()).unwrap();
+        assert!(serde_json::to_value(&snap.spaces[1]).unwrap().get("files").is_none(), "a space with nothing in its block writes nothing for it");
+        for editors in [false, true] {
+            let mut back = App::new(Config::default());
+            back.rebuild_tabs(&snap, editors, |a, ps| Some(fed_pane(a, ps.id, None).0));
+            let f = &back.spaces[0].files;
+            let t = f.tree.as_ref().expect("open in the space it was open in");
+            assert_eq!((t.root(), t.selected_path()), (a.join("sub").as_path(), Some(a.join("sub/inner/deep.txt").as_path())), "update: {editors}");
+            assert!(f.folded && back.spaces[1].files.tree.is_none() && !back.spaces[1].files.folded, "and closed where it was closed");
+        }
+        std::fs::remove_dir_all(a.join("sub")).unwrap();
+        let mut gone = App::new(Config::default());
+        gone.rebuild_tabs(&snap, false, |a, ps| Some(fed_pane(a, ps.id, None).0));
+        assert_eq!(gone.spaces[0].files.tree.as_ref().map(|t| t.root()), Some(a.as_path()), "a folder gone since: the space's own");
+        let _ = std::fs::remove_dir_all(&a);
     }
 
     #[test]

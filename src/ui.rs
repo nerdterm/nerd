@@ -64,7 +64,7 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     let top = Rect { height: TOP_H.min(full.height), ..full };
     let body = Rect { y: full.y + top.height, height: full.height - top.height, ..full };
     // A zoom left over from before the preview was switched off must not hide the sidebar.
-    let zoom = app.tree_zoom && app.cfg.preview;
+    let zoom = app.tree_zoom() && app.cfg.preview;
     let show_sidebar = app.sidebar && !zoom && full.width > app.cfg.sidebar_width + 24;
     // A sidebar with no room collapses to its rail: navigation never vanishes.
     let show_rail = !show_sidebar && !zoom && full.width > crate::sidebar::RAIL_W + 24;
@@ -83,7 +83,7 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     // A tree half dragged wide in full screen must not swallow a narrow window when it leaves it.
     let tw = tw.min(right.width.saturating_sub(24)).max(20);
     // zoomed: the pair takes the whole area; panes get a zero one, so no geometry
-    let (pair, panes) = match app.tree {
+    let (pair, panes) = match app.tree() {
         Some(_) if right.width > tw + 24 => {
             // tree + seam + preview, plus the frame's borders and its column of padding.
             let pair_w = if zoom {
@@ -192,8 +192,9 @@ fn machine_badge(buf: &mut Buffer, machine: Option<&str>, server: Option<&str>, 
 pub fn frame(f: &mut Frame, app: &mut App) -> Effects {
     app.tell_when_free();
     app.plugins.slots.apply();
-    if let Some(t) = app.tree.as_mut() {
-        t.badges = app.plugins.slots.tree.clone();
+    let badges = app.plugins.slots.tree.clone();
+    if let Some(t) = app.tree_mut() {
+        t.badges = badges;
     }
     let geometry = app.pane_geometry(areas(app, f.area()).panes);
     if matches!(&app.overlay, crate::app::Overlay::Messages(w) if w.message.is_some()) {
@@ -303,7 +304,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     let tw = a.tree_w;
     // Kitty bytes only reach a terminal that answered the graphics query; tmux/screen would mangle them.
     let kitty = app.graphics && !app.caps.mux;
-    match (app.tree.as_ref(), a.pair) {
+    match (app.tree(), a.pair) {
         (Some(tree), Some(pair_area)) => {
             view.tree.cover(if app.overlay.is_open() { Some(full) } else { card });
             let pair = tree.draw_pair(&mut view.tree, f.buffer_mut(), pair_area, &theme, tw);
@@ -326,11 +327,10 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.hits.tree_divider = (!zoom).then_some(Rect { x: pair_area.x, width: 1, ..pair_area });
             view.hits.preview_divider = pair.seam.map(|x| Rect { x, width: 1, ..pair_area });
         }
-        (tree, _) => {
-            // Too narrow for the tree: an image sent earlier must still go.
-            if let Some(img) = tree.map(|_| view.tree.take_image_bytes())
-                && kitty
-            {
+        _ => {
+            // Too narrow for the tree, or another space's tree was shown: an image sent earlier must still go.
+            let img = view.tree.take_image_bytes();
+            if kitty {
                 fx.screen.extend(img);
             }
             view.tree_frame = None;

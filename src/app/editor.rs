@@ -198,7 +198,7 @@ impl App {
     /// Open in editor: into the tab's editor, unless `new`, else in a new editor pane right of the active one.
     pub(super) fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>, new: bool) {
         self.focus = Focus::Panes;
-        self.tree_zoom = false;
+        self.set_tree_zoom(false);
         let path = std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned();
         if path.chars().any(char::is_control) {
             self.notice = Some(CONTROL_NAME.into());

@@ -52,6 +52,30 @@ impl Tree {
         t
     }
 
+    /// What a restart keeps of the tree: the folder it shows and the selected path.
+    pub fn kept(&self) -> (PathBuf, Option<PathBuf>) {
+        (self.root.clone(), self.rows.get(self.selected).filter(|r| !r.up).map(|r| r.path.clone()))
+    }
+
+    /// A tree as `kept` left it; a folder gone since shows the space's own.
+    pub fn back(cwd: PathBuf, hidden: bool, root: &Path, selected: Option<&Path>) -> Self {
+        let mut t = Self::new(cwd, hidden);
+        if root != t.root && root.is_dir() {
+            t.goto_root(root.to_path_buf());
+        }
+        if let Some(p) = selected.filter(|p| p.starts_with(&t.root) && p.exists()) {
+            t.select_path(p);
+        }
+        t
+    }
+
+    /// Its space is not shown, so answers for it are dropped: what it still waits for is asked again once it is.
+    /// `stale`: a plugin's answer it waited for was among them.
+    pub fn idle(&mut self, stale: bool) {
+        self.asked = if stale { None } else { self.shown.clone() };
+        self.need_asked = None;
+    }
+
     /// Called when the space changes; the same directory is a no-op (else a `=` zoom would be
     /// undone), a different one cancels the zoom.
     pub fn set_root(&mut self, cwd: PathBuf) {

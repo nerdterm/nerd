@@ -116,7 +116,7 @@ impl App {
         if self.focus == Focus::Tree
             && self.view.tree_rect.is_some()
             && !self.overlay.is_open()
-            && let Some(tree) = self.tree.as_mut()
+            && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
             let outcome = tree.key(&self.view.tree, k);
             self.tree_outcome(outcome);
@@ -335,7 +335,7 @@ impl App {
     fn step_focus(&mut self, code: KeyCode) -> bool {
         use Step::*;
         let panes = self.pane_area();
-        let tree_open = self.tree.is_some() && self.view.tree_rect.is_some();
+        let tree_open = self.tree().is_some() && self.view.tree_rect.is_some();
         let preview_on = self.view.preview_rect.is_some();
         let step = match (self.focus, code) {
             // Sideways inside the panes first; the sidebar and the tree are one step further,
@@ -383,9 +383,9 @@ impl App {
             // own, and one held with option must never walk the rows or climb a directory.
             (Focus::Tree, KeyCode::Left) => {
                 // the preview has its own column left of the rows; from it, one more step leaves
-                let in_preview = self.tree.as_ref().is_some_and(crate::tree::Tree::in_preview);
+                let in_preview = self.tree().is_some_and(crate::tree::Tree::in_preview);
                 if preview_on && !in_preview {
-                    if let Some(t) = self.tree.as_mut() {
+                    if let Some(t) = self.tree_mut() {
                         t.show_preview();
                     }
                     self.dirty = true;
@@ -395,7 +395,7 @@ impl App {
                 }
             }
             (Focus::Tree, KeyCode::Right) => {
-                if let Some(t) = self.tree.as_mut().filter(|t| t.in_preview()) {
+                if let Some(t) = self.tree_mut().filter(|t| t.in_preview()) {
                     t.show_rows();
                     self.dirty = true;
                 }
@@ -751,7 +751,7 @@ impl App {
         let on_divider = near_edge(self.view.hits.tree_divider) || near_edge(self.view.hits.preview_divider);
         if !self.router.dragging() && !on_divider
             && ev.kind != MouseEventKind::Down(MouseButton::Right)
-            && let (Some(r), Some(tree)) = (self.view.tree_frame.or(self.view.tree_rect), self.tree.as_mut())
+            && let (Some(r), Some(tree)) = (self.view.tree_frame.or(self.view.tree_rect), self.spaces.get_mut(self.active).and_then(Space::tree_mut))
         {
             let at = ratatui::layout::Position::new(ev.column, ev.row);
             // The frame, not just the halves: □ and × sit on its title row. A selection being
@@ -880,7 +880,7 @@ impl App {
                     let total = self.cfg.tree_width + self.cfg.preview_width;
                     let tree = x.saturating_sub(border + 2).clamp(crate::config::TREE_WIDTH.0, crate::config::TREE_WIDTH.1);
                     self.cfg.tree_width = tree;
-                    if !self.tree_zoom {
+                    if !self.tree_zoom() {
                         self.cfg.preview_width = total.saturating_sub(tree).clamp(crate::config::PREVIEW_WIDTH.0, crate::config::PREVIEW_WIDTH.1);
                     }
                     self.save_cfg_soon();
@@ -1149,7 +1149,7 @@ impl App {
         // The file tree first: it sits on top of the pane area's right edge.
         let on_tree = self.view.tree_frame.or(self.view.tree_rect).is_some_and(|r| inside(r, x, y))
             || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
-        if on_tree && let Some(tree) = self.tree.as_mut() {
+        if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
             tree.select_at(&self.view.tree, x, y);
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y).unwrap_or_else(|| (tree.selected_dir(), true));
             self.focus = Focus::Tree;
@@ -1219,7 +1219,7 @@ impl App {
         if !self.overlay.is_open()
             && self.focus == Focus::Tree
             && self.view.tree_rect.is_some()
-            && let Some(tree) = self.tree.as_mut()
+            && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
             tree.paste(&line);
             self.dirty = true;

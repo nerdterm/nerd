@@ -80,7 +80,7 @@ impl App {
             // ceiling: one snapshot per window; a file made after it is not found until the window reopens.
             f.files = true;
             // The open tree's folder and its hidden switch; with the tree closed, the folder opening it would show and hidden files off.
-            let (root, hidden) = match &self.tree {
+            let (root, hidden) = match self.tree() {
                 Some(t) => (t.root().to_path_buf(), t.hidden()),
                 None => (self.space().map(|s| std::fs::canonicalize(&s.cwd).unwrap_or_else(|_| s.cwd.clone())).unwrap_or_default(), false),
             };
@@ -222,11 +222,11 @@ impl App {
             }
             Target::Plugin(name, false) => self.plugins_overlay_at(&name),
             Target::File(p) => {
-                match self.tree {
+                match self.tree() {
                     None => self.toggle_tree(),
                     Some(_) => self.focus = Focus::Tree,
                 }
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.select_path(&p);
                 }
                 Overlay::None

@@ -71,9 +71,14 @@ pub struct SpaceSnapshot {
     pub files: FilesSnapshot,
 }
 
-/// A space's file block: its editors cross an Update; a restart brings none of them back.
+/// A space's file block: the tree survives an Update and a restart; its editors cross an Update, and a restart brings none back.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct FilesSnapshot {
+    /// None: the tree was closed in this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<TreeSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<Snapshot>,
     #[serde(default)]
@@ -83,6 +88,14 @@ pub struct FilesSnapshot {
     /// The files each editor was asked to open, by pane.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub opened: std::collections::BTreeMap<PaneId, Vec<PathBuf>>,
+}
+
+/// An open tree: the folder it shows and the row the keys are on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TreeSnapshot {
+    pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<PathBuf>,
 }
 
 impl FilesSnapshot {

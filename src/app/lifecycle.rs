@@ -182,7 +182,8 @@ impl App {
             if tabs.is_empty() {
                 continue;
             }
-            let mut files = Files::default();
+            let mut files = Files { folded: ss.files.folded, ..Default::default() };
+            files.tree = ss.files.tree.as_ref().map(|t| crate::tree::Tree::back(ss.cwd.clone(), self.cfg.tree_hidden, &t.root, t.selected.as_deref()));
             for ps in ss.files.panes.iter().filter(|_| editors) {
                 let Some(pane) = make(self, ps) else { continue };
                 self.next_id = self.next_id.max(ps.id + 1);
@@ -719,8 +720,10 @@ impl App {
         let restyled = fresh.colors != self.cfg.colors || fresh.theme != self.cfg.theme;
         let hidden = (fresh.tree_hidden != self.cfg.tree_hidden).then_some(fresh.tree_hidden);
         self.cfg = fresh;
-        if let (Some(on), Some(tree)) = (hidden, self.tree.as_mut()) {
-            tree.set_hidden(on);
+        if let Some(on) = hidden {
+            for tree in self.spaces.iter_mut().filter_map(Space::tree_mut) {
+                tree.set_hidden(on);
+            }
         }
         if restyled {
             self.apply_theme();
@@ -762,7 +765,7 @@ impl App {
         }
         self.git_at = Instant::now();
         self.git.ask(GitAsk::Branches(self.spaces.iter().map(|s| s.cwd.clone()).collect()));
-        if self.tree.is_some() {
+        if self.tree().is_some() {
             self.ask_marks();
         }
     }
@@ -849,9 +852,20 @@ impl App {
     /// Before each frame: the tree follows the active space, and its preview is asked for when the selection moved.
     pub fn sync_tree(&mut self) {
         self.take_answers();
+        let active = self.active;
+        for (_, sp) in self.spaces.iter_mut().enumerate().filter(|(i, _)| *i != active) {
+            let stale = sp.files.asked.as_ref().is_some_and(|a| !a.shown);
+            if let Some(t) = sp.files.tree.as_mut() {
+                t.idle(stale);
+            }
+        }
+        // The keys cannot stay on a tree this space does not have.
+        if self.focus == Focus::Tree && self.tree().is_none() {
+            self.focus = Focus::Panes;
+        }
         let cwd = self.spaces.get(self.active).map(|s| s.cwd.clone()).unwrap_or_default();
         let (on, wrap, active, view) = (self.cfg.preview, self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
-        let Some(tree) = self.tree.as_mut() else { return };
+        let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) else { return };
         tree.set_root(cwd);
         tree.preview_on = on;
         tree.active = active;
@@ -864,7 +878,9 @@ impl App {
         // A client that shows pixels can attach at any time, so the PNG is asked for whenever the view wants it.
         let (ask, whole, hidden, space, need) = (tree.next_ask(), tree.whole_file(), (tree.hidden(), tree.svg_source()), tree.space().to_path_buf(), tree.next_need());
         if let Some(w) = ask {
-            self.preview_asked = None;
+            if let Some(f) = self.files_mut() {
+                f.asked = None;
+            }
             if w.diff {
                 self.git.ask(GitAsk::Diff(space, w));
             } else {
@@ -893,14 +909,18 @@ impl App {
         } else {
             self.preview.ask(PreviewAsk::View(req, w.path.clone(), cols));
         }
-        self.preview_asked = Some(Asked { req, by, w, shown: false });
+        if let Some(f) = self.files_mut() {
+            f.asked = Some(Asked { req, by, w, shown: false });
+        }
     }
 
-    /// Preview answers: the one asked for the selection still wanted replaces the plain preview; late or stray ones are dropped.
+    /// Preview answers: the one asked for the selection still wanted replaces the plain preview; late or stray ones,
+    /// and those for a space not shown, are dropped.
     pub(super) fn take_answers(&mut self) -> bool {
         let mut changed = false;
         for a in std::mem::take(&mut self.plugins.slots.answers) {
-            let (Some(asked), Some(tree)) = (self.preview_asked.as_mut().filter(|k| k.req == a.req && k.by.1 == a.source), self.tree.as_mut()) else { continue };
+            let Some(f) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { continue };
+            let (Some(asked), Some(tree)) = (f.asked.as_mut().filter(|k| k.req == a.req && k.by.1 == a.source), f.tree.as_mut()) else { continue };
             let by = if asked.by.0 { asked.by.1.clone() } else { crate::previews::kind(&crate::previews::extension(&asked.w.path).unwrap_or_default()).to_string() };
             if tree.set_preview(&mut self.view.tree, &asked.w, crate::preview::Preview::styled(&asked.w.path, a.lines, a.cut, &by, a.modes, a.mode)) {
                 asked.shown = true;
@@ -913,11 +933,12 @@ impl App {
     fn take_preview(&mut self) -> bool {
         let mut changed = false;
         let found: Vec<PreviewFound> = self.preview.take().collect();
-        let Some(tree) = self.tree.as_mut() else { return false };
+        // Only the shown space's tree takes them: one hidden asks again once it shows.
+        let Some(Files { tree: Some(tree), asked, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return false };
         for f in found {
             changed |= match f {
                 // An answer that came first stays: the plain preview never replaces it.
-                PreviewFound::Loaded(w, _) if self.preview_asked.as_ref().is_some_and(|a| a.shown && a.w == w) => false,
+                PreviewFound::Loaded(w, _) if asked.as_ref().is_some_and(|a| a.shown && a.w == w) => false,
                 PreviewFound::Loaded(w, p) => tree.set_preview(&mut self.view.tree, &w, p),
                 PreviewFound::Png(path, png) => tree.give_png(&path, png),
                 PreviewFound::Pixels(path, px) => tree.give_pixels(&path, px),
@@ -966,7 +987,7 @@ impl App {
                 }
             }
             GitFound::Diff(w, text) => {
-                let Some(tree) = self.tree.as_mut() else { return false };
+                let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) else { return false };
                 // An untracked file has no diff, and falls back to itself; only if still wanted, or it would crowd out the load that is.
                 if text.is_empty() {
                     if tree.wanted().as_ref() == Some(&w) {
@@ -979,7 +1000,7 @@ impl App {
             }
             GitFound::Marks(cwd, marks) => {
                 let here = self.spaces.get(self.active).is_some_and(|s| s.cwd == cwd);
-                if let Some(tree) = self.tree.as_mut().filter(|_| here) {
+                if let Some(tree) = self.tree_mut().filter(|_| here) {
                     changed |= tree.set_git_marks(marks);
                 }
             }

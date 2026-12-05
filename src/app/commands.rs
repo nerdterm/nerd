@@ -45,7 +45,7 @@ impl App {
     /// The next view the preview's plugin offers of this file; remembered for that plugin, so the next file opens in it.
     pub(super) fn next_view(&mut self) {
         if self.preview_views().is_none() && self.svg_view().is_some() {
-            if let Some(t) = self.tree.as_mut() {
+            if let Some(t) = self.tree_mut() {
                 t.toggle_svg_source();
             }
             return;
@@ -57,7 +57,7 @@ impl App {
             return;
         };
         self.preview_modes.insert(by, next);
-        if let Some(w) = self.preview_asked.as_ref().map(|a| a.w.clone()) {
+        if let Some(w) = self.files().and_then(|f| f.asked.as_ref()).map(|a| a.w.clone()) {
             self.ask_view(w);
         }
     }
@@ -67,11 +67,11 @@ impl App {
         if let Some((by, modes, _)) = self.preview_views() {
             let Some((id, _)) = modes.get(i) else { return };
             self.preview_modes.insert(by, id.clone());
-            if let Some(w) = self.preview_asked.as_ref().map(|a| a.w.clone()) {
+            if let Some(w) = self.files().and_then(|f| f.asked.as_ref()).map(|a| a.w.clone()) {
                 self.ask_view(w);
             }
         } else if self.svg_view().is_some_and(|source| source != (i == 1))
-            && let Some(t) = self.tree.as_mut()
+            && let Some(t) = self.tree_mut()
         {
             t.toggle_svg_source();
         }
@@ -94,7 +94,7 @@ impl App {
     /// An SVG's picture in the preview, or its source asked for: whether it is the source. Not its diff.
     pub(super) fn svg_view(&self) -> Option<bool> {
         use crate::preview::{ImageFormat, Kind};
-        let t = self.tree.as_ref()?;
+        let t = self.tree()?;
         let p = t.shown_preview()?;
         match &p.kind {
             Kind::Image { format: ImageFormat::Svg, .. } => Some(false),
@@ -105,8 +105,8 @@ impl App {
 
     /// The plugin showing the preview, the views it offers (two or more) and the one shown.
     pub(super) fn preview_views(&self) -> Option<Views> {
-        let asked = self.preview_asked.as_ref().filter(|a| a.by.0 && a.shown)?;
-        match &self.tree.as_ref()?.shown_preview()?.kind {
+        let asked = self.files().and_then(|f| f.asked.as_ref()).filter(|a| a.by.0 && a.shown)?;
+        match &self.tree()?.shown_preview()?.kind {
             crate::preview::Kind::Styled { modes, mode, .. } if modes.len() > 1 => Some((asked.by.1.clone(), modes.clone(), mode.clone())),
             _ => None,
         }
@@ -714,7 +714,7 @@ impl App {
                 self.close_space(i);
             }
             Pending::DeletePath(path) => {
-                let Some(tree) = self.tree.as_mut() else { return };
+                let Some(tree) = self.tree_mut() else { return };
                 match tree.delete(&path) {
                     Ok(()) => {
                         tree.reload();
@@ -762,22 +762,26 @@ impl App {
 
     /// Tree: hidden -> open and take focus; open without focus -> take focus; open with focus -> close.
     pub fn toggle_tree(&mut self) {
-        match (&self.tree, self.focus == Focus::Tree) {
-            (None, _) => {
-                let cwd = self.space().map(|s| s.cwd.clone()).unwrap_or_default();
-                self.tree = Some(crate::tree::Tree::new(cwd, self.cfg.tree_hidden));
+        match (self.tree().is_some(), self.focus == Focus::Tree) {
+            (false, _) => {
+                let hidden = self.cfg.tree_hidden;
+                let Some(sp) = self.space_mut() else { return };
+                sp.files.tree = Some(crate::tree::Tree::new(sp.cwd.clone(), hidden));
                 self.focus = Focus::Tree;
                 self.refresh_tree_marks();
             }
-            (Some(_), false) => self.focus = Focus::Tree,
-            (Some(_), true) => self.close_tree(),
+            (true, false) => self.focus = Focus::Tree,
+            (true, true) => self.close_tree(),
         }
         self.dirty = true;
     }
 
+    /// Closes the active space's tree; other spaces keep theirs.
     pub fn close_tree(&mut self) {
-        self.tree_zoom = false;
-        self.tree = None;
+        if let Some(f) = self.files_mut() {
+            f.zoom = false;
+            f.tree = None;
+        }
         self.focus = Focus::Panes;
         self.view.tree_rect = None;
         self.view.tree_frame = None;
@@ -801,7 +805,7 @@ impl App {
         match o {
             Outcome::None => {}
             Outcome::Close => self.focus = Focus::Panes,
-            Outcome::Zoom => self.tree_zoom = !self.tree_zoom && self.cfg.preview,
+            Outcome::Zoom => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
             Outcome::Wrap => self.toggle_wrap(),
             Outcome::View => self.next_view(),
             Outcome::ViewAt(i) => self.pick_view(i),
@@ -944,7 +948,7 @@ impl App {
 
     /// After creating or renaming: reread and land on the result.
     fn tree_after_change(&mut self, p: &std::path::Path) {
-        if let Some(tree) = self.tree.as_mut() {
+        if let Some(tree) = self.tree_mut() {
             tree.reload();
             tree.select_path(p);
         }
@@ -1143,7 +1147,7 @@ impl App {
                 Item::new("Search…", Action::SearchAll).key(global_label(KeyActionName::Surface(7))),
             ],
             vec![
-                Item::new(if self.tree.is_some() { "Hide file tree" } else { "Show file tree" }, Action::ToggleTree).key(global_label(KeyActionName::Surface(4))),
+                Item::new(if self.tree().is_some() { "Hide file tree" } else { "Show file tree" }, Action::ToggleTree).key(global_label(KeyActionName::Surface(4))),
                 Item::new(if self.sidebar { "Collapse sidebar" } else { "Expand sidebar" }, Action::ToggleSidebar).key(global_label(KeyActionName::Act(KeyAction::Sidebar))),
             ],
             vec![
@@ -1263,7 +1267,7 @@ impl App {
         use crate::menu::{Item, Menu};
         use crossterm::event::KeyCode::{Backspace, Char};
         use crate::tree::key_label as k;
-        let t = self.tree.as_ref();
+        let t = self.tree();
         let changes = t.is_some_and(|t| t.view() == crate::tree::View::Changes);
         let what = if is_dir {
             vec![
@@ -1297,7 +1301,7 @@ impl App {
             view,
             moves,
             vec![
-                Item::new(if self.tree_zoom { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
+                Item::new(if self.tree_zoom() { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
                 Item::new(self.next_view_label(), Action::NextView).key(k(Char('v'), false)).enabled(self.preview_views().is_some() || self.svg_view().is_some()),
                 Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap).key(k(Char('w'), false)).enabled(self.cfg.preview),
             ],
@@ -1464,7 +1468,7 @@ impl App {
             }
             (Action::Subagents, MenuCtx::Pane(id)) => return self.subagents_overlay(*id),
             (Action::ToggleTree, _) => {
-                if self.tree.is_some() {
+                if self.tree().is_some() {
                     self.close_tree();
                 } else {
                     self.toggle_tree();
@@ -1568,7 +1572,7 @@ impl App {
             (Action::TreeRename, MenuCtx::Tree(p)) => return self.tree_ask(crate::tree::Outcome::AskRename(p.clone())),
             (Action::TreeDelete, MenuCtx::Tree(p)) => return self.tree_ask(crate::tree::Outcome::AskDelete(p.clone())),
             (Action::TreeView, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     let next = match t.view() {
                         crate::tree::View::Changes => crate::tree::View::Files,
                         crate::tree::View::Files => crate::tree::View::Changes,
@@ -1578,42 +1582,42 @@ impl App {
                 }
             }
             (Action::TreeShape, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.toggle_changes_shape();
                     self.focus = Focus::Tree;
                 }
             }
             (Action::TreeFilter, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.start_filter("");
                 }
             }
             (Action::TreeGrep, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.start_grep();
                 }
             }
             (Action::TreeUp, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.root_up();
                 }
             }
-            (Action::TreeZoom, _) => self.tree_zoom = !self.tree_zoom && self.cfg.preview,
+            (Action::TreeZoom, _) => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
             (Action::TreeWrap, _) => self.toggle_wrap(),
             (Action::NextView, _) => self.next_view(),
             (Action::ReviewChanges, MenuCtx::Pane(id)) => return self.review_overlay(*id),
             (Action::TreeHidden, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.toggle_hidden();
                 }
             }
             (Action::TreeReload, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.reload();
                 }
             }
             (Action::TreeRoot, MenuCtx::Tree(p)) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.goto_root(p.clone());
                 }
             }

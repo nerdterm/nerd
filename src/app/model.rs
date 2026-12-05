@@ -228,9 +228,17 @@ pub struct Space {
     pub files: Files,
 }
 
-/// A space's file block: the editor panes nerd opened beside its tree.
+/// A space's file block: its tree, and the editor panes nerd opened beside it. Other spaces do not show them.
 #[derive(Default)]
 pub struct Files {
+    /// None: the tree is closed in this space.
+    pub tree: Option<crate::tree::Tree>,
+    /// The tree is folded to its strip and the content takes the block.
+    pub folded: bool,
+    /// The tree and its preview take the whole screen; panes are not drawn.
+    pub zoom: bool,
+    /// The preview last asked of a plugin or a public built-in for this tree.
+    pub(super) asked: Option<Asked>,
     pub editors: BlockEditors,
 }
 
@@ -306,6 +314,10 @@ impl Space {
         self.tabs.iter_mut().flat_map(|t| t.panes.values_mut()).chain(self.files.editors.panes.values_mut())
     }
 
+    pub fn tree_mut(&mut self) -> Option<&mut crate::tree::Tree> {
+        self.files.tree.as_mut()
+    }
+
     pub fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| {
             self.cwd
@@ -339,6 +351,35 @@ impl App {
 
     pub fn tab_mut(&mut self) -> Option<&mut Tab> {
         self.space_mut()?.tab_mut()
+    }
+
+    /// The active space's file block.
+    pub fn files(&self) -> Option<&Files> {
+        self.space().map(|s| &s.files)
+    }
+
+    pub fn files_mut(&mut self) -> Option<&mut Files> {
+        self.space_mut().map(|s| &mut s.files)
+    }
+
+    /// The active space's tree, while it is open there.
+    pub fn tree(&self) -> Option<&crate::tree::Tree> {
+        self.files()?.tree.as_ref()
+    }
+
+    pub fn tree_mut(&mut self) -> Option<&mut crate::tree::Tree> {
+        self.files_mut()?.tree.as_mut()
+    }
+
+    /// The active space's tree and preview take the whole screen.
+    pub fn tree_zoom(&self) -> bool {
+        self.files().is_some_and(|f| f.zoom)
+    }
+
+    pub(super) fn set_tree_zoom(&mut self, on: bool) {
+        if let Some(f) = self.files_mut() {
+            f.zoom = on;
+        }
     }
 
     /// Every pane nerd runs, the block editors included: only for the app's own lifecycle (pump, spawn answers,
@@ -690,10 +731,15 @@ fn pane_snapshot(p: &Pane) -> PaneSnapshot {
     }
 }
 
-/// What a snapshot keeps of the block: its editors for an Update, which a restart leaves out.
+/// What a snapshot keeps of the block: the tree as it was left, and its editors for an Update, which a restart leaves out.
 fn files_snapshot(f: &Files) -> crate::session::FilesSnapshot {
     let e = &f.editors;
     crate::session::FilesSnapshot {
+        tree: f.tree.as_ref().map(|t| {
+            let (root, selected) = t.kept();
+            crate::session::TreeSnapshot { root, selected }
+        }),
+        folded: f.folded,
         layout: e.layout.as_ref().map(Layout::snapshot),
         focused: e.layout.as_ref().map_or(0, Layout::focused),
         panes: e.panes.values().map(pane_snapshot).collect(),
