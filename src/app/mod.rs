@@ -5835,7 +5835,9 @@ mod tests {
             }
         }
         let t = &app.pane(2).unwrap().term;
-        assert!(!t.holding() && !t.queued(), "the ended update was parsed whole in the turn that took its end");
+        // The turn is promised whole only within the frame allowance (wall-clock): a frame cut sooner than 8 ms is a defect.
+        assert!(!t.holding(), "the ended update was released in the turn that took its end");
+        assert!(!t.queued() || t.cut_after.is_some_and(|d| d >= PUMP_BUDGET * 2), "the ended update was parsed whole, or cut only after its allowance: {:?}", t.cut_after);
         assert!(t.screen().contents().contains("0123456789abcdef"));
         assert!(app.pane(1).unwrap().term.queued(), "the flood still gave way after one slice");
     }

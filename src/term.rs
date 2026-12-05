@@ -163,6 +163,9 @@ pub struct Term {
     /// Where in `queue` an update released at its end ends, and when its parse began.
     frame_end: Option<usize>,
     frame_started: Option<std::time::Instant>,
+    /// How long the frame had been parsing when a parse last stopped inside it.
+    #[cfg(test)]
+    pub cut_after: Option<std::time::Duration>,
     /// Continuation bytes the last slice's cut character still needs.
     pending: u8,
     /// vte as it was before the bounds, so a test can compare the two.
@@ -317,6 +320,8 @@ impl Term {
             held_since: None,
             frame_end: None,
             frame_started: None,
+            #[cfg(test)]
+            cut_after: None,
             pending: 0,
             #[cfg(test)]
             legacy: None,
@@ -563,6 +568,10 @@ impl Term {
                 (d, _) => d,
             };
             if self.at < self.queue.len() && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                #[cfg(test)]
+                {
+                    self.cut_after = self.frame_started.map(|f| f.elapsed());
+                }
                 return false;
             }
         }
