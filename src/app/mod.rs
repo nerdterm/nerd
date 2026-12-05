@@ -130,6 +130,8 @@ pub struct App {
     pub sidebar_sel: Option<SidebarSel>,
     /// The editors nerd started and their channels.
     editors: editor::Editors,
+    /// Shells put in place of a space's last pane, and when: one that leaves at once is not replaced again.
+    shells_in_place: HashMap<PaneId, Instant>,
     /// What the last frame drew where; draw writes it, the mouse and the keys read it.
     pub view: ViewState,
     /// What git says about each space's folder; the draw only reads it.
@@ -363,6 +365,7 @@ impl App {
             focus: Focus::default(),
             sidebar_sel: None,
             editors: editor::Editors::new(),
+            shells_in_place: HashMap::new(),
             view: ViewState::default(),
             repos: HashMap::new(),
             router: Router::new(),
@@ -6143,6 +6146,96 @@ mod tests {
         let tab = &app.spaces[0].tabs[0];
         assert_eq!((tab.layout.pane_ids(), tab.panes.get(&new).map(|p| p.argv.clone())), (vec![new], Some(shell_argv())), "a shell took its place");
         assert!(app.pane(1).is_none() && app.pane(5).is_some(), "the editor stays");
+    }
+
+    /// Space 0 with one tab holding shell pane 1, and editor pane 5 in its block.
+    fn lone_shell_and_an_editor() -> App {
+        let mut app = with_one_space();
+        app.spaces[0].tabs.truncate(1);
+        let (mut shell, _) = fed_pane(&app, 1, None);
+        shell.argv = shell_argv();
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let (ed, _) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        app.next_id = 10;
+        app
+    }
+
+    #[test]
+    fn a_shell_in_place_the_broker_refuses_or_never_answers_keeps_the_space_and_its_editors() {
+        crate::session::tests::with_temp_state_dir("in-place-refused", || {
+            for silent in [false, true] {
+                let mut app = lone_shell_and_an_editor();
+                let bell = app.bell.clone();
+                app.shell_in_place(1, |id, _| Ok(Pty::waiting(id, 80, 24, bell)));
+                assert!(app.pane(10).is_some_and(|p| p.pty.starting()), "the shell is on its way");
+                if silent {
+                    app.pane_mut(10).unwrap().pty.overdue();
+                    assert!(app.tick_spawns());
+                } else {
+                    app.spawned((10, Err("openpty: out of ptys".into())));
+                }
+                assert!(app.spaces.len() == 1 && app.pane(5).is_some(), "silent {silent}: nothing closed");
+                assert!(app.pane(10).is_some_and(|p| !p.pty.starting()), "silent {silent}: the pane stays, ended");
+                assert!(app.notice.as_deref().is_some_and(|n| n.ends_with("the space stays open for its editors")), "{:?}", app.notice);
+                assert!(!app.tick_spawns() && app.spawn_wait().is_none(), "it is not failed again, and nothing waits on it");
+                assert!(app.handover_panes().is_ok_and(|h| h.iter().any(|p| p.id == 10)), "an Update still carries it");
+                app.handover_failed();
+            }
+        });
+    }
+
+    #[test]
+    fn a_shell_in_place_that_leaves_at_once_is_not_replaced_again() {
+        let mut app = lone_shell_and_an_editor();
+        app.shell_in_place(1, |id, _| Ok(Pty::fake(id, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap()).0));
+        app.notice = None;
+        app.drop_pane(10, Some("code 1"));
+        assert_eq!(app.next_id, 11, "no second shell was tried");
+        assert!(app.pane(10).is_some() && app.pane(5).is_some() && app.spaces.len() == 1);
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("its shell left at once (code 1)")), "{:?}", app.notice);
+        // One that lived past the start is replaced as usual (no broker here, so that try fails and says so).
+        app.shells_in_place.insert(10, Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+        app.notice = None;
+        app.drop_pane(10, Some("code 0"));
+        assert_eq!(app.next_id, 12, "a new shell was tried");
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("the shell would not start again")), "{:?}", app.notice);
+    }
+
+    #[test]
+    fn closing_the_last_pane_by_hand_closes_its_space_and_a_lone_pane_with_another_tab_closes_only_its_tab() {
+        let mut app = lone_shell_and_an_editor();
+        app.perform(Pending::ClosePane);
+        assert!(app.spaces.is_empty(), "confirmed by hand, with its editors counted: the space closes");
+
+        let mut app = with_one_space();
+        let (mut shell, tx) = fed_pane(&app, 1, None);
+        shell.argv = shell_argv();
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let (other, _t) = fed_pane(&app, 2, None);
+        app.spaces[0].tabs[1].panes.insert(2, other);
+        let (ed, _t2) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        let next = app.next_id;
+        drop(tx);
+        app.exited((1, Some("code 0".into())));
+        while app.pump_pty(Duration::from_millis(20)).1 {}
+        assert!(app.settle_exits_at(Instant::now() + Duration::from_secs(1)));
+        assert!(app.spaces[0].tabs.len() == 1 && app.pane(1).is_none() && app.pane(2).is_some() && app.pane(5).is_some(), "only its tab closed");
+        assert!(app.next_id == next && app.notice.is_none(), "no shell was put in its place");
+    }
+
+    #[test]
+    fn a_block_editor_s_held_update_is_drawn_once_it_is_stale() {
+        let mut app = with_one_space();
+        let (ed, tx) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        tx.send(b"\x1b[?2026hhalf a frame".to_vec()).unwrap();
+        app.pump_pty(Duration::from_millis(50));
+        assert!(app.pane(5).unwrap().term.holding(), "a synchronized update began");
+        std::thread::sleep(Duration::from_millis(200));
+        app.tick_states();
+        assert!(!app.pane(5).unwrap().term.holding(), "it is drawn as it is once it has been open too long");
     }
 
     #[test]

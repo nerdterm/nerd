@@ -468,10 +468,18 @@ impl App {
             self.dirty = true;
             return;
         }
-        let sp = &self.spaces[si];
-        if exit.is_some() && sp.tabs.len() == 1 && sp.tabs[ti].layout.pane_count() == 1 && !sp.files.editors.panes.is_empty() {
-            let bell = self.bell.clone();
-            self.shell_in_place(id, |new, ps| Pty::spawn(new, &shell_argv(), &ps.cwd, ps.cols, ps.rows, bell, &ps.isolation));
+        if let Some(how) = exit
+            && self.holds_the_block(id)
+        {
+            self.editor_left(id, how);
+            // A shell put here that left at once (an rc file that exits, say) is not replaced again: the pane stays.
+            if self.shells_in_place.get(&id).is_some_and(|at| at.elapsed() < super::editor::START) {
+                crate::log::warn(&format!("pane {id}: the shell put in place of the space's last pane left at once ({how}); the pane stays"));
+                self.add_notice(format!("pane {id}: its shell left at once ({how}); the space stays open for its editors"));
+            } else {
+                let bell = self.bell.clone();
+                self.shell_in_place(id, |new, ps| Pty::spawn(new, &shell_argv(), &ps.cwd, ps.cols, ps.rows, bell, &ps.isolation));
+            }
             self.forget_closed_panes();
             self.dirty = true;
             return;
@@ -495,6 +503,7 @@ impl App {
     fn forget_closed_panes(&mut self) {
         let live: std::collections::HashSet<PaneId> = self.all_panes().map(|p| p.id).collect();
         self.mail.owner_typed.retain(|p, _| live.contains(p));
+        self.shells_in_place.retain(|p, _| live.contains(p));
         self.editors.forget(&live);
     }
 
@@ -540,14 +549,30 @@ impl App {
         match spawn(new, &ps) {
             Ok(pty) => {
                 if self.restarted(id, new, pty, None, argv_name(&shell_argv())) {
+                    self.shells_in_place.insert(new, Instant::now());
                     crate::log::info(&format!("pane {id}: the space's last pane left while its file block holds editors; a shell took its place as pane {new}"));
                 }
             }
             Err(e) => {
                 crate::log::error(&format!("pane {id}: the space's last pane left and no shell would start in its place: {e}"));
-                self.notice = Some(format!("pane {id}: the shell would not start again: {e}; the space stays open for its editors"));
+                self.add_notice(format!("pane {id}: the shell would not start again: {e}; the space stays open for its editors"));
             }
         }
+    }
+
+    /// The only pane of its space's only tab, in a space whose file block holds editors: closing it would take them too.
+    pub(super) fn holds_the_block(&self, id: PaneId) -> bool {
+        let Some((si, ti)) = self.locate(id).and_then(Place::tab) else { return false };
+        let sp = &self.spaces[si];
+        sp.tabs.len() == 1 && sp.tabs[ti].layout.pane_count() == 1 && !sp.files.editors.panes.is_empty()
+    }
+
+    /// A notice after the one already shown, which it does not hide.
+    fn add_notice(&mut self, n: String) {
+        self.notice = Some(match self.notice.take() {
+            Some(before) => format!("{before}; {n}"),
+            None => n,
+        });
     }
 
     /// The pane's program stops and its shell starts again, under a new id: the broker keys exit

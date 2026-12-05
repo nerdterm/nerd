@@ -15,7 +15,7 @@ const SH: &str = "exec \"$@\"";
 const FISH: &str = "exec $argv[2..-1]";
 /// An editor pane that leaves with an error this soon did not start, one not connected by then did not connect, and a
 /// connection waiting for its pane's pid this long is closed.
-const START: Duration = Duration::from_secs(2);
+pub(super) const START: Duration = Duration::from_secs(2);
 /// A request unanswered this long is given up, so the next one may go.
 const ANSWER: Duration = Duration::from_secs(2);
 /// Connections waiting for their pane's pid at once.
@@ -1139,6 +1139,21 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (pty, _) = Pty::fake(id, std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
         (Pane::new(id, Term::new(80, 24, 100), pty, PathBuf::from("/private/tmp"), argv), theirs)
+    }
+
+    #[test]
+    fn a_tab_editor_that_did_not_start_says_so_even_as_the_last_pane_of_a_space_with_block_editors() {
+        with_app("last-editor-left", "vim", |app| {
+            app.drop_pane(1, None);
+            assert_eq!(app.spaces[0].tabs[0].layout.pane_ids(), [2], "the tab editor is the space's last pane");
+            let (ed, _peer) = socket_pane(7, editor_argv(&user_shell(), "vim", None, "/x", true));
+            app.spaces[0].files.editors.add(ed);
+            app.editors.started.insert(2, Instant::now());
+            app.drop_pane(2, Some("code 127"));
+            let notice = app.notice.clone().unwrap_or_default();
+            assert!(notice.starts_with("the editor vim did not start (exit 127)"), "{notice}");
+            assert!(app.pane(7).is_some() && app.spaces.len() == 1, "and the space stays for its block editor: {notice}");
+        });
     }
 
     #[test]

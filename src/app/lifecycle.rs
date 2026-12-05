@@ -326,6 +326,15 @@ impl App {
         let cwd = self.locate(id).map(|at| self.spaces[at.space()].cwd.clone());
         let program = self.pane(id).map(|p| program_only(&p.argv)).unwrap_or_default();
         crate::log::error(&format!("pane {id}: failed to launch {program}: {why}"));
+        // Closing it would close the space and its editors with their unsaved text: it stays, ended.
+        if self.holds_the_block(id) {
+            if let Some(Err(e)) = self.pane_mut(id).map(|p| p.pty.give_up()) {
+                crate::log::error(&format!("pane {id}: kept without a terminal: {e}"));
+            }
+            self.notice = Some(format!("failed to launch {what}: {why}; the space stays open for its editors"));
+            self.dirty = true;
+            return;
+        }
         self.notice = Some(format!("failed to launch {what}: {why}"));
         let quit = self.quit;
         self.drop_pane(id, None);

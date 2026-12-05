@@ -196,6 +196,15 @@ impl Pty {
         }
     }
 
+    /// The broker will not start this pane: it stays ended on a terminal that reads nothing, so an Update carries it as any other.
+    pub fn give_up(&mut self) -> std::io::Result<()> {
+        let Some(s) = self.starting.take() else { return Ok(()) };
+        let master = std::fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        start(self.id, &master, s.output, s.input, s.bell)?;
+        self.master = Some(master);
+        Ok(())
+    }
+
     /// An exit notice before the pid is known is decided at attach; false once attached.
     pub fn hold_exit(&mut self) -> bool {
         self.starting.as_mut().map(|s| s.exited = true).is_some()
