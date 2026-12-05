@@ -51,6 +51,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/app/lifecycle.rs", "restore", "pty-spawn", "", "pane", "a restored pane's shell"),
     ("src/app/lifecycle.rs", "restore", "pty-write", "line", "pane", "an agent's resume line you confirmed once"),
     ("src/app/model.rs", "reshell_pane", "pty-spawn", "", "pane", "the shell back after a command leaves"),
+    ("src/app/model.rs", "drop_pane", "pty-spawn", "& shell_argv ()", "pane", "a shell in place of a space's last pane while its file block holds editors"),
     ("src/app/model.rs", "restart_pane", "pty-spawn", "", "pane", "the shell again when you restart a pane's program"),
     ("src/app/model.rs", "restart_pane", "pty-write", "line", "pane", "an agent's resume line you confirmed once, typed after that restart"),
     ("src/app/input.rs", "key", "pty-write", "", "pane", "your keys"),

@@ -280,7 +280,7 @@ impl App {
         // The block's editors close with their space: its last tab takes them too.
         let of_space = |sp: &Space| sp.all_panes().count();
         match what {
-            Pending::ClosePane => 1,
+            Pending::ClosePane => 1 + self.space().filter(|sp| sp.tabs.len() == 1 && sp.tab().is_some_and(|t| t.panes.len() == 1)).map_or(0, |sp| sp.files.editors.panes.len()),
             Pending::CloseTab(i) => self
                 .space()
                 .and_then(|sp| Some(sp.tabs.get(*i)?.panes.len() + if sp.tabs.len() == 1 { sp.files.editors.panes.len() } else { 0 }))

@@ -179,11 +179,8 @@ impl App {
                 let layout = rebuilt_layout(Some(&ts.layout), &panes, ts.focused);
                 tabs.push(Tab { name: ts.name.clone(), layout, panes, isolation_new: ts.isolation_new.clone() });
             }
-            if tabs.is_empty() {
-                continue;
-            }
+            // Made even for a space that does not come back: an editor handed over is ended then, never left without its pane.
             let mut files = Files { folded: ss.files.folded, ..Default::default() };
-            files.tree = ss.files.tree.as_ref().map(|t| crate::tree::Tree::back(ss.cwd.clone(), self.cfg.tree_hidden, &t.root, t.selected.as_deref()));
             for ps in ss.files.panes.iter().filter(|_| editors) {
                 let Some(pane) = make(self, ps) else { continue };
                 self.next_id = self.next_id.max(ps.id + 1);
@@ -194,6 +191,13 @@ impl App {
                 }
                 files.editors.panes.insert(ps.id, pane);
             }
+            if tabs.is_empty() {
+                if !files.editors.panes.is_empty() {
+                    crate::log::warn(&format!("{} block editor(s) ended: no tab of their space came back", files.editors.panes.len()));
+                }
+                continue;
+            }
+            files.tree = ss.files.tree.as_ref().map(|t| crate::tree::Tree::back(ss.cwd.clone(), self.cfg.tree_hidden, &t.root, t.selected.as_deref()));
             let e = &mut files.editors;
             if !e.panes.is_empty() {
                 e.layout = Some(rebuilt_layout(ss.files.layout.as_ref(), &e.panes, ss.files.focused));
@@ -219,7 +223,8 @@ impl App {
         let trace = self.trace;
         let theme = self.theme;
         let deadline = Some(Instant::now() + DRAIN_BUDGET);
-        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
+        // Tab panes only: a restart brings no block editor back, and their screens hold unsaved text.
+        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
             p.drain(deadline, trace, &theme);
             let text = p.term.text(SCREEN_TEXT_LIMIT);
             if let Err(e) = crate::paths::write_private(&crate::session::screen_path(p.id), "tmp", &text) {
@@ -852,6 +857,10 @@ impl App {
     /// Before each frame: the tree follows the active space, and its preview is asked for when the selection moved.
     pub fn sync_tree(&mut self) {
         self.take_answers();
+        let shown = (self.active, self.spaces.len());
+        if std::mem::replace(&mut self.view.tree_space, shown) != shown {
+            self.view.tree.clear_selection();
+        }
         let active = self.active;
         for (_, sp) in self.spaces.iter_mut().enumerate().filter(|(i, _)| *i != active) {
             let stale = sp.files.asked.as_ref().is_some_and(|a| !a.shown);

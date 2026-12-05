@@ -822,14 +822,29 @@ fn discardable(untouched: &mut bool, app: &App, id: &str) -> bool {
         return kept("a window it opened is still on its way");
     }
     let Some(procs) = crate::detect::procs() else { return kept("the process table could not be read") };
+    match pane_keeps(app, &procs) {
+        Some(why) => kept(why),
+        None => true,
+    }
+}
+
+/// Why its panes keep the server, the file block's editors included: one still starting, or a program below a pane's shell.
+fn pane_keeps(app: &App, procs: &[crate::detect::Proc]) -> Option<&'static str> {
     for p in app.all_panes() {
         match p.pty.shell_pid() {
-            None => return kept("a pane is still starting"),
-            Some(shell) if !crate::detect::descendants(&procs, shell as i32).is_empty() => return kept("a program runs in a pane"),
+            None => return Some("a pane is still starting"),
+            Some(shell) if !crate::detect::descendants(procs, shell as i32).is_empty() => return Some("a program runs in a pane"),
             Some(_) => {}
         }
     }
-    true
+    None
+}
+
+/// Every pane's process, the file block's editors included, goes to `kill`.
+fn end_panes(app: &App, mut kill: impl FnMut(crate::layout::PaneId)) {
+    for p in app.all_panes() {
+        kill(p.id);
+    }
 }
 
 /// Ends a server nothing was done in and leaves nothing of it: no screen dump, no snapshot, no folder.
@@ -840,9 +855,7 @@ fn discard(app: &mut App, id: &str) -> bool {
         return false;
     }
     if let Some(b) = crate::broker::handle() {
-        for p in app.all_panes().map(|p| &p.id) {
-            b.kill(*p);
-        }
+        end_panes(app, |id| b.kill(id));
     }
     app.plugins.stop_all();
     crate::isolation::remove_shared();
@@ -1100,6 +1113,28 @@ fn sandbox_notice(status: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_block_editor_keeps_an_untouched_server_and_is_ended_with_a_discarded_one() {
+        use crate::app::{App, Pane, Space, Tab};
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut app = App::new(crate::config::Config::default());
+        let pane = |id, pty| Pane::new(id, crate::term::Term::new(80, 24, 100), pty, "/".into(), Vec::new());
+        let (mut pty, _tx) = crate::pty::Pty::fake(1, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
+        pty.child_pid = Some(sleeper.id());
+        let tab = Tab { name: None, layout: crate::layout::Layout::new(1), panes: [(1, pane(1, pty))].into(), isolation_new: None };
+        app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
+        let procs = crate::detect::procs().unwrap();
+        assert_eq!(super::pane_keeps(&app, &procs), None, "a shell with nothing below it keeps nothing");
+        app.spaces[0].files.editors.panes.insert(5, pane(5, crate::pty::Pty::waiting(5, 80, 24, app.bell.clone())));
+        assert_eq!(super::pane_keeps(&app, &procs), Some("a pane is still starting"), "the block's editor counts");
+        let mut ended = Vec::new();
+        super::end_panes(&app, |id| ended.push(id));
+        ended.sort();
+        assert_eq!(ended, [1, 5], "a discard ends the block's editor too");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
     #[test]
     fn a_sandbox_warning_at_attach_does_not_lose_the_resume_notice() {
         crate::config::tests::with_temp_home(|| {

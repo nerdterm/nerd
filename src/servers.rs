@@ -97,7 +97,7 @@ pub fn clear_untouched(id: &str) {
     }
 }
 
-/// More than one space, tab or pane, a name, isolation, an agent: something was done in the server.
+/// More than one space, tab or pane, a name, isolation, an agent, an editor in a file block: something was done in the server.
 /// A `cd`, a title, a size or closing its only pane is not; they change the snapshot at every prompt.
 pub fn touched(s: &crate::session::WorkspaceSnapshot, agent_seen: bool) -> bool {
     let tabs = || s.spaces.iter().flat_map(|sp| &sp.tabs);
@@ -109,6 +109,7 @@ pub fn touched(s: &crate::session::WorkspaceSnapshot, agent_seen: bool) -> bool 
         || s.spaces.iter().any(|sp| sp.name.is_some() || sp.isolation_new.is_some())
         || tabs().any(|t| t.name.is_some() || t.isolation_new.is_some())
         || panes().any(|p| p.label.is_some() || p.agent_session.is_some() || !p.isolation.is_open())
+        || s.spaces.iter().any(|sp| !sp.files.panes.is_empty())
 }
 
 /// When a session last attached, else when a snapshot with a space in it was saved: an empty one
@@ -530,7 +531,7 @@ mod tests {
     #[test]
     fn each_structural_change_is_a_touch() {
         type Change = fn(&mut crate::session::WorkspaceSnapshot);
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 11] = [
             ("a second space", |s| s.spaces.push(s.spaces[0].clone())),
             ("a second tab", |s| {
                 let t = s.spaces[0].tabs[0].clone();
@@ -548,6 +549,11 @@ mod tests {
             ("a pane's isolation", |s| s.spaces[0].tabs[0].panes[0].isolation.files = crate::policy::Files::Folder),
             ("a space's isolation for new panes", |s| s.spaces[0].isolation_new = Some(Default::default())),
             ("a tab's isolation for new panes", |s| s.spaces[0].tabs[0].isolation_new = Some(Default::default())),
+            ("an editor in the file block, which a discard would kill with its unsaved text", |s| {
+                let mut p = s.spaces[0].tabs[0].panes[0].clone();
+                p.id = 2;
+                s.spaces[0].files.panes.push(p);
+            }),
         ];
         for (what, change) in changes {
             let mut s = one_shell();

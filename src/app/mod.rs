@@ -280,6 +280,8 @@ pub struct ViewState {
     /// Preview column to the left of the tree, if it fit.
     pub preview_rect: Option<Rect>,
     pub tree: crate::tree::TreeView,
+    /// The shown space as (index, number of spaces) when `tree` last synced: another one drops the preview's selection.
+    pub tree_space: (usize, usize),
     /// The subagent section's place and buttons.
     pub run: crate::run::RunView,
     /// Where the open dialog put its rows and buttons.
@@ -1911,6 +1913,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&out).contains("a=d,d=i,i=1"), "the picture goes under the notice card");
         app.notice = None;
         assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it closes");
+        // Another space, with no tree of its own: the picture goes, and comes back with its space.
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        app.active = 1;
+        assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=d,d=i,i=1"), "the picture goes with the space that showed it");
+        app.active = 0;
+        assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it shows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2423,6 +2431,28 @@ mod tests {
     fn select(app: &mut App, p: &std::path::Path) {
         app.tree_mut().unwrap().select_path(p);
         screen(app);
+    }
+
+    #[test]
+    fn a_selection_in_the_preview_stays_with_its_space() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, a) = tree_on("preview-selection-space", &[("one.txt", "first line of the file\nsecond line\n")]);
+        app.spaces.push(Space { name: None, cwd: a.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        app.toggle_tree();
+        until(&mut app, "the preview", |a| screen(a).contains("first line of the file"));
+        let r = app.view.preview_rect.expect("the preview is drawn");
+        mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 4, r.y + 3));
+        mouse_at(&mut app, MouseEventKind::Drag(MouseButton::Left), (r.x + 10, r.y + 3));
+        screen(&mut app);
+        assert!(app.view.tree.selecting(), "a selection is being made in a's preview");
+        app.active = 1;
+        app.toggle_tree();
+        screen(&mut app);
+        assert!(!app.view.tree.selecting(), "b's preview shows none of it");
+        app.active = 0;
+        screen(&mut app);
+        assert!(!app.view.tree.selecting(), "and it is gone when a shows again");
+        let _ = std::fs::remove_dir_all(&a);
     }
 
     #[test]
@@ -5244,11 +5274,16 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "{}").unwrap();
             let (mut app, dir) = tree_on("tree-hidden-live", &[(".dot", "x"), ("a.txt", "x")]);
+            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+            app.active = 1;
+            app.toggle_tree();
+            app.active = 0;
             app.toggle_tree();
             assert!(screen(&mut app).contains(".dot"));
             std::fs::write(&path, r#"{"tree_hidden": false}"#).unwrap();
             app.reload_cfg();
             assert!(!screen(&mut app).contains(".dot"), "the changed value reaches the open tree");
+            assert!(app.spaces[1].files.tree.as_ref().is_some_and(|t| !t.hidden()), "and a hidden space's tree too");
             app.run_action(Action::TreeHidden, &MenuCtx::Tree(dir.join("a.txt")));
             assert!(screen(&mut app).contains(".dot"));
             std::fs::write(&path, r#"{"tree_hidden": false, "pane_gap": 2}"#).unwrap();
@@ -6004,6 +6039,11 @@ mod tests {
         let pane = starting_pane(&app, 5, &["/bin/sh"]);
         app.spaces[0].files.editors.add(pane);
         assert!(app.spawn_wait().is_some(), "an Update waits for it too");
+        app.pane_mut(5).unwrap().pty.overdue();
+        let pane = starting_pane(&app, 2, &["/bin/sh"]);
+        app.spaces[0].tabs[1].panes.insert(2, pane);
+        assert!(!app.spawned((2, Ok((None, master().0)))));
+        assert!(!app.tick_spawns() && app.pane(5).is_some(), "any answer from the broker resets the block editor's wait too");
         assert!(!app.spawned((5, Ok((None, master().0)))));
         assert!(app.pane(5).is_some_and(|p| !p.pty.starting()), "attached");
         let pane = starting_pane(&app, 6, &["/bin/sh"]);
@@ -6011,7 +6051,116 @@ mod tests {
         app.pane_mut(6).unwrap().pty.overdue();
         assert!(app.tick_spawns());
         assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only the failed one closed");
+        let next = app.next_id;
         assert!(!app.restart_pane(5), "a block editor is never given a shell");
+        assert_eq!(app.next_id, next, "not even tried: no id was taken for one");
+        assert!(app.spaces[0].files.editors.panes.get(&5).is_some_and(|p| p.argv == ["/bin/sh"]), "pane 5 is as it was");
+    }
+
+    #[test]
+    fn a_block_editor_is_probed_and_ticked_like_a_tab_pane() {
+        crate::session::tests::with_temp_state_dir("block-probe", || {
+            let mut app = with_one_space();
+            let (mut pane, _tx) = fed_pane(&app, 5, None);
+            // No agent: the probe then leaves the hook's state files alone.
+            (pane.agent, pane.pty.child_pid, pane.cwd) = (None, Some(std::process::id()), PathBuf::from("/nonexistent"));
+            app.spaces[0].files.editors.add(pane);
+            app.pane_mut(5).unwrap().pty.stalled = true;
+            app.probed_at = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+            app.tick_states();
+            assert_eq!(app.notice.as_deref(), Some("pane is not reading input"), "its state is ticked");
+            let here = std::env::current_dir().unwrap();
+            until(&mut app, "the probe's answer for the block editor", |a| a.pane(5).is_some_and(|p| p.cwd == here));
+        });
+    }
+
+    #[test]
+    fn a_stop_dumps_tab_panes_and_never_a_block_editor_s_unsaved_text() {
+        crate::session::tests::with_temp_state_dir("block-dump", || {
+            let mut app = with_one_space();
+            let (shell, _t1) = fed_pane(&app, 1, None);
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            let (ed, _t2) = fed_pane(&app, 5, None);
+            app.spaces[0].files.editors.add(ed);
+            app.dump_screens();
+            assert!(crate::session::screen_path(1).exists());
+            assert!(!crate::session::screen_path(5).exists(), "a restart brings no editor back to show it");
+        });
+    }
+
+    #[test]
+    fn a_block_editor_hears_the_theme_turn() {
+        use std::io::Read;
+        let mut app = with_one_space();
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (pty, _tx) = Pty::fake(5, std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+        let mut pane = Pane::new(5, Term::new(80, 24, 100), pty, PathBuf::from("/"), Vec::new());
+        pane.term.theme_notify = true;
+        app.spaces[0].files.editors.add(pane);
+        app.cfg.theme = crate::config::ThemeMode::Auto;
+        app.caps.dark = Some(!app.theme_dark);
+        app.apply_theme();
+        theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut got = [0u8; 64];
+        let n = theirs.read(&mut got).unwrap();
+        assert_eq!(&got[..n], crate::term::theme_report(app.theme_dark).as_slice());
+    }
+
+    #[test]
+    fn the_last_pane_of_a_space_with_block_editors_leaving_gets_a_shell_and_the_space_stays() {
+        let one_shell = |app: &mut App| {
+            app.spaces[0].tabs.truncate(1);
+            let (mut shell, tx) = fed_pane(app, 1, None);
+            shell.argv = shell_argv();
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            drop(tx);
+        };
+        let leave = |app: &mut App| {
+            app.exited((1, Some("code 0".into())));
+            while app.pump_pty(Duration::from_millis(20)).1 {}
+            app.settle_exits_at(Instant::now() + Duration::from_secs(1));
+        };
+        let mut app = with_one_space();
+        one_shell(&mut app);
+        leave(&mut app);
+        assert!(app.spaces.is_empty(), "with no editor in its block the space closes, as before");
+
+        let mut app = with_one_space();
+        one_shell(&mut app);
+        let (ed, _t) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        let body = match app.confirm_overlay(Pending::ClosePane) {
+            Overlay::Confirm(c, _) => c.body.clone(),
+            _ => panic!("close pane asks"),
+        };
+        assert!(body.starts_with("2 panes will close"), "closing that pane takes the space and its editor: {body}");
+        // No broker in a unit test: no shell starts, and the pane stays rather than the space going.
+        leave(&mut app);
+        assert!(app.pane(1).is_some() && app.pane(5).is_some() && app.spaces.len() == 1, "nothing closed");
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("stays open for its editors")), "{:?}", app.notice);
+        let new = app.next_id;
+        app.shell_in_place(1, |id, _| Ok(Pty::fake(id, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap()).0));
+        let tab = &app.spaces[0].tabs[0];
+        assert_eq!((tab.layout.pane_ids(), tab.panes.get(&new).map(|p| p.argv.clone())), (vec![new], Some(shell_argv())), "a shell took its place");
+        assert!(app.pane(1).is_none() && app.pane(5).is_some(), "the editor stays");
+    }
+
+    #[test]
+    fn a_space_that_does_not_come_back_ends_the_editors_handed_over_with_it() {
+        let mut app = App::new(Config::default());
+        let ed = PaneSnapshot { id: 5, cwd: "/".into(), argv: editor::editor_argv(&user_shell(), "vim", None, "/x", true), agent_session: None, agent: crate::session::default_agent(), label: None, title: None, cols: 80, rows: 24, isolation: Default::default() };
+        let shell = PaneSnapshot { id: 1, argv: shell_argv(), ..ed.clone() };
+        let tab = TabSnapshot { name: None, layout: crate::layout::Snapshot::Pane(1), panes: vec![shell], focused: 1, isolation_new: None };
+        let files = crate::session::FilesSnapshot { layout: Some(crate::layout::Snapshot::Pane(5)), focused: 5, panes: vec![ed], ..Default::default() };
+        let snap = WorkspaceSnapshot { version: 2, active_space: 0, spaces: vec![SpaceSnapshot { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files }] };
+        let mut made = Vec::new();
+        // The tab's shell did not survive the handover; its editor did.
+        app.rebuild_tabs(&snap, true, |a, ps| {
+            made.push(ps.id);
+            (ps.id == 5).then(|| Pane { argv: ps.argv.clone(), ..fed_pane(a, 5, None).0 })
+        });
+        assert!(app.spaces.is_empty());
+        assert_eq!(made, [1, 5], "the editor's descriptor was taken up, and its pane dropped with the space, not left open");
     }
 
     #[test]

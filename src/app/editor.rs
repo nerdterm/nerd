@@ -1142,6 +1142,18 @@ mod tests {
     }
 
     #[test]
+    fn a_block_editor_keeps_its_channel_when_another_pane_closes() {
+        with_app("block-forget", "vim", |app| {
+            let (ed, _peer) = socket_pane(7, editor_argv(&user_shell(), "vim", None, "/x", true));
+            app.spaces[0].files.editors.add(ed);
+            let (ours, _editor) = UnixStream::pair().unwrap();
+            app.editors.channels.insert(7, Channel::open(ours, Wire::Json, 1, 7, app.editors.tx.clone(), app.bell.clone()).unwrap());
+            app.drop_pane(2, None);
+            assert!(app.pane(2).is_none() && app.editors.channels.contains_key(&7), "only the closed pane's channel goes");
+        });
+    }
+
+    #[test]
     fn a_block_editor_crosses_an_update_with_its_channel_and_a_shell_never_lands_in_the_block() {
         crate::session::tests::with_temp_state_dir("block-update", || {
             let mut old = App::new(Config::default());

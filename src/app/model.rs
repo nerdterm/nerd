@@ -468,6 +468,14 @@ impl App {
             self.dirty = true;
             return;
         }
+        let sp = &self.spaces[si];
+        if exit.is_some() && sp.tabs.len() == 1 && sp.tabs[ti].layout.pane_count() == 1 && !sp.files.editors.panes.is_empty() {
+            let bell = self.bell.clone();
+            self.shell_in_place(id, |new, ps| Pty::spawn(new, &shell_argv(), &ps.cwd, ps.cols, ps.rows, bell, &ps.isolation));
+            self.forget_closed_panes();
+            self.dirty = true;
+            return;
+        }
         if let Some(how) = exit {
             self.editor_left(id, how);
             crate::log::info(&format!("pane {id} closed: its process left ({how})"));
@@ -524,6 +532,24 @@ impl App {
         true
     }
 
+    /// The space's last pane left on its own while its block holds editors: a fresh shell under a new id takes its
+    /// place, so the space and the editors' unsaved text stay. When no shell starts, the pane stays as it was, with a notice.
+    pub(super) fn shell_in_place(&mut self, id: PaneId, spawn: impl FnOnce(PaneId, &PaneSnapshot) -> std::io::Result<Pty>) {
+        let Some(ps) = self.pane(id).map(pane_snapshot) else { return };
+        let new = self.alloc_id();
+        match spawn(new, &ps) {
+            Ok(pty) => {
+                if self.restarted(id, new, pty, None, argv_name(&shell_argv())) {
+                    crate::log::info(&format!("pane {id}: the space's last pane left while its file block holds editors; a shell took its place as pane {new}"));
+                }
+            }
+            Err(e) => {
+                crate::log::error(&format!("pane {id}: the space's last pane left and no shell would start in its place: {e}"));
+                self.notice = Some(format!("pane {id}: the shell would not start again: {e}; the space stays open for its editors"));
+            }
+        }
+    }
+
     /// The pane's program stops and its shell starts again, under a new id: the broker keys exit
     /// notices by id, and the old program's arrives after the kill. False: no such pane, or still starting.
     pub(crate) fn restart_pane(&mut self, id: PaneId) -> bool {
@@ -551,7 +577,11 @@ impl App {
             pty.write(line.as_bytes());
         }
         let command = argv_name(launch.as_deref().unwrap_or(&shell_argv()));
-        self.restarted(id, new, pty, session, command)
+        let done = self.restarted(id, new, pty, session, command);
+        if done {
+            crate::log::info(&format!("pane {id}: restarted by the owner as pane {new}"));
+        }
+        done
     }
 
     /// Pane `id` becomes pane `new` in the same place, with `pty` and what it keeps of the old one.
@@ -580,7 +610,6 @@ impl App {
         self.run_widths.remove(&id);
         self.mail.owner_typed.remove(&id);
         crate::hook::clear_state(id);
-        crate::log::info(&format!("pane {id}: restarted by the owner as pane {new}"));
         self.dirty = true;
         true
     }
