@@ -111,6 +111,7 @@ impl App {
             // Only what is queued now: a pane that keeps printing must not hold the Update.
             p.drain(deadline, trace, &theme);
             let fd = p.pty.export_fd()?;
+            let (channel, channel_next) = self.editors.handover(p.id)?;
             let (since, unseen) = p.term.activity();
             crate::paths::write_private(&crate::session::handover_dump_path(p.id), "tmp", &p.term.dump())?;
             out.push(crate::session::PaneHandover {
@@ -124,6 +125,8 @@ impl App {
                 changed_ms_ago: since.map(|d| d.as_millis() as u64),
                 unseen,
                 wrapped: p.pty.wrapped,
+                channel,
+                channel_next,
             });
         }
         Ok(out)
@@ -150,6 +153,11 @@ impl App {
             term.carry(ph.changed_ms_ago.map(Duration::from_millis), ph.unseen);
             Some(Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) })
         });
+        for ph in &h.panes {
+            if let Some(fd) = ph.channel {
+                self.adopt_channel(ph.id, fd, ph.channel_next);
+            }
+        }
         !self.spaces.is_empty()
     }
 

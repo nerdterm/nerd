@@ -326,8 +326,7 @@ impl App {
     fn forget_closed_panes(&mut self) {
         let live: std::collections::HashSet<PaneId> = self.spaces.iter().flat_map(|s| s.tabs.iter().flat_map(|t| t.panes.keys().copied())).collect();
         self.mail.owner_typed.retain(|p, _| live.contains(p));
-        self.editor_started.retain(|p, _| live.contains(p));
-        self.editor_typed.retain(|p, _| live.contains(p));
+        self.editors.forget(&live);
     }
 
     /// Puts a shell back into a pane whose process was something else. Returns false for a
@@ -338,7 +337,7 @@ impl App {
         let panes = &mut self.spaces[si].tabs[ti].panes;
         let Some(old) = panes.remove(&id) else { return false };
         // A shell for a pane still starting would reuse an id with the broker's reply in flight; an editor pane closes with its editor.
-        if !pane_was_a_command(&old.argv, &shell) || super::editor::editor_kind(&old.argv).is_some() || old.pty.starting() {
+        if !pane_was_a_command(&old.argv, &shell) || super::editor::started_editor(&old.argv) || old.pty.starting() {
             panes.insert(id, old);
             return false;
         }

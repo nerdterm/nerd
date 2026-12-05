@@ -58,9 +58,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/app/input.rs", "mouse", "pty-write", "", "pane", "your mouse, to a program that asked for it"),
     ("src/app/input.rs", "paste_into", "pty-write", "", "pane", "what you paste, and a message nerd types into an agent's pane at its idle prompt, its frame first"),
     ("src/app/deliver.rs", "submit_typed", "pty-write", "", "pane", "the carriage return 150 ms after a typed message"),
-    ("src/app/editor.rs", "editor_pane", "pane-open", "argv", "pane", "an editor pane for a file you open from the file tree"),
-    ("src/app/editor.rs", "type_open", "pty-write", "", "pane", "the keys that bring an editor nerd started to its normal mode"),
-    ("src/app/editor.rs", "tick_editor", "pty-write", "", "pane", "that editor's open command, 50 ms later, or once helix printed nothing for 100 ms"),
+    ("src/app/editor.rs", "editor_pane", "pane-open", "argv", "pane", "an editor pane for a file you open from the file tree, told to connect to nerd's editor socket"),
     ("src/hook.rs", "relay_cmd", "spawn", "\"/bin/sh\"", "pane", "the hook's answer for an isolated pane: a waiting message or nerd's note, handed to the agent"),
     // local: these never leave the Mac.
     ("src/app/remote.rs", "open_outside_tmux", "pty-spawn", "", "local", "opens a terminal window for a nerd on this Mac"),
@@ -448,6 +446,17 @@ fn the_pane_paragraph_names_the_note_at_a_sessions_start() {
     let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/privacy-and-security.md")).unwrap();
     let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
     assert!(row.contains("at a session's start"), "nerd's note to an agent goes to its provider: {row}");
+}
+
+/// Unix sockets are not scanned: the editor socket, nerd's one way into an editor it started, is stated in the pane paragraph.
+#[test]
+fn the_pane_paragraph_names_the_editor_socket_and_no_typing_into_editors() {
+    let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/privacy-and-security.md")).unwrap();
+    let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
+    assert!(row.contains("editor socket") && row.contains("requests to open a file"), "the editor's channel is a door into a pane: {row}");
+    assert!(row.contains("types nothing into it") && !row.contains("`:tabedit`"), "nerd no longer types into editors: {row}");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session.rs")).unwrap();
+    assert!(src.contains("with_extension(\"esock\")"), "the editor socket the paragraph names");
 }
 
 /// The scan's own coverage: each shape a door was once hidden in must still be reported.

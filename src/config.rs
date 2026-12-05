@@ -36,7 +36,7 @@ pub struct Config {
     pub tree_width: u16,
     /// A tree opens with hidden entries shown; the switch in the tree flips it for that tree.
     pub tree_hidden: bool,
-    /// What Open in editor starts, split on whitespace; empty: the server's `EDITOR`, then `vi`.
+    /// What Open in editor starts, split on whitespace; empty: the server's `EDITOR`, then `vi`; nvim, vim or vi only.
     pub editor: String,
     /// If the preview doesn't fit next to the tree, it goes under it instead.
     pub preview_width: u16,

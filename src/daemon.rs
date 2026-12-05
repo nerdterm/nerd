@@ -35,6 +35,7 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(crate::session::plugin_socket_path());
     let _ = std::fs::remove_file(crate::session::msock_path());
+    let _ = std::fs::remove_file(crate::session::esock_path());
     crate::isolation::remove_shared();
 }
 
@@ -158,10 +159,12 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     crate::policy::init();
     let plugin_listener;
     let msock_listener;
+    let esock_listener;
     let listener = match &handover {
         Some(h) => {
             plugin_listener = crate::plugins::bind(&crate::session::plugin_socket_path());
             msock_listener = crate::msock::bind(&crate::session::msock_path());
+            esock_listener = crate::esock::bind(&crate::session::esock_path());
             let l = unsafe { UnixListener::from_raw_fd(h.listener_fd) };
             nix::fcntl::fcntl(h.listener_fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))?;
             l
@@ -173,6 +176,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             // The plugin socket first: whoever sees the main socket may already look for it.
             plugin_listener = crate::plugins::bind(&crate::session::plugin_socket_path());
             msock_listener = crate::msock::bind(&crate::session::msock_path());
+            esock_listener = crate::esock::bind(&crate::session::esock_path());
             let _ = std::fs::remove_file(&path);
             let l = UnixListener::bind(&path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -247,6 +251,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     }
 
     let mut app = App::with_bell(cfg, bell.clone());
+    match esock_listener {
+        Ok(l) => app.listen_editors(l),
+        Err(e) => error(&format!("editor socket failed: {e}; editors nerd starts open only the file they start with")),
+    }
     app.waiting = waiting.clone();
     app.plugins.autostart = true;
     if broken {
@@ -1013,7 +1021,7 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
         let broker_fd = broker.export_fd()?;
         nix::fcntl::fcntl(listener_fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()))?;
         let client = sink.export_fd().map(|fd| (current, fd, app.screen.width, app.screen.height, app.caps.mux));
-        inherited.extend(panes.iter().map(|p| p.fd).chain([broker_fd, listener_fd]).chain(client.map(|c| c.1)));
+        inherited.extend(panes.iter().map(|p| p.fd).chain(panes.iter().filter_map(|p| p.channel)).chain([broker_fd, listener_fd]).chain(client.map(|c| c.1)));
         let h = crate::session::Handover {
             snapshot: app.snapshot(),
             panes,

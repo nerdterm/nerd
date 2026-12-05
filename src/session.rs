@@ -89,6 +89,11 @@ pub struct PaneHandover {
     /// Started through `nerd --pane-exec`: its shell is below the wrapper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
+    /// An editor pane's connection to the editor socket, kept open across exec, and the id its next request takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<i32>,
+    #[serde(default)]
+    pub channel_next: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -176,6 +181,11 @@ pub fn plugin_socket_path() -> PathBuf {
 /// Agents in panes send and read messages here.
 pub fn msock_path() -> PathBuf {
     socket_path().with_extension("msock")
+}
+
+/// Editors nerd started connect here for their open requests.
+pub fn esock_path() -> PathBuf {
+    socket_path().with_extension("esock")
 }
 
 /// Where the broker for plugins connects back once, after an update from an older broker.
@@ -1002,7 +1012,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0 };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),

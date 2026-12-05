@@ -218,6 +218,8 @@ struct Places {
     agent: Option<PathBuf>,
     /// The server's own sockets by path: `NERD_SOCKET` may put them outside `root`.
     nerd: Vec<PathBuf>,
+    /// The editor socket, which every pane reaches as the message socket: an editor nerd started connects there.
+    esock: Option<PathBuf>,
     /// Control sockets of the terminal and multiplexers nerd runs inside, from the environment.
     outer: Vec<PathBuf>,
     /// The pane's own temp folder, tmux's, Zellij's and screen's too, when the wrapper made it.
@@ -261,6 +263,7 @@ impl Places {
             run: "/private/var/run".into(),
             agent: std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).filter(|p| p.is_absolute()),
             nerd: Vec::new(),
+            esock: None,
             outer: outer(|k| std::env::var(k).ok(), &tmp_dir(), crate::policy::owner_uid()),
             mux: mux.map(Path::to_path_buf),
             home,
@@ -361,7 +364,7 @@ const LAUNCH: &str = "(deny lsopen)\n(deny job-creation)\n(deny appleevent-send)
 #[allow(clippy::too_many_arguments)]
 pub fn profile(files: &Files, network: &Network, cwd: &Path, msock: &Path, sock: Option<&Path>, port: Option<u16>, plugins: &BTreeSet<String>, mux: Option<&Path>) -> Result<String, String> {
     let nerd = sock.map(|s| ["sock", "psock", "xsock"].map(|e| crate::plugins::canon(&s.with_extension(e))).to_vec()).unwrap_or_default();
-    let p = Places { nerd, ..Places::here(plugins, mux)? };
+    let p = Places { nerd, esock: sock.map(|s| s.with_extension("esock")), ..Places::here(plugins, mux)? };
     if *files == Files::Folder {
         p.make_agent_folders();
     }
@@ -483,6 +486,7 @@ fn text(p: &Places, files: &Files, network: &Network, cwd: &Path, msock: &Path, 
     let root = canon(&p.root);
     let tmp = canon(&p.tmp);
     let msock = quote(&canon(msock))?;
+    let esock = p.esock.as_ref().map(|e| quote(&canon(e)).map(|e| format!(" (literal {e})"))).transpose()?.unwrap_or_default();
     // Only its folder is resolved: a link planted at the mux path must not become what the allows name.
     let mux = p.mux.as_ref().map(|m| quote(&canon(m.parent().unwrap_or(Path::new("/"))).join(m.file_name().unwrap_or_default()))).transpose()?;
     let mux_allow = |op: &str| mux.as_ref().map_or(String::new(), |m| format!("(allow {op} (subpath {m}))\n"));
@@ -601,7 +605,7 @@ fn text(p: &Places, files: &Files, network: &Network, cwd: &Path, msock: &Path, 
                 "(deny file-write-unlink (require-all (vnode-type SOCKET){keep}{not_mux}))\n(deny file-write-unlink (require-all (vnode-type SOCKET) (require-any {head}{tail})))\n\
                  (deny file-write-unlink (require-all (vnode-type DIRECTORY) (require-any{shared}){keep}{not_mux}))\n\
                  (deny network-outbound (remote unix-socket))\n{cwd_allow}(deny network-outbound {head}{muxes}{tail})\n\
-                 (allow network-outbound (literal {msock}) (literal \"/private/var/run/mDNSResponder\") (literal \"/private/var/run/syslog\"))\n{}",
+                 (allow network-outbound (literal {msock}){esock} (literal \"/private/var/run/mDNSResponder\") (literal \"/private/var/run/syslog\"))\n{}",
                 mux_allow("network-outbound"),
             );
         }
@@ -612,7 +616,7 @@ fn text(p: &Places, files: &Files, network: &Network, cwd: &Path, msock: &Path, 
                 (_, Some(port)) => port.to_string(),
                 _ => return Err("only these providers needs the proxy's port".into()),
             };
-            out += &format!("(deny network*)\n(allow network-bind network-inbound (local unix-socket))\n(allow network-outbound (literal {msock}))\n(allow network-outbound (remote ip \"localhost:{local}\"))\n");
+            out += &format!("(deny network*)\n(allow network-bind network-inbound (local unix-socket))\n(allow network-outbound (literal {msock}){esock})\n(allow network-outbound (remote ip \"localhost:{local}\"))\n");
         }
     }
     Ok(out)
@@ -879,6 +883,7 @@ mod tests {
             run: d.join("run"),
             agent: Some(d.join("agent/s.sock")),
             nerd: vec![],
+            esock: None,
             outer: vec![],
             mux: Some(d.join("tmp/nm2")),
             home,
@@ -950,6 +955,7 @@ mod tests {
             run: "/private/var/run".into(),
             agent: Some("/Users/u/.1p/agent.sock".into()),
             nerd: vec![],
+            esock: None,
             outer: vec!["/k/kitty.sock".into()],
             mux: Some("/private/var/folders/ab/T/nm7".into()),
         };
@@ -1715,11 +1721,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unlisted_unix_socket_is_refused_and_the_msock_is_reached() {
+    fn an_unlisted_unix_socket_is_refused_and_the_msock_and_esock_are_reached() {
         let base = PathBuf::from(format!("/tmp/nt-s5-{}-sock", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let (own, msock, daemon) = (base.join("s.sock"), base.join("m.sock"), base.join("home/.codex/app-server-daemon/d.sock"));
+        let esock = base.join("e.sock");
         // launchd's ssh agent, the pane's own agent elsewhere, Docker's sockets, colima's.
         // Names no account or session uses: digits only, so the multiplexers' patterns cover them.
         let (tmux, zellij) = (PathBuf::from(format!("/private/tmp/tmux-{}{}", u32::MAX, std::process::id())), PathBuf::from(format!("/private/tmp/zellij-{}{}", u32::MAX, std::process::id())));
@@ -1763,7 +1770,7 @@ mod tests {
         let (held, held_tmp) = (base.join("tmp/hold/s.sock"), PathBuf::from(format!("/private/tmp/nt-s5-{}-hold/s.sock", std::process::id())));
         let _hold = Clear(vec![held_tmp.parent().unwrap().to_path_buf()]);
         let (at_home, cred, gpg, cache) = (base.join("home/x.sock"), base.join("home/.cache/git/credential/socket"), base.join("home/.gnupg/S.gpg-agent"), base.join("home/.cache/c.sock"));
-        let _l: Vec<_> = [&own, &msock, &daemon, &other, &mine, &near, &work, &temp, &shared, &podman, &real.0, &moved, &held, &held_tmp, &at_home, &cred, &gpg, &cache].into_iter().chain(&owners).map(|p| {
+        let _l: Vec<_> = [&own, &msock, &esock, &daemon, &other, &mine, &near, &work, &temp, &shared, &podman, &real.0, &moved, &held, &held_tmp, &at_home, &cred, &gpg, &cache].into_iter().chain(&owners).map(|p| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::os::unix::net::UnixListener::bind(p).unwrap()
         }).collect();
@@ -1775,12 +1782,15 @@ mod tests {
         let control = base.join("home/.codex/app-server-control/app-server-control.sock");
         std::fs::create_dir_all(control.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&codex[0], &control).unwrap();
-        let places = Places { outer: vec![base.join("kitty/k.sock")], ..places(&base) };
+        let places = Places { outer: vec![base.join("kitty/k.sock")], esock: Some(esock.clone()), ..places(&base) };
         for (files, network) in [(Files::Everything, Network::None), (Files::Folder, Network::Providers(Vec::new())), (Files::Folder, Network::None), (Files::Folder, Network::Open)] {
             let profile = text(&places, &files, &network, &base.join("work"), &msock, Some(9)).unwrap();
             let connect = |p: &Path| sandboxed(&profile, &format!("/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => \"{}\") or exit 1'", p.display()));
             let Some(rc) = connect(&msock) else { return };
             assert_eq!(rc, 0, "the msock: {files:?} {network:?}");
+            assert_eq!(connect(&esock), Some(0), "the esock: {files:?} {network:?}");
+            let without = text(&Places { esock: None, ..self::places(&base) }, &files, &network, &base.join("work"), &msock, Some(9)).unwrap();
+            assert_ne!(sandboxed(&without, &format!("/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => \"{}\") or exit 1'", esock.display())), Some(0), "only as the editor socket: {files:?} {network:?}");
             let open = network == Network::Open;
             for (p, what) in [(&own, "an unnamed socket in /private/tmp"), (&shared, "one in the shared temp folder"), (&real.0, "one in this Mac's temp folder")] {
                 assert_ne!(connect(p), Some(0), "{what}: {files:?} {network:?}");

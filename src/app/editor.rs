@@ -1,74 +1,76 @@
-//! Open in editor: a file from the tree goes into an editor pane nerd started, or into a new one.
+//! Open in editor: a file from the tree goes to an editor nerd started, as a request on that editor's channel, or
+//! into a new editor pane. nerd never types into an editor.
+
+use std::os::fd::RawFd;
+use std::sync::mpsc::{Receiver, Sender};
 
 use super::*;
 use super::commands::CONTROL_NAME;
+use crate::esock::{Channel, Hello, Opened, Said, Wire};
 
 /// Marks a pane nerd started as an editor; `editor_kind` reads it back from the pane's argv, which outlives an Update.
 const MARKER: &str = "nerd-editor";
 const SH: &str = "exec \"$@\"";
 // ceiling: fish's form is unverified (no fish on the Mac it was written on); the way past is a live check under fish.
 const FISH: &str = "exec $argv[2..-1]";
-/// vim's open command waits this long after the keys that reach normal mode.
-const PAUSE: Duration = Duration::from_millis(50);
-/// helix reads Escape and `:` arriving in one read as Option + colon: its open command waits until the pane printed
-/// nothing for `QUIET` after the Escape (whose own redraw does not count), and is dropped for a new pane after `SETTLE`.
-// ceiling: a helix busy without printing for half a second (a folder of thousands of entries) still reads both writes at once; the way past is a remote API.
-const QUIET: Duration = Duration::from_millis(100);
-const SETTLE: Duration = Duration::from_secs(1);
-/// helix stays busy for seconds after an open: nerd types into it again only after this, and only once it printed nothing for `PRINTED`.
-const TYPED: Duration = Duration::from_secs(3);
-const PRINTED: Duration = Duration::from_millis(500);
-/// An editor pane that leaves with an error this soon did not start: its editor is missing, or refused its arguments.
+/// An editor pane that leaves with an error this soon did not start, one not connected by then did not connect, and a
+/// connection waiting for its pane's pid this long is closed.
 const START: Duration = Duration::from_secs(2);
+/// A request unanswered this long is given up, so the next one may go.
+const ANSWER: Duration = Duration::from_secs(2);
+/// Connections waiting for their pane's pid at once.
+const HELD: usize = 8;
 const ACCOUNT: &str = "Open in editor: not beside another account's pane";
+const READ_ONLY: &str = "opened read-only: it has a swap file (another vim, or one that crashed)";
+/// Where nvim and vim are looked for in place of an editor nerd does not support.
+const DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 
-/// What nerd knows of an editor it started: vi, vim and nvim, and helix, take a file while open; any other does not.
+/// The editors nerd starts: nvim, and vim, which vi is on macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EditorKind {
+    Nvim,
     Vim,
-    Helix,
-    Other,
 }
 
 impl EditorKind {
-    /// The executables nerd types into for this kind: whatever else runs in front (a program the shell's startup
-    /// files `exec`, or one the editor started) gets nothing.
-    fn programs(self) -> &'static [&'static str] {
+    fn wire(self) -> Wire {
         match self {
-            EditorKind::Vim => &["vi", "vim", "nvim"],
-            EditorKind::Helix => &["hx", "helix"],
-            EditorKind::Other => &[],
+            EditorKind::Nvim => Wire::Msgpack,
+            EditorKind::Vim => Wire::Json,
         }
     }
-}
 
-/// The open command's second write, sent from the tick once the editor had `PAUSE` to read the first.
-pub(super) struct PendingOpen {
-    pane: PaneId,
-    at: Instant,
-    bytes: Vec<u8>,
-    path: String,
-    line: Option<u32>,
+    /// What makes the editor connect to the editor socket as it starts.
+    fn bootstrap(self) -> Vec<String> {
+        let words: &[&str] = match self {
+            EditorKind::Nvim => &["--cmd", crate::esock::NVIM_BOOT],
+            EditorKind::Vim => &["--cmd", crate::esock::VIM_FN, "--cmd", crate::esock::VIM_BOOT],
+        };
+        words.iter().map(|w| w.to_string()).collect()
+    }
 }
 
 fn base(word: &str) -> &str {
     std::path::Path::new(word).file_name().and_then(|n| n.to_str()).unwrap_or(word)
 }
 
-fn kind_of(word: Option<&str>) -> EditorKind {
+fn kind_of(word: Option<&str>) -> Option<EditorKind> {
     match word.map(base) {
-        Some("vi" | "vim" | "nvim") => EditorKind::Vim,
-        Some("hx" | "helix") => EditorKind::Helix,
-        _ => EditorKind::Other,
+        Some("nvim") => Some(EditorKind::Nvim),
+        Some("vi" | "vim") => Some(EditorKind::Vim),
+        _ => None,
     }
 }
 
-/// The editor pane's argv: the user's login shell execs the editor, the path an argument and never shell text.
+/// The editor pane's argv: the user's login shell execs the editor, the path an argument and never shell text; with
+/// `channel` the editor also connects back to the editor socket.
 // ceiling: the setting is split on whitespace, so one argument cannot hold a space; the way past is a list form of the key.
-pub(super) fn editor_argv(shell: &str, setting: &str, line: Option<u32>, path: &str) -> Vec<String> {
-    let words: Vec<String> = setting.split_whitespace().map(String::from).collect();
+pub(super) fn editor_argv(shell: &str, setting: &str, line: Option<u32>, path: &str, channel: bool) -> Vec<String> {
+    let mut words: Vec<String> = setting.split_whitespace().map(String::from).collect();
+    if channel && let Some(kind) = kind_of(words.first().map(String::as_str)) {
+        words.splice(1..1, kind.bootstrap());
+    }
     let tail = match line {
-        Some(n) if kind_of(words.first().map(String::as_str)) == EditorKind::Helix => vec![format!("{path}:{n}")],
         Some(n) => vec![format!("+{n}"), path.to_string()],
         None => vec![path.to_string()],
     };
@@ -94,48 +96,99 @@ fn marker(argv: &[String]) -> Option<usize> {
     (at(marker) == Some(MARKER)).then_some(marker)
 }
 
-/// The kind of editor a pane's argv starts; None for a pane `editor_argv` did not build.
+/// The kind of editor a pane's argv starts; None for a pane `editor_argv` did not build, or one an older build
+/// started with an editor this one does not support.
 pub(super) fn editor_kind(argv: &[String]) -> Option<EditorKind> {
-    marker(argv).map(|m| kind_of(argv.get(m + 1).map(String::as_str)))
+    marker(argv).and_then(|m| kind_of(argv.get(m + 1).map(String::as_str)))
 }
 
-/// What nerd types to open `path` in a running editor: a write that reaches normal mode, then the open command.
-/// None when that editor has no command for it, or the path holds what helix would read as more than a name.
-// ceiling: typed keys cancel what was half typed and fail where `:` or the mode keys are remapped; the way past is nvim's remote API.
-pub(super) fn editor_keys(kind: EditorKind, path: &str, line: Option<u32>) -> Option<(Vec<u8>, Vec<u8>)> {
-    match kind {
-        EditorKind::Vim => {
-            let mut cmd = String::from(":tabedit ");
-            if let Some(n) = line {
-                cmd.push_str(&format!("+{n} "));
-            }
-            // vim's fnameescape set: unescaped, these expand (backticks run a command) or end the command.
-            for c in path.chars() {
-                if " \t*?[{`$\\%#'\"|!<".contains(c) {
-                    cmd.push('\\');
-                }
-                cmd.push(c);
-            }
-            cmd.push('\r');
-            Some((vec![0x1C, 0x0E], cmd.into_bytes()))
+/// An editor pane of any kind: it closes with its editor.
+pub(super) fn started_editor(argv: &[String]) -> bool {
+    marker(argv).is_some()
+}
+
+/// The editor to start: `setting`, else `env` (EDITOR), else vi; one nerd does not support gives way to nvim when
+/// `find` finds it, else vim, and the notice says so.
+pub(super) fn editor_setting(setting: &str, env: &str, find: impl Fn(&str) -> Option<PathBuf>) -> (String, Option<String>) {
+    let s = [setting, env].into_iter().find(|s| !s.trim().is_empty()).unwrap_or("vi");
+    let word = s.split_whitespace().next().unwrap_or_default();
+    if kind_of(Some(word)).is_some() {
+        return (s.to_string(), None);
+    }
+    let (name, path) = match find("nvim") {
+        Some(p) => ("nvim", p),
+        None => ("vim", find("vim").unwrap_or_else(|| "vim".into())),
+    };
+    (path.to_string_lossy().into_owned(), Some(format!("the editor {word} is not supported; using {name}")))
+}
+
+fn found(name: &str) -> Option<PathBuf> {
+    DIRS.iter().map(|d| std::path::Path::new(d).join(name)).find(|p| p.is_file())
+}
+
+/// The editors nerd started, their channels, and the file each one should open next.
+pub(super) struct Editors {
+    /// When each editor pane started: an early exit says its editor did not start.
+    started: HashMap<PaneId, Instant>,
+    /// Editor panes not connected yet, and since when.
+    waiting: HashMap<PaneId, Instant>,
+    channels: HashMap<PaneId, Channel>,
+    /// The latest file an editor should open, waiting behind the request in flight or for the editor to connect.
+    wanted: HashMap<PaneId, (String, Option<u32>)>,
+    /// Connections that came before their pane's pid was known.
+    held: Vec<Hello>,
+    tx: Sender<Said>,
+    rx: Receiver<Said>,
+    /// The editor socket listens: editors started now are told to connect.
+    on: bool,
+    /// The notice that an editor is not supported was shown.
+    told: bool,
+    #[cfg(test)]
+    refused: usize,
+}
+
+impl Editors {
+    pub(super) fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Editors {
+            started: HashMap::new(),
+            waiting: HashMap::new(),
+            channels: HashMap::new(),
+            wanted: HashMap::new(),
+            held: Vec::new(),
+            tx,
+            rx,
+            on: false,
+            told: false,
+            #[cfg(test)]
+            refused: 0,
         }
-        EditorKind::Helix => {
-            if path.contains(['\\', '%', '\'', '"', '`']) {
-                return None;
-            }
-            let mut cmd = format!(":open {}", path.replace(' ', "\\ "));
-            if let Some(n) = line {
-                cmd.push_str(&format!(":{n}"));
-            }
-            cmd.push('\r');
-            Some((vec![0x1B], cmd.into_bytes()))
+    }
+
+    pub(super) fn forget(&mut self, live: &std::collections::HashSet<PaneId>) {
+        self.started.retain(|p, _| live.contains(p));
+        self.waiting.retain(|p, _| live.contains(p));
+        self.channels.retain(|p, _| live.contains(p));
+        self.wanted.retain(|p, _| live.contains(p));
+    }
+
+    /// The pane's channel for the next build: a descriptor that survives exec, and the id its next request takes.
+    pub(super) fn handover(&mut self, id: PaneId) -> std::io::Result<(Option<RawFd>, u32)> {
+        match self.channels.get_mut(&id) {
+            Some(c) => Ok((Some(c.export_fd()?), c.next())),
+            None => Ok((None, 0)),
         }
-        EditorKind::Other => None,
     }
 }
 
 impl App {
-    /// Open in editor: into the tab's editor that takes files, unless `new`, else in a new editor pane right of the active one.
+    /// Editors connect to `listener` from now on.
+    pub fn listen_editors(&mut self, listener: std::os::unix::net::UnixListener) {
+        crate::esock::listen(listener, self.editors.tx.clone(), self.bell.clone());
+        self.editors.on = true;
+    }
+
+    /// Open in editor: into the tab's editor, unless `new`, else in a new editor pane right of the active one.
     pub(super) fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>, new: bool) {
         self.focus = Focus::Panes;
         self.tree_zoom = false;
@@ -144,45 +197,30 @@ impl App {
             self.notice = Some(CONTROL_NAME.into());
             return;
         }
-        if (!new && self.type_open(&path, line)) || self.editor_pane(&path, line) {
+        let opened = match self.editor_target().filter(|_| !new) {
+            Some(id) => {
+                self.editors.wanted.insert(id, (path.clone(), line));
+                self.editor_send(id);
+                self.focus_pane(id);
+                self.dirty = true;
+                true
+            }
+            None => self.editor_pane(&path, line),
+        };
+        if opened {
             self.plugins.emit(crate::plugins::Event::FileChosen { path: path.into() });
         }
     }
 
-    /// The focused pane when it is an editor that takes files, else the newest such pane in the tab.
+    /// The focused pane when it is an editor nerd started, else the newest such pane in the tab.
     pub(super) fn editor_target(&self) -> Option<PaneId> {
         let t = self.tab()?;
-        let takes = |id: &PaneId| t.panes.get(id).and_then(|p| editor_kind(&p.argv)).is_some_and(|k| k != EditorKind::Other);
+        let takes = |id: &PaneId| t.panes.get(id).is_some_and(|p| editor_kind(&p.argv).is_some());
         let focused = t.layout.focused();
         if takes(&focused) {
             return Some(focused);
         }
         t.panes.keys().copied().filter(takes).max()
-    }
-
-    /// The first write into the tab's editor; false when there is none that takes the file now.
-    fn type_open(&mut self, path: &str, line: Option<u32>) -> bool {
-        if self.pending_open.is_some() {
-            return false;
-        }
-        let Some(id) = self.editor_target() else { return false };
-        let typed = self.editor_typed.get(&id).is_some_and(|t| t.elapsed() < TYPED);
-        let Some(p) = self.pane_mut(id) else { return false };
-        let Some(kind) = editor_kind(&p.argv) else { return false };
-        let Some((first, bytes)) = editor_keys(kind, path, line) else { return false };
-        if kind == EditorKind::Helix && (typed || p.term.last_output().elapsed() < PRINTED) {
-            return false;
-        }
-        if !p.pty.may_type(kind.programs()) {
-            return false;
-        }
-        p.pty.write(&first);
-        let now = Instant::now();
-        self.pending_open = Some(PendingOpen { pane: id, at: now, bytes, path: path.to_string(), line });
-        self.editor_typed.insert(id, now);
-        self.focus_pane(id);
-        self.dirty = true;
-        true
     }
 
     /// A new pane right of the active one, its editor on `path`; false when none started.
@@ -191,64 +229,197 @@ impl App {
         let from = t.layout.focused();
         let Some(cwd) = t.panes.get(&from).map(|p| p.cwd.clone()) else { return false };
         let iso = self.isolation_for_new(self.active, self.spaces.get(self.active).map(|sp| sp.active_tab), Some(from));
-        // The account's wrapper runs that account's login shell instead of this argv: a shell nerd would type into.
+        // The account's wrapper runs that account's login shell instead of this argv.
         if matches!(iso.files, crate::policy::Files::Account(_)) {
             self.notice = Some(ACCOUNT.into());
             return false;
         }
-        let setting = [self.cfg.editor.clone(), std::env::var("EDITOR").unwrap_or_default()].into_iter().find(|s| !s.trim().is_empty()).unwrap_or_else(|| "vi".into());
-        let argv = editor_argv(&user_shell(), &setting, line, path);
+        let (setting, unsupported) = editor_setting(&self.cfg.editor, &std::env::var("EDITOR").unwrap_or_default(), found);
+        let argv = editor_argv(&user_shell(), &setting, line, path, self.editors.on);
         let Some(pane) = self.spawn_pane(cwd, argv, iso) else { return false };
         let id = pane.id;
         let Some(t) = self.tab_mut() else { return false };
         t.layout.split(Dir::Horizontal, id);
         t.panes.insert(id, pane);
-        self.editor_started.insert(id, Instant::now());
+        let now = Instant::now();
+        self.editors.started.insert(id, now);
+        self.editors.waiting.insert(id, now);
+        self.tell_unsupported(unsupported);
         self.dirty = true;
         crate::log::info("file opened in a new editor pane");
         true
     }
 
-    /// The open command's second write; a pane that went, no longer passes `may_type`, or a helix that did not go
-    /// quiet within `SETTLE`, gets a new editor pane instead.
+    /// The notice of an editor nerd does not support, once per server.
+    fn tell_unsupported(&mut self, notice: Option<String>) {
+        if let Some(n) = notice
+            && !std::mem::replace(&mut self.editors.told, true)
+        {
+            self.notice = Some(n);
+        }
+    }
+
+    /// Sends the file the editor should open, unless a request is in flight or it has not connected.
+    fn editor_send(&mut self, id: PaneId) {
+        let Some(c) = self.editors.channels.get_mut(&id) else { return };
+        if c.sent.is_some() {
+            return;
+        }
+        let Some((path, line)) = self.editors.wanted.remove(&id) else { return };
+        c.open_file(&path, line);
+        crate::log::info("file sent to the editor pane");
+    }
+
+    /// Connections, answers and ends from the editor socket; requests given up; editors that did not connect.
     pub fn tick_editor(&mut self) -> bool {
-        let Some(o) = self.pending_open.as_ref() else { return false };
-        // Quiet since the later of the Escape and the pane's last output.
-        let quiet = |pane: &Pane| pane.term.last_output().max(o.at).elapsed() >= QUIET;
-        // A key or paste of the person's since the first write would land in the command line, or be the command.
-        let keyed = self.mail.owner_typed.get(&o.pane).is_some_and(|t| *t >= o.at);
-        let helix = self.pane(o.pane).filter(|p| editor_kind(&p.argv) == Some(EditorKind::Helix));
-        let due = keyed
-            || match helix {
-                Some(p) => quiet(p) || o.at.elapsed() >= SETTLE,
-                None => o.at.elapsed() >= PAUSE,
-            };
-        if !due {
+        let mut changed = false;
+        let mut hellos = std::mem::take(&mut self.editors.held);
+        let said: Vec<Said> = self.editors.rx.try_iter().collect();
+        for s in said {
+            match s {
+                Said::Hello(h) => hellos.push(h),
+                Said::Reply { pane, conn, id, result } => changed |= self.editor_reply(pane, conn, id, result),
+                Said::Gone { pane, conn, why } => changed |= self.editor_gone(pane, conn, why),
+            }
+        }
+        for h in hellos {
+            let Some(h) = self.editor_hello(h) else { continue };
+            if self.editors.held.len() < HELD {
+                self.editors.held.push(h);
+            } else {
+                self.refuse(h.pid, "too many wait for their pane");
+            }
+        }
+        let late: Vec<PaneId> = self.editors.channels.iter().filter(|(_, c)| c.sent.is_some_and(|(_, at)| at.elapsed() >= ANSWER)).map(|(id, _)| *id).collect();
+        for id in late {
+            if let Some(c) = self.editors.channels.get_mut(&id) {
+                c.sent = None;
+            }
+            crate::log::warn(&format!("pane {id}: its editor did not answer an open within {} s", ANSWER.as_secs()));
+            self.editor_send(id);
+        }
+        let late: Vec<PaneId> = self.editors.waiting.iter().filter(|(_, at)| at.elapsed() >= START).map(|(id, _)| *id).collect();
+        for id in late {
+            self.editors.waiting.remove(&id);
+            let why = if self.editors.on { format!("its editor did not connect within {} s", START.as_secs()) } else { "its editor did not connect: the editor socket is off".to_string() };
+            changed |= self.not_connected(id, &why);
+        }
+        changed
+    }
+
+    /// Gives the connection to the editor pane whose editor made it; hands it back to wait while a pane is still
+    /// starting, and closes it otherwise.
+    fn editor_hello(&mut self, h: Hello) -> Option<Hello> {
+        if h.started.is_some_and(|s| s > h.accepted) {
+            self.refuse(h.pid, "the process is gone");
+            return None;
+        }
+        let mut starting = false;
+        let mut found = None;
+        for p in self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values()) {
+            let Some(kind) = editor_kind(&p.argv) else { continue };
+            if self.editors.channels.contains_key(&p.id) {
+                continue;
+            }
+            starting |= p.pty.starting();
+            let Some(shell) = p.pty.shell_pid() else { continue };
+            if crate::esock::is_editor(h.pid, shell as i32, kind == EditorKind::Nvim, crate::transport::parent_pid, crate::esock::exe, |pid| crate::pty::procargs(pid).map(|a| a.1)) {
+                found = Some((p.id, kind));
+                break;
+            }
+        }
+        let Some((id, kind)) = found else {
+            if starting && h.at.elapsed() < START {
+                return Some(h);
+            }
+            self.refuse(h.pid, "not an editor nerd started, or one already connected");
+            return None;
+        };
+        match Channel::open(h.stream, kind.wire(), 1, id, self.editors.tx.clone(), self.bell.clone()) {
+            Ok(c) => {
+                self.editors.channels.insert(id, c);
+                self.editors.waiting.remove(&id);
+                crate::log::info(&format!("pane {id}: its editor connected"));
+                self.editor_send(id);
+            }
+            Err(e) => crate::log::error(&format!("pane {id}: its editor's connection failed: {e}")),
+        }
+        None
+    }
+
+    fn refuse(&mut self, pid: i32, why: &str) {
+        #[cfg(test)]
+        {
+            self.editors.refused += 1;
+        }
+        crate::log::warn_limited("editor socket refused", &format!("refused an editor connection from pid {pid}: {why}"));
+    }
+
+    /// The answer to the request in flight; any other id, an abandoned one included, is passed over.
+    fn editor_reply(&mut self, pane: PaneId, conn: u64, id: u32, result: Opened) -> bool {
+        let Some(c) = self.editors.channels.get_mut(&pane).filter(|c| c.conn() == conn) else { return false };
+        if c.sent.map(|(sent, _)| sent) != Some(id) {
             return false;
         }
-        let Some(o) = self.pending_open.take() else { return false };
-        let ready = |pane: &Pane| match editor_kind(&pane.argv) {
-            _ if keyed => false,
-            Some(EditorKind::Helix) if pane.term.last_output().max(o.at).elapsed() < QUIET => false,
-            Some(k) => pane.pty.may_type(k.programs()),
-            None => false,
-        };
-        match self.pane_mut(o.pane) {
-            Some(pane) if ready(pane) => {
-                pane.pty.write(&o.bytes);
-                self.editor_typed.insert(o.pane, Instant::now());
+        c.sent = None;
+        let changed = match result {
+            Opened::Done => {
                 crate::log::info("file opened in the editor pane");
+                false
             }
-            _ => {
-                self.editor_pane(&o.path, o.line);
+            Opened::ReadOnly => {
+                crate::log::info("file opened read-only in the editor pane: it has a swap file");
+                self.notice = Some(READ_ONLY.into());
+                true
             }
+            Opened::Error => {
+                crate::log::warn(&format!("pane {pane}: its editor could not open the file"));
+                false
+            }
+        };
+        self.editor_send(pane);
+        changed
+    }
+
+    fn editor_gone(&mut self, pane: PaneId, conn: u64, why: Option<String>) -> bool {
+        if !self.editors.channels.get(&pane).is_some_and(|c| c.conn() == conn) {
+            return false;
         }
+        self.editors.channels.remove(&pane);
+        match why {
+            None => {
+                crate::log::info(&format!("pane {pane}: its editor's channel ended"));
+                false
+            }
+            Some(w) => self.not_connected(pane, &format!("its editor's channel closed: {w}")),
+        }
+    }
+
+    /// The notice that the pane's editor did not connect, with why in the log.
+    fn not_connected(&mut self, id: PaneId, why: &str) -> bool {
+        crate::log::warn(&format!("pane {id}: {why}"));
+        let Some(word) = self.pane(id).and_then(|p| marker(&p.argv).and_then(|m| p.argv.get(m + 1))).cloned() else { return false };
+        self.notice = Some(format!("the editor {word} did not connect; files open in it only when it does"));
         true
+    }
+
+    /// The channel the previous build handed over for pane `id`, `next` its next request id.
+    pub(super) fn adopt_channel(&mut self, id: PaneId, fd: RawFd, next: u32) {
+        let Some(kind) = self.pane(id).and_then(|p| editor_kind(&p.argv)) else {
+            let _ = nix::unistd::close(fd);
+            return;
+        };
+        match Channel::adopt(fd, kind.wire(), next, id, self.editors.tx.clone(), self.bell.clone()) {
+            Ok(c) => {
+                self.editors.channels.insert(id, c);
+            }
+            Err(e) => crate::log::error(&format!("pane {id}: its editor's channel did not carry over: {e}")),
+        }
     }
 
     /// An editor pane nerd started that leaves with an error within `START` did not start: a notice says so.
     pub(super) fn editor_left(&mut self, id: PaneId, how: &str) {
-        let Some(at) = self.editor_started.remove(&id) else { return };
+        let Some(at) = self.editors.started.remove(&id) else { return };
         let Some(word) = self.pane(id).and_then(|p| marker(&p.argv).and_then(|m| p.argv.get(m + 1))).cloned() else { return };
         // The broker words it `code N` or `signal N (NAME)`; anything else does not say it failed.
         let how = match how.strip_prefix("code ") {
@@ -266,232 +437,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pty::type_tests::{named, settle, stop, terminal};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
 
     fn words(w: &[&str]) -> Vec<String> {
         w.iter().map(|s| s.to_string()).collect()
     }
 
-    #[test]
-    fn the_argv_runs_the_editor_through_the_login_shell_with_the_path_as_an_argument() {
-        assert_eq!(editor_argv("/bin/zsh", "nvim", Some(3), "/a b/c"), words(&["/bin/zsh", "-l", "-i", "-c", "exec \"$@\"", "nerd-editor", "nvim", "+3", "/a b/c"]));
-        for sh in ["/bin/bash", "/bin/sh", "/bin/ksh", "/bin/dash", "/opt/homebrew/bin/bash"] {
-            assert_eq!(editor_argv(sh, "vim", None, "/x")[..6], words(&[sh, "-l", "-i", "-c", "exec \"$@\"", "nerd-editor"]), "{sh}");
-        }
-        assert_eq!(editor_argv("/opt/homebrew/bin/fish", "hx", Some(7), "/x"), words(&["/opt/homebrew/bin/fish", "-l", "-i", "-c", "exec $argv[2..-1]", "nerd-editor", "hx", "/x:7"]));
-        assert_eq!(editor_argv("/usr/local/bin/nu", "nvim -u NONE", None, "/x"), words(&["/bin/sh", "-c", "exec \"$@\"", "nerd-editor", "nvim", "-u", "NONE", "/x"]), "any other shell: /bin/sh");
-        assert_eq!(editor_argv("/bin/zsh", "  nano  ", Some(2), "/x")[6..], words(&["nano", "+2", "/x"]));
-        assert_eq!(editor_argv("/bin/zsh", "/opt/homebrew/bin/hx", Some(2), "/x")[6..], words(&["/opt/homebrew/bin/hx", "/x:2"]), "helix takes the line after the path");
-    }
-
-    #[test]
-    fn the_kind_comes_back_from_the_argv_and_only_from_the_markers_place() {
-        let cases = [("vi", EditorKind::Vim), ("vim", EditorKind::Vim), ("/usr/bin/vim", EditorKind::Vim), ("nvim -u NONE", EditorKind::Vim), ("hx", EditorKind::Helix), ("helix", EditorKind::Helix), ("nano", EditorKind::Other), ("code -w", EditorKind::Other), ("nerd-editor", EditorKind::Other)];
-        for shell in ["/bin/zsh", "/opt/homebrew/bin/fish", "/usr/local/bin/nu"] {
-            for (setting, kind) in cases {
-                assert_eq!(editor_kind(&editor_argv(shell, setting, Some(1), "/p")), Some(kind), "{shell} {setting}");
-            }
-        }
-        assert_eq!(editor_kind(&shell_argv()), None, "a shell pane");
-        assert_eq!(editor_kind(&words(&["vim", "nerd-editor", "x"])), None);
-        assert_eq!(editor_kind(&words(&["/bin/zsh", "-l", "-i", "-c", "vim", "nerd-editor", "vim"])), None, "another script before the marker");
-        assert_eq!(editor_kind(&words(&["/bin/zsh", "-l", "-i", "-c", "exec \"$@\"", "x", "nerd-editor", "vim"])), None, "the marker elsewhere");
-        assert_eq!(editor_kind(&[]), None);
-    }
-
-    #[test]
-    fn the_keys_reach_normal_mode_then_open_the_name_as_written() {
-        let (first, second) = editor_keys(EditorKind::Vim, "/d/a b%#|`$*'\"\\[{?!<;\t.txt", Some(4)).unwrap();
-        assert_eq!(first, b"\x1c\x0e");
-        assert_eq!(String::from_utf8(second).unwrap(), ":tabedit +4 /d/a\\ b\\%\\#\\|\\`\\$\\*\\'\\\"\\\\\\[\\{\\?\\!\\<;\\\t.txt\r");
-        assert_eq!(editor_keys(EditorKind::Vim, "/d/x", None).unwrap().1, b":tabedit /d/x\r");
-        let (first, second) = editor_keys(EditorKind::Helix, "/d/a b$(x)|#;.txt", Some(9)).unwrap();
-        assert_eq!(first, b"\x1b");
-        assert_eq!(String::from_utf8(second).unwrap(), ":open /d/a\\ b$(x)|#;.txt:9\r");
-        assert_eq!(editor_keys(EditorKind::Helix, "/d/x", None).unwrap().1, b":open /d/x\r");
-        for bad in ["/d/a%b", "/d/a\\b", "/d/a'b", "/d/a\"b", "/d/a`b"] {
-            assert_eq!(editor_keys(EditorKind::Helix, bad, None), None, "{bad}: a new pane, nothing typed");
-        }
-        assert_eq!(editor_keys(EditorKind::Other, "/d/x", Some(1)), None);
-    }
-
-    fn program(name: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
-        path.into_iter().chain([PathBuf::from("/usr/bin"), PathBuf::from("/opt/homebrew/bin")]).map(|d| d.join(name)).find(|p| p.is_file())
-    }
-
-    /// The real editor passes `may_type`, helix with a language server in its group, and gets the typed keys for
-    /// hostile names: nothing runs, and `:w` writes each file under its own name.
-    fn real(name: &str, args: &[&str], kind: EditorKind) {
-        use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
-        use std::io::{Read, Write};
-        use std::os::fd::FromRawFd;
-        let Some(exe) = program(name) else { return };
-        // helix lists completions at every typed character of the path: in a temp folder of thousands of entries that takes minutes.
-        let mut template = *b"/private/tmp/nerd-editor-XXXXXX\0";
-        // SAFETY: a NUL-terminated template that mkdtemp rewrites in place.
-        assert!(!unsafe { nix::libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null(), "a folder of its own");
-        let dir = PathBuf::from(String::from_utf8_lossy(&template[..template.len() - 1]).into_owned());
-        let mut leaves = Leaves(dir.clone(), None);
-        if kind == EditorKind::Helix {
-            // A language server that never answers, started in hx's own group as rust-analyzer is.
-            std::fs::create_dir_all(dir.join(".config/helix")).unwrap();
-            let lsp = "[language-server.mute]\ncommand = \"/bin/sleep\"\nargs = [\"120\"]\n\n[[language]]\nname = \"rust\"\nlanguage-servers = [\"mute\"]\n";
-            std::fs::write(dir.join(".config/helix/languages.toml"), lsp).unwrap();
-        }
-        let hit = dir.join("hit");
-        let names = ["`touch hit`", "$(touch hit)", "a%b", "a#b", "a|!touch hit", "a;touch hit", "sp ace", "q'u\"o", "back\\slash", "st*r", "br[ac]e{t}", "$HOME", "ex!cl", "<cfile>"];
-        let pair = NativePtySystem::default().openpty(PtySize { rows: 30, cols: 250, pixel_width: 0, pixel_height: 0 }).unwrap();
-        let mut cmd = CommandBuilder::new(&exe);
-        cmd.args(args);
-        cmd.cwd(&dir);
-        cmd.env("HOME", &dir);
-        cmd.env("TERM", "xterm-256color");
-        let mut child = pair.slave.spawn_command(cmd).unwrap();
-        let pid = child.process_id().unwrap() as i32;
-        leaves.1 = Some(pid);
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let shown = seen.clone();
-        std::thread::spawn(move || {
-            let mut b = [0u8; 4096];
-            while let Ok(1..) = reader.read(&mut b) {
-                shown.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        let mut w = pair.master.take_writer().unwrap();
-        let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
-        for _ in 0..100 {
-            if seen.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            pause(100);
-        }
-        // The pause is the one thing not under test here: helix busy drawing completions reads both writes at once.
-        let quiet = if kind == EditorKind::Helix { 1000 } else { 150 };
-        pause(quiet);
-        if kind == EditorKind::Helix {
-            let until = Instant::now() + Duration::from_secs(10);
-            while crate::pty::type_tests::members(pid) < 2 && Instant::now() < until {
-                pause(20);
-            }
-            assert!(crate::pty::type_tests::members(pid) >= 2, "hx started its language server in its group");
-        }
-        // SAFETY: a fresh copy of the master's descriptor, owned by the File.
-        let master = unsafe { std::fs::File::from_raw_fd(nix::libc::dup(pair.master.as_raw_fd().unwrap())) };
-        let (mut pty, _out) = Pty::fake(1, master);
-        pty.child_pid = Some(pid as u32);
-        let other = if kind == EditorKind::Vim { EditorKind::Helix } else { EditorKind::Vim };
-        assert!(pty.may_type(kind.programs()) && !pty.may_type(other.programs()), "{name}: in front, raw, alone with its terminal");
-        let mut opened = Vec::new();
-        for n in names {
-            let path = dir.join(n).to_string_lossy().into_owned();
-            let Some((first, second)) = editor_keys(kind, &path, None) else { continue };
-            w.write_all(&first).unwrap();
-            pause(quiet);
-            w.write_all(&second).unwrap();
-            pause(150);
-            w.write_all(b":w\r").unwrap();
-            let until = Instant::now() + Duration::from_secs(20);
-            while !Path::new(&path).exists() && Instant::now() < until {
-                pause(20);
-            }
-            pause(quiet);
-            opened.push(path);
-        }
-        w.write_all(b"\x1b").unwrap();
-        pause(quiet);
-        w.write_all(b":qa!\r").unwrap();
-        let until = Instant::now() + Duration::from_secs(10);
-        while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
-        let _ = child.wait();
-        assert!(!hit.exists(), "{name}: a name typed into it ran a command");
-        let missing: Vec<&String> = opened.iter().filter(|p| !Path::new(p).exists()).collect();
-        assert!(missing.is_empty(), "{name}: not written under its own name: {missing:?}");
-        assert!(opened.len() >= 5, "{name}: only {} names typed", opened.len());
-    }
-
-    /// Removes its folder and kills its process group when dropped, so a failing run leaves nothing.
-    struct Leaves(PathBuf, Option<i32>);
-
-    impl Drop for Leaves {
-        fn drop(&mut self) {
-            if let Some(pid) = self.1 {
-                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
-            }
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_hostile_name_typed_into_vim_runs_nothing_and_opens_that_file() {
-        real("vim", &["-u", "NONE", "-i", "NONE", "-N", "-n"], EditorKind::Vim);
-    }
-
-    #[test]
-    fn a_hostile_name_typed_into_nvim_runs_nothing_and_opens_that_file() {
-        real("nvim", &["--clean", "-n"], EditorKind::Vim);
-    }
-
-    #[test]
-    fn a_hostile_name_typed_into_helix_runs_nothing_and_opens_that_file() {
-        real("hx", &["main.rs"], EditorKind::Helix);
-    }
-
-    fn read_until(path: &Path, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-        for _ in 0..200 {
-            if done(&std::fs::read(path).unwrap_or_default()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::fs::read(path).unwrap_or_default()
-    }
-
-    /// Pane 1 a shell, focused; pane 2 an editor nerd started with `setting`, its terminal real, raw or cooked, with
-    /// a program named as the setting's editor in front and what is typed into it in `typed`. The editor setting is
-    /// `vim`. No broker: a new pane is tried and refused.
-    fn with_editor(tag: &str, setting: &str, raw: bool, f: impl FnOnce(&mut App, &Path, &Path)) {
-        with_front(tag, setting, base(setting.split_whitespace().next().unwrap()), raw, f);
-    }
-
-    /// As `with_editor`, with the program in front named `front`.
-    fn with_front(tag: &str, setting: &str, name: &str, raw: bool, f: impl FnOnce(&mut App, &Path, &Path)) {
-        crate::session::tests::with_temp_state_dir(&format!("editor-{tag}"), || {
-            let dir = crate::paths::test_dir(&format!("editor-{tag}")).canonicalize().unwrap();
-            let typed = dir.join("typed");
-            let (master, front) = terminal(raw, "", &named(&dir, name), Some(&typed));
-            settle(&front, 1, name);
-            let mut app = App::new(Config::default());
-            app.cfg.editor = "vim".into();
-            let null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
-            let (shell, _shell_out) = Pty::fake(1, null);
-            let (mut pty, _editor_out) = Pty::fake(2, master);
-            pty.child_pid = Some(front.id());
-            let one = Pane::new(1, Term::new(80, 24, 100), shell, dir.clone(), shell_argv());
-            let two = Pane::new(2, Term::new(80, 24, 100), pty, dir.clone(), editor_argv(&user_shell(), setting, None, "/x"));
-            let mut layout = Layout::new(1);
-            layout.split(Dir::Horizontal, 2);
-            layout.focus(1);
-            let tab = Tab { name: None, layout, panes: HashMap::from([(1, one), (2, two)]), isolation_new: None };
-            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
-            app.next_id = 3;
-            f(&mut app, &dir, &typed);
-            drop(app);
-            stop(front);
-            let _ = std::fs::remove_dir_all(&dir);
-        });
-    }
-
-    /// The notice of a new editor pane tried for `path`: no broker in a unit test.
-    fn tried(app: &App, path: &Path, line: Option<u32>) -> bool {
-        let argv = editor_argv(&user_shell(), "vim", line, &path.to_string_lossy()).join(" ");
-        app.notice.as_deref().is_some_and(|n| n.starts_with(&format!("failed to launch {argv}: ")))
+    fn ago(d: Duration) -> Instant {
+        Instant::now().checked_sub(d).unwrap()
     }
 
     fn log() -> String {
@@ -499,96 +454,278 @@ mod tests {
     }
 
     #[test]
-    fn the_file_goes_into_the_tabs_editor_in_two_writes_and_a_second_open_meanwhile_gets_a_new_pane() {
-        with_editor("typed", "vim", true, |app, dir, typed| {
-            app.tree_zoom = true;
-            app.focus = Focus::Tree;
-            app.open_in_editor(dir.join("a b.txt"), Some(3), false);
-            assert_eq!(read_until(typed, |s| s.len() >= 2), b"\x1c\x0e", "the first write alone");
-            assert!(app.notice.is_none(), "{:?}", app.notice);
-            assert_eq!((app.tree_zoom, app.focus, app.tab().unwrap().layout.focused()), (false, Focus::Panes, 2), "the editor has the keys, the tree's full screen is left");
-            assert!(!app.tick_editor(), "not before the pause");
-            app.open_in_editor(dir.join("c.txt"), None, false);
-            assert!(tried(app, &dir.join("c.txt"), None), "{:?}", app.notice);
-            std::thread::sleep(PAUSE + Duration::from_millis(10));
-            assert!(app.tick_editor());
-            let want = format!("\x1c\x0e:tabedit +3 {}/a\\ b.txt\r", dir.display());
-            assert_eq!(String::from_utf8(read_until(typed, |s| s.len() >= want.len())).unwrap(), want);
-            assert!(!app.tick_editor(), "sent once");
-            assert!(log().contains("file opened in the editor pane"), "{}", log());
-            assert!(!log().contains("a b.txt"), "no path in the log");
-        });
+    fn the_argv_runs_the_editor_through_the_login_shell_with_the_path_as_an_argument() {
+        assert_eq!(editor_argv("/bin/zsh", "nvim", Some(3), "/a b/c", false), words(&["/bin/zsh", "-l", "-i", "-c", "exec \"$@\"", "nerd-editor", "nvim", "+3", "/a b/c"]));
+        for sh in ["/bin/bash", "/bin/sh", "/bin/ksh", "/bin/dash", "/opt/homebrew/bin/bash"] {
+            assert_eq!(editor_argv(sh, "vim", None, "/x", false)[..6], words(&[sh, "-l", "-i", "-c", "exec \"$@\"", "nerd-editor"]), "{sh}");
+        }
+        assert_eq!(editor_argv("/opt/homebrew/bin/fish", "vi", Some(7), "/x", false), words(&["/opt/homebrew/bin/fish", "-l", "-i", "-c", "exec $argv[2..-1]", "nerd-editor", "vi", "+7", "/x"]));
+        assert_eq!(editor_argv("/usr/local/bin/nu", "nvim -u NONE", None, "/x", false), words(&["/bin/sh", "-c", "exec \"$@\"", "nerd-editor", "nvim", "-u", "NONE", "/x"]), "any other shell: /bin/sh");
     }
 
     #[test]
-    fn a_waiting_write_whose_editor_went_or_stopped_reading_raw_keys_opens_a_new_pane() {
-        for gone in [true, false] {
-            with_editor(&format!("pending-{gone}"), "nvim", true, |app, dir, typed| {
-                app.open_in_editor(dir.join("a.txt"), None, false);
-                assert_eq!(read_until(typed, |s| !s.is_empty()), b"\x1c\x0e");
-                let t = app.tab_mut().unwrap();
-                if gone {
-                    t.layout.close(2);
-                    t.panes.remove(&2);
-                } else {
-                    t.panes.get_mut(&2).unwrap().pty.child_pid = None;
+    fn with_the_channel_on_the_editor_is_told_to_connect_right_after_its_name() {
+        let nvim = editor_argv("/bin/zsh", "nvim -u NONE", Some(2), "/x", true);
+        assert_eq!(nvim[6..], words(&["nvim", "--cmd", crate::esock::NVIM_BOOT, "-u", "NONE", "+2", "/x"]));
+        for vim in ["vim", "/usr/bin/vi"] {
+            assert_eq!(editor_argv("/bin/zsh", vim, None, "/x", true)[6..], words(&[vim, "--cmd", crate::esock::VIM_FN, "--cmd", crate::esock::VIM_BOOT, "/x"]), "{vim}");
+        }
+        assert!(!editor_argv("/bin/zsh", "vim", None, "/x", false).iter().any(|w| w == "--cmd"), "off: no bootstrap");
+        assert_eq!(editor_argv("/bin/zsh", "nano", None, "/x", true)[6..], words(&["nano", "/x"]), "nothing for an editor nerd does not support");
+    }
+
+    #[test]
+    fn the_kind_comes_back_from_the_argv_and_only_from_the_markers_place() {
+        let cases = [("vi", Some(EditorKind::Vim)), ("vim", Some(EditorKind::Vim)), ("/usr/bin/vim", Some(EditorKind::Vim)), ("nvim -u NONE", Some(EditorKind::Nvim)), ("/opt/homebrew/bin/nvim", Some(EditorKind::Nvim)), ("hx", None), ("helix", None), ("nano", None), ("code -w", None), ("nerd-editor", None)];
+        for shell in ["/bin/zsh", "/opt/homebrew/bin/fish", "/usr/local/bin/nu"] {
+            for channel in [false, true] {
+                for (setting, kind) in cases {
+                    let argv = editor_argv(shell, setting, Some(1), "/p", channel);
+                    assert_eq!(editor_kind(&argv), kind, "{shell} {setting}");
+                    assert!(started_editor(&argv), "{shell} {setting}: closes with its editor");
                 }
-                std::thread::sleep(PAUSE + Duration::from_millis(10));
-                assert!(app.tick_editor());
-                assert!(tried(app, &dir.join("a.txt"), None), "gone {gone}: {:?}", app.notice);
-                std::thread::sleep(Duration::from_millis(50));
-                assert_eq!(std::fs::read(typed).unwrap_or_default(), b"\x1c\x0e", "gone {gone}: no second write");
-            });
+            }
+        }
+        assert_eq!(editor_kind(&shell_argv()), None, "a shell pane");
+        assert!(!started_editor(&shell_argv()));
+        assert_eq!(editor_kind(&words(&["vim", "nerd-editor", "x"])), None);
+        assert_eq!(editor_kind(&words(&["/bin/zsh", "-l", "-i", "-c", "vim", "nerd-editor", "vim"])), None, "another script before the marker");
+        assert_eq!(editor_kind(&words(&["/bin/zsh", "-l", "-i", "-c", "exec \"$@\"", "x", "nerd-editor", "vim"])), None, "the marker elsewhere");
+        assert_eq!(editor_kind(&[]), None);
+    }
+
+    #[test]
+    fn an_editor_nerd_does_not_support_gives_way_to_nvim_else_vim_and_says_so() {
+        let both = |n: &str| Some(PathBuf::from(format!("/opt/homebrew/bin/{n}")));
+        let vim_only = |n: &str| (n == "vim").then(|| PathBuf::from("/usr/bin/vim"));
+        assert_eq!(editor_setting("", "", both), ("vi".into(), None), "nothing set: vi");
+        assert_eq!(editor_setting("  ", "nvim -u NONE", both), ("nvim -u NONE".into(), None), "EDITOR");
+        assert_eq!(editor_setting("/usr/bin/vim", "hx", both), ("/usr/bin/vim".into(), None), "the setting first");
+        assert_eq!(editor_setting("hx", "", both), ("/opt/homebrew/bin/nvim".into(), Some("the editor hx is not supported; using nvim".into())));
+        assert_eq!(editor_setting("", "code -w", vim_only), ("/usr/bin/vim".into(), Some("the editor code is not supported; using vim".into())));
+        assert_eq!(editor_setting("nano", "", |_| None).0, "vim");
+    }
+
+    /// Pane 1 a shell, focused, and pane 2 an editor pane of `setting` on terminals that go nowhere.
+    fn with_app(tag: &str, setting: &str, f: impl FnOnce(&mut App)) {
+        crate::session::tests::with_temp_state_dir(&format!("editor-{tag}"), || {
+            let null = || std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+            let mut app = App::new(Config::default());
+            app.cfg.editor = "vim".into();
+            let (shell, _shell_out) = Pty::fake(1, null());
+            let (editor, _editor_out) = Pty::fake(2, null());
+            let dir = PathBuf::from("/private/tmp");
+            let one = Pane::new(1, Term::new(80, 24, 100), shell, dir.clone(), shell_argv());
+            let two = Pane::new(2, Term::new(80, 24, 100), editor, dir.clone(), editor_argv(&user_shell(), setting, None, "/x", true));
+            let mut layout = Layout::new(1);
+            layout.split(Dir::Horizontal, 2);
+            layout.focus(1);
+            let tab = Tab { name: None, layout, panes: HashMap::from([(1, one), (2, two)]), isolation_new: None };
+            app.spaces.push(Space { name: None, cwd: dir, tabs: vec![tab], active_tab: 0, isolation_new: None });
+            app.next_id = 3;
+            f(&mut app);
+        });
+    }
+
+    /// The notice of a new editor pane tried for `path`: no broker in a unit test.
+    fn tried(app: &App, setting: &str, path: &Path, channel: bool) -> bool {
+        let argv = editor_argv(&user_shell(), setting, None, &path.to_string_lossy(), channel).join(" ");
+        app.notice.as_deref().is_some_and(|n| n.starts_with(&format!("failed to launch {argv}: ")))
+    }
+
+    /// Pane 2's channel on one end of a socket pair; the test is the editor at the other.
+    fn fake_channel(app: &mut App, wire: Wire) -> UnixStream {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let c = Channel::open(ours, wire, 1, 2, app.editors.tx.clone(), app.bell.clone()).unwrap();
+        app.editors.channels.insert(2, c);
+        theirs.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        theirs
+    }
+
+    /// The JSON requests the fake editor has been sent so far.
+    fn requests(peer: &mut UnixStream) -> Vec<serde_json::Value> {
+        let mut bytes = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n @ 1..) = peer.read(&mut b) {
+            bytes.extend_from_slice(&b[..n]);
+        }
+        serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>().map(Result::unwrap).collect()
+    }
+
+    fn tick_for(app: &mut App, d: Duration) {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            app.tick_editor();
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     #[test]
-    fn a_new_pane_is_opened_when_no_editor_takes_the_file_now_and_nothing_is_typed() {
-        // nano has no open command; a cooked terminal is not a program reading raw keys; helix gets no quote; any other
-        // raw program in front of an editor pane (one the shell's startup files exec, say) is not the editor.
-        let cases = [("nano", "nano", "nano", true, "a.txt"), ("cooked", "vim", "vim", false, "a.txt"), ("quote", "hx", "hx", true, "it's.txt"), ("sleep-vim", "vim", "sleep", true, "a.txt"), ("sleep-hx", "hx", "sleep", true, "a.txt")];
-        for (tag, setting, front, raw, name) in cases {
-            with_front(tag, setting, front, raw, |app, dir, typed| {
-                assert_eq!(app.editor_target().is_some(), setting != "nano", "{tag}");
-                app.open_in_editor(dir.join(name), Some(5), false);
-                assert!(tried(app, &dir.join(name), Some(5)), "{tag}: {:?}", app.notice);
-                assert!(app.pending_open.is_none());
-                std::thread::sleep(Duration::from_millis(50));
-                assert_eq!(std::fs::read(typed).unwrap_or_default(), b"", "{tag}: nothing typed");
-            });
-        }
-        with_editor("new", "vim", true, |app, dir, typed| {
-            app.run_action(Action::TreeEditNew, &MenuCtx::Tree(dir.join("a.txt")));
-            assert!(tried(app, &dir.join("a.txt"), None), "{:?}", app.notice);
-            app.open_in_editor(dir.join("a\x15b"), None, false);
-            assert_eq!(app.notice.as_deref(), Some(CONTROL_NAME));
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(std::fs::read(typed).unwrap_or_default(), b"", "Open in new editor pane types nothing");
+    fn one_request_is_in_flight_and_only_the_latest_file_waits_behind_it() {
+        with_app("flight", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            for i in 0..50 {
+                app.open_in_editor(PathBuf::from(format!("/d/{i}.txt")), None, false);
+            }
+            assert_eq!(app.tab().unwrap().layout.focused(), 2, "the editor has the keys");
+            assert_eq!(requests(&mut peer), [serde_json::json!(["call", "NerdOpen", ["/d/0.txt", 0], -1])], "the first alone");
+            peer.write_all(br#"[-1,"done"]"#).unwrap();
+            tick_for(app, Duration::from_millis(100));
+            assert_eq!(requests(&mut peer), [serde_json::json!(["call", "NerdOpen", ["/d/49.txt", 0], -2])], "then the latest, and nothing between");
+            assert!(log().contains("file opened in the editor pane"), "{}", log());
+            assert!(!log().contains("/d/"), "no path in the log");
         });
     }
 
     #[test]
-    fn beside_another_accounts_pane_nothing_starts_and_a_notice_says_why() {
-        with_editor("account", "nano", true, |app, dir, typed| {
+    fn an_unanswered_request_is_given_up_after_two_seconds_and_its_late_answer_passed_over() {
+        with_app("abandon", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            app.open_in_editor(PathBuf::from("/d/b.txt"), Some(3), false);
+            assert_eq!(requests(&mut peer).len(), 1);
+            app.editors.channels.get_mut(&2).unwrap().sent.as_mut().unwrap().1 = ago(ANSWER);
+            app.tick_editor();
+            assert_eq!(requests(&mut peer), [serde_json::json!(["call", "NerdOpen", ["/d/b.txt", 3], -2])], "the next one goes");
+            assert!(log().contains("pane 2: its editor did not answer an open within 2 s"), "{}", log());
+            peer.write_all(br#"[-1,"readonly"][-9,"readonly"]"#).unwrap();
+            tick_for(app, Duration::from_millis(100));
+            assert_eq!(app.notice, None, "a late answer and one to an id never sent are passed over");
+            assert!(app.editors.channels[&2].sent.is_some_and(|(id, _)| id == 2));
+            peer.write_all(br#"[-2,"readonly"]"#).unwrap();
+            tick_for(app, Duration::from_millis(100));
+            assert_eq!(app.notice.as_deref(), Some("opened read-only: it has a swap file (another vim, or one that crashed)"));
+        });
+    }
+
+    #[test]
+    fn a_message_past_the_limits_closes_the_channel_with_the_did_not_connect_notice() {
+        with_app("broken", "nvim", |app| {
+            let mut peer = fake_channel(app, Wire::Msgpack);
+            peer.write_all(&[0x91; 64]).unwrap();
+            tick_for(app, Duration::from_millis(200));
+            assert!(!app.editors.channels.contains_key(&2), "closed");
+            assert_eq!(app.notice.as_deref(), Some("the editor nvim did not connect; files open in it only when it does"));
+            assert!(log().contains("pane 2: its editor's channel closed: a message nested over 8 deep"), "{}", log());
+            let mut b = [0u8; 1];
+            assert!(matches!(peer.read(&mut b), Ok(0)), "the other end sees it closed");
+        });
+    }
+
+    #[test]
+    fn an_editor_that_did_not_connect_within_two_seconds_gets_one_notice_and_its_file_when_it_does() {
+        with_app("waiting", "vim -u NONE", |app| {
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            app.editors.waiting.insert(2, Instant::now());
+            app.tick_editor();
+            assert_eq!(app.notice, None, "not yet");
+            app.editors.waiting.insert(2, ago(START));
+            app.editors.on = true;
+            assert!(app.tick_editor());
+            assert_eq!(app.notice.as_deref(), Some("the editor vim did not connect; files open in it only when it does"));
+            assert!(log().contains("pane 2: its editor did not connect within 2 s"), "{}", log());
+            app.notice = None;
+            app.tick_editor();
+            assert_eq!(app.notice, None, "once");
+            let mut peer = fake_channel(app, Wire::Json);
+            app.editor_send(2);
+            assert_eq!(requests(&mut peer), [serde_json::json!(["call", "NerdOpen", ["/d/a.txt", 0], -1])], "the file waited for it");
+        });
+    }
+
+    #[test]
+    fn with_the_socket_off_an_editor_starts_without_the_bootstrap_and_its_notice_says_it_did_not_connect() {
+        let long = PathBuf::from(format!("/private/tmp/{}.esock", "n".repeat(100)));
+        assert!(crate::esock::bind(&long).is_err(), "a path of 104 bytes or more is refused");
+        with_app("off", "vim", |app| {
+            assert!(!app.editors.on);
+            let t = app.tab_mut().unwrap();
+            t.panes.remove(&2);
+            t.layout.close(2);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            assert!(!app.notice.as_deref().unwrap_or_default().contains("--cmd"), "no bootstrap");
+            app.notice = None;
+            let (editor, _out) = Pty::fake(2, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
+            let pane = Pane::new(2, Term::new(80, 24, 100), editor, PathBuf::from("/private/tmp"), editor_argv(&user_shell(), "vim", None, "/x", false));
+            app.tab_mut().unwrap().panes.insert(2, pane);
+            app.editors.waiting.insert(2, ago(START));
+            app.tick_editor();
+            assert_eq!(app.notice.as_deref(), Some("the editor vim did not connect; files open in it only when it does"));
+            assert!(log().contains("pane 2: its editor did not connect: the editor socket is off"), "{}", log());
+        });
+    }
+
+    #[test]
+    fn an_unsupported_setting_starts_nvim_or_vim_instead_and_says_so_once() {
+        with_app("fallback", "vim", |app| {
+            app.cfg.editor = "hx".into();
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, true);
+            let (setting, _) = editor_setting("hx", "", found);
+            assert!(kind_of(Some(&setting)).is_some(), "{setting}");
+            assert!(tried(app, &setting, Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            let notice = format!("the editor hx is not supported; using {}", base(&setting));
+            app.tell_unsupported(Some(notice.clone()));
+            assert_eq!(app.notice.as_deref(), Some(notice.as_str()));
+            app.notice = None;
+            app.tell_unsupported(Some(notice));
+            assert_eq!(app.notice, None, "once per server");
+        });
+    }
+
+    #[test]
+    fn a_connection_before_its_panes_pid_is_known_waits_two_seconds_at_most() {
+        with_app("held", "vim", |app| {
+            let t = app.tab_mut().unwrap();
+            t.panes.get_mut(&2).unwrap().pty = Pty::waiting(2, 80, 24, crate::bell::new().0);
+            let me = std::process::id() as i32;
+            let hello = |at: Instant| {
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                (Hello { stream: ours, pid: me, started: None, accepted: crate::msock::wall_micros(), at }, theirs)
+            };
+            let (h, _late) = hello(ago(START));
+            app.editors.tx.send(Said::Hello(h)).unwrap();
+            let (h, _early) = hello(Instant::now());
+            app.editors.tx.send(Said::Hello(h)).unwrap();
+            app.tick_editor();
+            assert_eq!((app.editors.held.len(), app.editors.refused), (1, 1), "the one past two seconds is closed");
+            let null = std::fs::File::open("/dev/null").unwrap();
+            assert!(!app.pane_mut(2).unwrap().pty.attach(null.into(), Some(me as u32)).unwrap());
+            app.tick_editor();
+            assert!(app.editors.channels.contains_key(&2) && app.editors.held.is_empty(), "taken once the pid is known");
+            assert!(log().contains("pane 2: its editor connected"), "{}", log());
+        });
+    }
+
+    #[test]
+    fn a_new_pane_is_opened_when_no_editor_takes_the_file_and_beside_another_account_nothing_starts() {
+        with_app("new", "vim", |app| {
+            app.run_action(Action::TreeEditNew, &MenuCtx::Tree(PathBuf::from("/d/a.txt")));
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
+            app.open_in_editor(PathBuf::from("/d/a\x15b"), None, false);
+            assert_eq!(app.notice.as_deref(), Some(CONTROL_NAME));
+            assert!(app.editors.wanted.is_empty());
             app.tab_mut().unwrap().panes.get_mut(&1).unwrap().isolation.files = crate::policy::Files::Account("someone".into());
-            app.open_in_editor(dir.join("a.txt"), None, false);
+            let next = app.next_id;
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, true);
             assert_eq!(app.notice.as_deref(), Some("Open in editor: not beside another account's pane"));
-            assert_eq!(app.next_id, 3, "no pane tried");
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(std::fs::read(typed).unwrap_or_default(), b"");
+            assert_eq!(app.next_id, next, "no pane tried");
+        });
+        with_app("other", "hx", |app| {
+            assert_eq!(app.editor_target(), None, "an editor pane an older build started with helix");
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "{:?}", app.notice);
         });
     }
 
     #[test]
     fn an_editor_pane_closes_with_its_editor_and_gets_no_shell_back() {
-        with_editor("reshell", "vim", true, |app, _, _| {
-            // the form for a shell nerd has no login form for: argv[0] is not the user's shell
-            app.tab_mut().unwrap().panes.get_mut(&2).unwrap().argv = editor_argv("/usr/local/bin/nu", "vim", None, "/x");
+        with_app("reshell", "hx", |app| {
+            app.tab_mut().unwrap().panes.get_mut(&2).unwrap().argv = editor_argv("/usr/local/bin/nu", "hx", None, "/x", false);
             app.drop_pane(2, Some("exit 0"));
             assert!(!log().contains("pane 2: the shell would not start"), "{}", log());
             assert!(log().contains("pane 2 closed: its process left (exit 0)"), "{}", log());
             assert_eq!(app.tab().unwrap().panes.len(), 1);
-            // a command pane, for contrast, is given a shell, which fails here with no broker
             app.tab_mut().unwrap().panes.get_mut(&1).unwrap().argv = vec!["claude".into()];
             app.drop_pane(1, Some("exit 0"));
             assert!(log().contains("pane 1: the shell would not start"), "{}", log());
@@ -596,14 +733,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_menu_offers_a_new_editor_pane_only_beside_an_editor_that_takes_files() {
+    fn the_tree_menu_offers_a_new_editor_pane_only_beside_an_editor_nerd_sends_files_to() {
         let labels = |app: &App, path: &Path| match app.tree_menu(path.to_path_buf(), false, (1, 1)) {
             Overlay::Menu(m, _) => m.items.iter().take(3).map(|i| i.label.clone()).collect::<Vec<_>>(),
             _ => panic!("a menu"),
         };
-        for (setting, offered) in [("vim", true), ("hx", true), ("nano", false)] {
-            with_editor(&format!("menu-{setting}"), setting, true, |app, dir, _| {
-                let file = dir.join("a.txt");
+        for (setting, offered) in [("vim", true), ("nvim", true), ("hx", false)] {
+            with_app(&format!("menu-{setting}"), setting, |app| {
+                let file = PathBuf::from("/private/tmp/a.txt");
                 let want: &[&str] = if offered { &["Open in editor", "Open in new editor pane", "Open in its app"] } else { &["Open in editor", "Open in its app", "Insert path into pane"] };
                 assert_eq!(labels(app, &file), want, "{setting}");
                 if offered {
@@ -618,22 +755,323 @@ mod tests {
         }
     }
 
-    fn ago(d: Duration) -> Instant {
-        Instant::now().checked_sub(d).unwrap()
+    fn program(name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+        path.into_iter().chain([PathBuf::from("/usr/bin"), PathBuf::from("/opt/homebrew/bin")]).map(|d| d.join(name)).find(|p| p.is_file())
+    }
+
+    /// A folder of its own right under /private/tmp: a socket's path in it stays well under 104 bytes.
+    fn short_dir() -> PathBuf {
+        let mut template = *b"/private/tmp/nerd-ed-XXXXXX\0";
+        // SAFETY: a NUL-terminated template that mkdtemp rewrites in place.
+        assert!(!unsafe { nix::libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null(), "a folder of its own");
+        PathBuf::from(String::from_utf8_lossy(&template[..template.len() - 1]).into_owned())
+    }
+
+    /// Kills its editors' process groups and removes its folder when dropped, so a failing run leaves nothing.
+    struct Leaves(PathBuf, Vec<i32>);
+
+    impl Drop for Leaves {
+        fn drop(&mut self) {
+            for pid in &self.1 {
+                let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(*pid), nix::sys::signal::Signal::SIGKILL);
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A real editor on a terminal of its own, its output drained; keys go in through `keys`.
+    struct Ed {
+        keys: Box<dyn Write + Send>,
+        pid: i32,
+        master: Box<dyn portable_pty::MasterPty + Send>,
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        _out: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    }
+
+    impl Ed {
+        fn keys(&mut self, bytes: &[u8]) {
+            self.keys.write_all(bytes).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        /// What `expr` evaluates to in the editor, written to a file from normal mode.
+        fn probe(&mut self, dir: &Path, expr: &str) -> String {
+            let file = dir.join("probe");
+            let _ = std::fs::remove_file(&file);
+            self.keys(b"\x1b");
+            self.keys(format!(":call writefile([({expr}) . ''], 'probe')\r").as_bytes());
+            let until = Instant::now() + Duration::from_secs(10);
+            while !file.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::fs::read_to_string(&file).unwrap_or_default().trim().to_string()
+        }
+    }
+
+    /// `exe` with `args` in `dir`, `HOME` there too and nothing of the person's config.
+    fn spawn(exe: &Path, args: &[String], dir: &Path, sock: Option<&Path>, leaves: &mut Leaves) -> Ed {
+        use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+        let pair = NativePtySystem::default().openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut cmd = CommandBuilder::new(exe);
+        cmd.args(args);
+        cmd.cwd(dir);
+        cmd.env_clear();
+        cmd.env("HOME", dir);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("PATH", "/usr/bin:/bin");
+        cmd.env("LANG", "en_US.UTF-8");
+        if let Some(s) = sock {
+            cmd.env("NERD_ESOCK", s);
+        }
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let pid = child.process_id().unwrap() as i32;
+        leaves.1.push(pid);
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(1..) = reader.read(&mut b) {}
+        });
+        let keys = pair.master.take_writer().unwrap();
+        Ed { keys, pid, master: pair.master, child, _out: None }
+    }
+
+    /// Pane 2 of `app`, alone in a tab: `name` started as nerd starts it, on `file` in `dir`.
+    fn real_pane(app: &mut App, name: &str, exe: &Path, dir: &Path, file: &str, channel: bool, leaves: &mut Leaves) -> Ed {
+        use std::os::fd::FromRawFd;
+        let argv = editor_argv("/bin/zsh", name, None, file, channel);
+        let m = marker(&argv).unwrap();
+        let mut ed = spawn(exe, &argv[m + 2..], dir, Some(&dir.join("e.sock")), leaves);
+        // SAFETY: a fresh copy of the master's descriptor, owned by the File.
+        let master = unsafe { std::fs::File::from_raw_fd(nix::libc::dup(ed.master.as_raw_fd().unwrap())) };
+        let (mut pty, out) = Pty::fake(2, master);
+        pty.child_pid = Some(ed.pid as u32);
+        ed._out = Some(out);
+        let pane = Pane::new(2, Term::new(120, 30, 100), pty, dir.to_path_buf(), argv);
+        let tab = Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None };
+        app.spaces.push(Space { name: None, cwd: dir.to_path_buf(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.next_id = 3;
+        ed
+    }
+
+    fn wait(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !done(app) {
+            assert!(Instant::now() < until, "{what}: {}", log());
+            app.tick_editor();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Pane 2's editor answered everything it was sent.
+    fn answered(app: &App) -> bool {
+        app.editors.channels.get(&2).is_some_and(|c| c.sent.is_none()) && !app.editors.wanted.contains_key(&2)
+    }
+
+    fn open_and_wait(app: &mut App, path: &Path) {
+        app.open_in_editor(path.to_path_buf(), None, false);
+        wait(app, "the editor answered", answered);
+        assert!(!log().contains("did not answer"), "{}", log());
+    }
+
+    fn exists_soon(p: &Path) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !p.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        p.exists()
+    }
+
+    /// The swap file of `name` somewhere under `dir`: beside it for vim, under nvim's state folder for nvim.
+    fn swap_of(dir: &Path, name: &str) -> bool {
+        fn walk(d: &Path, end: &str) -> bool {
+            std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| {
+                let p = e.path();
+                if p.is_dir() { walk(&p, end) } else { p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(end)) }
+            })
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if walk(dir, &format!("{name}.swp")) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// A real editor started as nerd starts it takes files by its channel: one sent before it connected, a hostile
+    /// name in normal mode, a file from insert mode with the buffer left modified, each in the current window; a file
+    /// another editor holds or one with a crash's swap file opens read-only with its notice; and no open, failing or
+    /// not, leaves nerd's SwapExists handler behind.
+    fn by_channel(name: &str) {
+        let Some(exe) = program(name) else { return };
+        crate::session::tests::with_temp_state_dir(&format!("editor-real-{name}"), || {
+            let dir = short_dir();
+            let mut leaves = Leaves(dir.clone(), Vec::new());
+            let mut app = App::new(Config::default());
+            app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
+            let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", true, &mut leaves);
+            let odd = dir.join("a b%#|`touch hit`.txt");
+            app.open_in_editor(odd.clone(), None, false);
+            wait(&mut app, "connected, and the file sent before answered", answered);
+            assert_eq!(app.notice, None, "{name}");
+            assert!(log().contains("pane 2: its editor connected") && log().contains("file opened in the editor pane"), "{}", log());
+            ed.keys(b":w\r");
+            assert!(exists_soon(&odd), "{name}: the name as written");
+            assert!(!dir.join("hit").exists(), "{name}: the backticks ran nothing");
+            assert_eq!(ed.probe(&dir, "winnr('$') . tabpagenr('$')"), "11", "{name}: the current window, no split, no tab page");
+            ed.keys(b"ihello");
+            let second = dir.join("second.txt");
+            open_and_wait(&mut app, &second);
+            assert_eq!(app.notice, None, "{name}: a file with no swap file is not read-only");
+            assert_eq!(ed.probe(&dir, "len(filter(getbufinfo(), 'v:val.changed')) . fnamemodify(bufname('%'), ':t')"), "1second.txt", "{name}: from insert mode, the typed text kept unsaved");
+            ed.keys(b":w\r");
+            assert!(exists_soon(&second), "{name}");
+            assert_eq!(std::fs::read(&odd).unwrap(), b"", "{name}: the text typed into the other file stays in its buffer");
+            assert_eq!(ed.probe(&dir, "exists('#nerd#SwapExists')"), "0", "{name}: the handler went with the open");
+
+            let mut holder = spawn(&exe, &["held.txt".to_string()], &dir, None, &mut leaves);
+            holder.keys(b"ix");
+            assert!(swap_of(&dir, "held.txt"), "{name}: the other editor's swap file");
+            open_and_wait(&mut app, &dir.join("held.txt"));
+            assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "{name}: held by another");
+            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd#SwapExists')"), "10", "{name}");
+
+            let mut crashed = spawn(&exe, &["crash.txt".to_string()], &dir, None, &mut leaves);
+            crashed.keys(b"ix");
+            assert!(swap_of(&dir, "crash.txt"), "{name}: its swap file");
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(crashed.pid), nix::sys::signal::Signal::SIGKILL);
+            let _ = crashed.child.wait();
+            app.notice = None;
+            open_and_wait(&mut app, &dir.join("crash.txt"));
+            assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "{name}: a crash's swap file");
+            assert_eq!(ed.probe(&dir, "&readonly . exists('#nerd#SwapExists')"), "10", "{name}");
+
+            let locked = dir.join("locked.txt");
+            std::fs::write(&locked, "x").unwrap();
+            std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+            open_and_wait(&mut app, &locked);
+            assert_eq!(ed.probe(&dir, "exists('#nerd#SwapExists')"), "0", "{name}: an open that fails leaves no handler");
+            ed.keys(b":qa!\r");
+            holder.keys(b"\x1b:qa!\r");
+        });
+    }
+
+    #[test]
+    fn a_real_vim_opens_files_sent_on_its_channel() {
+        by_channel("vim");
+    }
+
+    #[test]
+    fn a_real_vi_opens_files_sent_on_its_channel() {
+        by_channel("vi");
+    }
+
+    #[test]
+    fn a_real_nvim_opens_files_sent_on_its_channel() {
+        by_channel("nvim");
+    }
+
+    /// An editor started without its bootstrap: `child` makes a process below it connect, which is refused; then
+    /// `own` makes the editor connect itself, which is taken.
+    fn only_the_editor_itself(name: &str, child: &str, own: &str) {
+        let Some(exe) = program(name) else { return };
+        crate::session::tests::with_temp_state_dir(&format!("editor-peer-{name}"), || {
+            let dir = short_dir();
+            let mut leaves = Leaves(dir.clone(), Vec::new());
+            let mut app = App::new(Config::default());
+            app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
+            let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", false, &mut leaves);
+            std::thread::sleep(Duration::from_millis(500));
+            ed.keys(child.as_bytes());
+            wait(&mut app, "the connection from below the editor refused", |a| a.editors.refused >= 1);
+            assert!(!app.editors.channels.contains_key(&2), "{name}");
+            ed.keys(b"\x1b");
+            ed.keys(own.as_bytes());
+            wait(&mut app, "the editor's own connection taken", |a| a.editors.channels.contains_key(&2));
+            assert_eq!(app.editors.refused, 1, "{name}");
+            ed.keys(b"\x1b:qa!\r");
+        });
+    }
+
+    #[test]
+    fn a_process_vim_starts_is_refused_and_vim_itself_is_taken() {
+        only_the_editor_itself("vim", ":call job_start(['/usr/bin/nc', '-U', $NERD_ESOCK])\r", ":let g:c = ch_open('unix:' . $NERD_ESOCK, {'mode': 'json'})\r");
+    }
+
+    #[test]
+    fn a_terminal_inside_nvim_is_refused_and_nvims_server_is_taken() {
+        only_the_editor_itself("nvim", ":terminal /usr/bin/nc -U $NERD_ESOCK\r", ":lua vim.fn.sockconnect('pipe', os.getenv('NERD_ESOCK'), {rpc = true})\r");
+    }
+
+    /// An editor connected to one build is handed over with its channel's descriptor and next id; the next build
+    /// adopts both and its open reaches the same editor.
+    fn across_an_update(name: &str) {
+        let Some(exe) = program(name) else { return };
+        crate::session::tests::with_temp_state_dir(&format!("editor-update-{name}"), || {
+            let dir = short_dir();
+            let mut leaves = Leaves(dir.clone(), Vec::new());
+            let mut old = App::new(Config::default());
+            old.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
+            let mut ed = real_pane(&mut old, name, &exe, &dir, "notes.txt", true, &mut leaves);
+            open_and_wait(&mut old, &dir.join("before.txt"));
+            let panes = old.handover_panes().unwrap();
+            let ph = panes.iter().find(|p| p.id == 2).unwrap().clone();
+            assert!(ph.channel.is_some() && ph.channel_next == 2, "{name}: {ph:?}");
+            let snapshot = old.snapshot();
+            // What exec does to this build: its threads stop and nothing of it closes the descriptors handed over.
+            old.editors.channels.clear();
+            std::thread::sleep(Duration::from_millis(300));
+            std::mem::forget(old);
+            let h = crate::session::Handover {
+                snapshot,
+                panes,
+                broker_fd: -1,
+                broker_pid: 0,
+                broker_protocol: 0,
+                listener_fd: -1,
+                client: None,
+                caps: Default::default(),
+                clients: Vec::new(),
+                next_id: 3,
+                from: String::new(),
+            };
+            let mut new = App::new(Config::default());
+            assert!(new.adopt(&h));
+            assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(2), "{name}: ids go on");
+            let after = dir.join("after.txt");
+            open_and_wait(&mut new, &after);
+            assert_eq!(new.notice, None, "{name}");
+            ed.keys(b"\x1b:w\r");
+            assert!(exists_soon(&after), "{name}: the open reached the editor through the adopted channel");
+            ed.keys(b":qa!\r");
+        });
+    }
+
+    #[test]
+    fn a_real_vim_keeps_its_channel_across_an_update() {
+        across_an_update("vim");
+    }
+
+    #[test]
+    fn a_real_nvim_keeps_its_channel_across_an_update() {
+        across_an_update("nvim");
     }
 
     #[test]
     fn an_editor_pane_that_leaves_with_an_error_at_once_says_its_editor_did_not_start() {
-        with_editor("left", "nvim -u NONE", true, |app, _, _| {
-            app.editor_started.insert(2, Instant::now());
+        with_app("left", "nvim -u NONE", |app| {
+            app.editors.started.insert(2, Instant::now());
             app.drop_pane(2, Some("code 127"));
             assert_eq!(app.notice.as_deref(), Some("the editor nvim did not start (exit 127)"));
-            assert!(app.editor_started.is_empty(), "forgotten with its pane");
+            assert!(app.editors.started.is_empty(), "forgotten with its pane");
         });
-        with_editor("left-cases", "nvim", true, |app, _, _| {
+        with_app("left-cases", "nvim", |app| {
             let notice = |app: &mut App, id: PaneId, started: Instant, how: &str| {
                 app.notice = None;
-                app.editor_started.insert(id, started);
+                app.editors.started.insert(id, started);
                 app.editor_left(id, how);
                 app.notice.take()
             };
@@ -642,162 +1080,6 @@ mod tests {
             assert_eq!(notice(app, 2, ago(Duration::from_secs(3)), "code 127"), None, "after 2 s it was running");
             assert_eq!(notice(app, 2, Instant::now(), "an older broker does not say how"), None);
             assert_eq!(notice(app, 1, Instant::now(), "code 127"), None, "not an editor pane");
-        });
-    }
-
-    #[test]
-    fn a_helix_typed_into_or_printing_lately_gets_a_new_pane_and_vim_does_not_mind() {
-        // (tag, setting, typed ago, printed ago, typed into)
-        let cases = [("hx-typed", "hx", Some(1), None, false), ("hx-printed", "hx", None, Some(100), false), ("hx-quiet", "hx", Some(4), None, true), ("vim-typed", "vim", Some(1), None, true)];
-        for (tag, setting, typed_s, printed_ms, typed_into) in cases {
-            with_editor(tag, setting, true, |app, dir, typed| {
-                if let Some(s) = typed_s {
-                    app.editor_typed.insert(2, ago(Duration::from_secs(s)));
-                }
-                if let Some(ms) = printed_ms {
-                    app.pane_mut(2).unwrap().term.feed(b"x");
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                app.open_in_editor(dir.join("a.txt"), None, false);
-                assert_eq!(app.pending_open.is_some(), typed_into, "{tag}: {:?}", app.notice);
-                if typed_into {
-                    assert!(!read_until(typed, |s| !s.is_empty()).is_empty(), "{tag}: the first write");
-                } else {
-                    assert!(tried(app, &dir.join("a.txt"), None), "{tag}: {:?}", app.notice);
-                    std::thread::sleep(Duration::from_millis(50));
-                    assert_eq!(std::fs::read(typed).unwrap_or_default(), b"", "{tag}: nothing typed");
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn helix_gets_its_open_command_once_it_went_quiet_after_the_escape_or_a_new_pane_after_a_second() {
-        with_editor("hx-redraw", "hx", true, |app, dir, typed| {
-            app.open_in_editor(dir.join("a.txt"), None, false);
-            assert_eq!(read_until(typed, |s| !s.is_empty()), b"\x1b");
-            std::thread::sleep(Duration::from_millis(20));
-            // the mode line it redraws for the Escape
-            app.pane_mut(2).unwrap().term.feed(b"x");
-            assert!(!app.tick_editor(), "not while it prints");
-            std::thread::sleep(Duration::from_millis(60));
-            assert!(!app.tick_editor(), "not before 100 ms of quiet");
-            std::thread::sleep(Duration::from_millis(70));
-            assert!(app.tick_editor(), "quiet for 100 ms");
-            let want = format!("\x1b:open {}/a.txt\r", dir.display());
-            assert_eq!(String::from_utf8(read_until(typed, |s| s.len() >= want.len())).unwrap(), want);
-            assert!(app.notice.is_none(), "{:?}", app.notice);
-        });
-        with_editor("hx-busy", "hx", true, |app, dir, typed| {
-            app.open_in_editor(dir.join("a.txt"), None, false);
-            assert_eq!(read_until(typed, |s| !s.is_empty()), b"\x1b");
-            let start = Instant::now();
-            let mut ticked = false;
-            while start.elapsed() < SETTLE + Duration::from_millis(100) && !ticked {
-                app.pane_mut(2).unwrap().term.feed(b"x");
-                std::thread::sleep(Duration::from_millis(30));
-                ticked = app.tick_editor();
-            }
-            assert!(ticked && start.elapsed() >= SETTLE - Duration::from_millis(50), "given up after a second, not before");
-            assert!(tried(app, &dir.join("a.txt"), None), "{:?}", app.notice);
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(std::fs::read(typed).unwrap_or_default(), b"\x1b", "no second write");
-        });
-    }
-
-    #[test]
-    fn a_key_or_paste_of_the_persons_before_the_second_write_drops_it_for_a_new_pane() {
-        for (tag, setting, paste) in [("key-vim", "vim", false), ("paste-vim", "vim", true), ("key-hx", "hx", false)] {
-            with_editor(tag, setting, true, |app, dir, typed| {
-                app.open_in_editor(dir.join("a.txt"), None, false);
-                let first = read_until(typed, |s| !s.is_empty());
-                assert_eq!(app.tab().unwrap().layout.focused(), 2, "{tag}: the editor has the keys");
-                if paste {
-                    app.paste("x");
-                } else {
-                    app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-                }
-                let keyed = read_until(typed, |s| s.len() > first.len());
-                assert!(app.tick_editor(), "{tag}: dropped at once");
-                assert!(tried(app, &dir.join("a.txt"), None), "{tag}: {:?}", app.notice);
-                std::thread::sleep(Duration::from_millis(100));
-                assert_eq!(std::fs::read(typed).unwrap_or_default(), keyed, "{tag}: no second write after the person's key");
-            });
-        }
-    }
-
-    /// A real helix in insert mode, its output pumped into the pane as the server does: Escape, then the open command
-    /// once it went quiet, in the same helix.
-    #[test]
-    fn a_real_helix_in_insert_mode_takes_the_file_in_the_same_editor() {
-        use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
-        use std::io::{Read, Write};
-        use std::os::fd::FromRawFd;
-        let Some(exe) = program("hx") else { return };
-        crate::session::tests::with_temp_state_dir("editor-real-insert", || {
-            let mut template = *b"/private/tmp/nerd-editor-XXXXXX\0";
-            // SAFETY: a NUL-terminated template that mkdtemp rewrites in place.
-            assert!(!unsafe { nix::libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null(), "a folder of its own");
-            let dir = PathBuf::from(String::from_utf8_lossy(&template[..template.len() - 1]).into_owned());
-            let mut leaves = Leaves(dir.clone(), None);
-            let pair = NativePtySystem::default().openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 }).unwrap();
-            let mut cmd = CommandBuilder::new(&exe);
-            cmd.arg("notes.txt");
-            cmd.cwd(&dir);
-            cmd.env("HOME", &dir);
-            cmd.env("TERM", "xterm-256color");
-            let child = pair.slave.spawn_command(cmd).unwrap();
-            let pid = child.process_id().unwrap() as i32;
-            leaves.1 = Some(pid);
-            drop(pair.slave);
-            // SAFETY: a fresh copy of the master's descriptor, owned by the File.
-            let master = unsafe { std::fs::File::from_raw_fd(nix::libc::dup(pair.master.as_raw_fd().unwrap())) };
-            let (mut pty, output) = Pty::fake(2, master);
-            pty.child_pid = Some(pid as u32);
-            let mut reader = pair.master.try_clone_reader().unwrap();
-            std::thread::spawn(move || {
-                let mut b = [0u8; 4096];
-                while let Ok(n @ 1..) = reader.read(&mut b) {
-                    if output.send(b[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-            });
-            let mut w = pair.master.take_writer().unwrap();
-            let mut app = App::new(Config::default());
-            let pane = Pane::new(2, Term::new(120, 30, 100), pty, dir.clone(), editor_argv(&user_shell(), "hx", None, "notes.txt"));
-            let tab = Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None };
-            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
-            app.next_id = 3;
-            let pump = |app: &mut App, ms: u64| {
-                let until = Instant::now() + Duration::from_millis(ms);
-                while Instant::now() < until {
-                    app.pump_pty(Duration::from_millis(4));
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            };
-            pump(&mut app, 1500);
-            w.write_all(b"ihello").unwrap();
-            pump(&mut app, 1000);
-            app.open_in_editor(dir.join("target.txt"), None, false);
-            assert!(app.pending_open.is_some(), "typed into: {:?}", app.notice);
-            let until = Instant::now() + Duration::from_secs(2);
-            while app.pending_open.is_some() && Instant::now() < until {
-                app.pump_pty(Duration::from_millis(4));
-                app.tick_editor();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(app.pending_open.is_none() && app.notice.is_none(), "sent, no new pane: {:?}", app.notice);
-            pump(&mut app, 1000);
-            w.write_all(b":w\r").unwrap();
-            let target = dir.join("target.txt");
-            let until = Instant::now() + Duration::from_secs(10);
-            while !target.exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(target.exists(), "the same helix opened the file and wrote it");
-            assert!(!dir.join("notes.txt").exists(), "the insert-mode text stayed unsaved in its own buffer");
-            drop(app);
         });
     }
 }
