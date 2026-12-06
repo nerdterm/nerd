@@ -6905,6 +6905,31 @@ mod tests {
     }
 
     #[test]
+    fn folding_the_tree_beside_the_preview_never_takes_room_from_the_panes() {
+        for w in [100u16, 120, 140, 160, 200] {
+            let (mut app, dir) = tree_on(&format!("fold-room-{w}"), &[("a.txt", "hello\n")]);
+            app.screen = Rect::new(0, 0, w, 30);
+            let pane = agent_pane(&app, 1, Default::default());
+            app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None });
+            app.toggle_tree();
+            let open = crate::ui::areas(&app, app.screen);
+            app.spaces[0].files.folded = true;
+            let folded = crate::ui::areas(&app, app.screen);
+            assert!(folded.shape.folded, "{w}: folded");
+            assert!(folded.panes.width >= open.panes.width, "{w}: the panes keep their room: {} then {}", open.panes.width, folded.panes.width);
+            if w <= 140 {
+                assert_eq!(folded.pair.map(|p| p.width), open.pair.map(|p| p.width), "{w}: the preview takes the tree's room in the block");
+            }
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+            app.sync_tree();
+            term.draw(|f| _ = crate::ui::frame(f, &mut app)).unwrap();
+            let (pair, preview) = (app.view.tree_frame.unwrap(), app.view.preview_rect.unwrap());
+            assert!(preview.x == pair.x + 4 && preview.right() + 2 == pair.right(), "{w}: the preview fills the folded block: {preview:?} in {pair:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn an_editor_the_window_has_no_room_to_show_takes_no_keys() {
         let (mut app, dir, mut work, mut editor) = block_with_an_editor("block-no-room");
         app.focus = Focus::Content;

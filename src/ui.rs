@@ -114,12 +114,19 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     // zoomed: the pair takes the whole area; panes get a zero one, so no geometry
     let fit = match app.tree() {
         Some(_) if zoom => (right.width > tw + 24).then_some((right.width, folded)),
-        Some(_) if editor || folded => block_width(right.width, tw, pw, folded),
-        // The tree folds for room only beside an editor: short of room for both halves, the preview goes under it.
-        Some(_) => block_width(right.width, tw, pw, false)
-            .filter(|(_, f)| content && !f)
-            // the tree alone, its border and its column of padding
-            .or((right.width > tw + 24).then_some((tw + 4, false))),
+        Some(_) if editor => block_width(right.width, tw, pw, folded),
+        Some(_) => {
+            // The tree folds for room only beside an editor: short of room for both halves, the preview goes under it.
+            let open = block_width(right.width, tw, pw, false)
+                .filter(|(_, f)| content && !f)
+                // the tree alone, its border and its column of padding
+                .or((right.width > tw + 24).then_some((tw + 4, false)));
+            // A fold by choice gives the content the tree's room, never the panes'.
+            match open {
+                Some((w, _)) if folded => Some((block_width(right.width, tw, pw, true).map_or(w, |(f, _)| f.min(w)), true)),
+                _ => open,
+            }
+        }
         None => None,
     };
     let (pair, panes, folded) = match fit {
