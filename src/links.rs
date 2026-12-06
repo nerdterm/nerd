@@ -348,7 +348,7 @@ fn spawn_open(mut c: std::process::Command) -> Result<(), String> {
     crate::spawn::detached(&mut c).map(|_| ()).map_err(|e| format!("failed to open: {e}"))
 }
 
-fn resolve_path(path: &str, cwd: &Path) -> PathBuf {
+pub(crate) fn resolve_path(path: &str, cwd: &Path) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = crate::paths::home()
     {

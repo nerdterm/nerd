@@ -267,6 +267,13 @@ pub struct BlockEditors {
 }
 
 impl BlockEditors {
+    /// The files editor `id` holds or was last sent; none for a pane not in the block.
+    pub(super) fn files_of(&self, id: PaneId) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self.opened.get(&id).into_iter().flatten().cloned().collect();
+        files.extend(self.shown.get(&id).filter(|p| !files.contains(p)).cloned());
+        files
+    }
+
     /// A pane under the block's focused one, taking the focus.
     pub(super) fn add(&mut self, pane: Pane) {
         match self.layout.as_mut() {

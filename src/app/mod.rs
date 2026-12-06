@@ -4305,7 +4305,7 @@ mod tests {
         let pane = agent_pane(&app, 1, Default::default());
         app.spaces[0].tabs[0].panes.insert(1, pane);
         let shell = crate::detect::Foreground { pid: 9, command: "zsh".into(), argv: vec!["-zsh".into()], agent: None };
-        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, cwd: None };
+        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: Vec::new() };
         assert!(app.apply_foregrounds(vec![found(1, Some(shell.clone()))]), "the agent left");
         assert_eq!(app.pane(1).map(|p| p.label()), Some("zsh".into()));
         assert!(!app.apply_foregrounds(vec![found(1, Some(shell)), found(99, None)]), "nothing new, and a pane gone is skipped");
@@ -4509,6 +4509,7 @@ mod tests {
             main: Some(call("Agent", "Find the callers", Outcome::Running)),
             subs: vec![Sub { id: "a1".into(), kind: "Explore".into(), task: "Find the callers".into(), started: now, last: now, stopped: None, calls: vec![call("Read", "src/client.rs", Outcome::Ok)], alone: false }],
             cut: false,
+            wrote: Vec::new(),
         }
     }
 
@@ -6987,6 +6988,58 @@ mod tests {
         app.tick_editor();
         assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("logo.svg"), 0, false, 1)], "an SVG is edited");
         assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pane 1 shows `text` on its first row, in `dir`; Control + click on its column `col`, with no card over the row.
+    fn ctrl_click(app: &mut App, dir: &std::path::Path, text: &str, col: u16) {
+        app.toast = None;
+        let p = app.pane_mut(1).unwrap();
+        p.cwd = dir.to_path_buf();
+        p.term.feed(format!("\x1b[2J\x1b[H{text}").as_bytes());
+        screen(app);
+        let inner = app.view.hits.panes.iter().find(|h| h.id == 1).expect("pane 1 drawn").inner;        let down = crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left);
+        app.mouse(crossterm::event::MouseEvent { kind: down, column: inner.x + col, row: inner.y, modifiers: KeyModifiers::CONTROL }, app.screen);
+    }
+
+    #[test]
+    fn control_click_on_a_text_file_s_path_and_line_opens_it_in_the_block_s_editor_at_that_line() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/x.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        let mut vim = app.fake_vim(5);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "error at src/x.rs:12: here", 12);
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("src/x.rs"), 12, false, 1)], "one open, at its line");
+        assert_eq!((app.focus, app.key_pane(), app.tab().map(|t| t.layout.focused())), (Focus::Content, Some(5), Some(1)), "the keys go to the editor, as an explicit open gives them; the tab's focus stays");
+        assert_eq!((app.next_id, app.chosen()), (10, &[dir.join("src/x.rs")][..]), "nothing started; a file chosen, as an explicit open is");
+        assert!(app.to_system().is_empty());
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "see ./pic.png", 6);
+        ctrl_click(&mut app, &dir, "src/gone.rs:3", 2);
+        let path = |p: &str, line| crate::links::Link::Path { path: p.into(), line };
+        assert_eq!(app.to_system(), [path("./pic.png", None), path("src/gone.rs", Some(3))], "a picture and a missing file go to the system, as before");
+        assert_eq!((vim_calls(&mut vim), app.focus), (Vec::new(), Focus::Panes), "the editor gets neither, the keys stay");
+        app.close_tree();
+        ctrl_click(&mut app, &dir, "src/x.rs", 2);
+        assert!(app.tree().is_some(), "the closed block opens");
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_click_on_a_text_file_gives_an_editor_wider_than_the_tab_nothing_and_the_preview_says_why() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-wider");
+        std::fs::write(dir.join("b.txt"), "y\n").unwrap();
+        let mut vim = app.fake_vim(5);
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./b.txt:4", 1);
+        assert_eq!((vim_calls(&mut vim), app.next_id), (Vec::new(), 10), "nothing sent, nothing started");
+        let f = app.files().unwrap();
+        assert_eq!((f.over, f.unreachable.as_deref()), (true, Some("Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.")));
+        assert!(app.to_system().is_empty(), "a text file never goes to the system");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -35,6 +35,8 @@ pub struct Pty {
     gave_up: bool,
     /// Started through `nerd --pane-exec`, maybe under sudo: the shell is further down. A handover carries it.
     pub wrapped: bool,
+    /// When the last key or paste was written.
+    pub typed: Option<std::time::SystemTime>,
 }
 
 /// A pane the broker has not answered for yet: its threads' channel ends wait for the master.
@@ -111,7 +113,7 @@ impl Pty {
         let (input, in_rx) = sync_channel(WRITES);
         let until = Instant::now() + crate::broker::spawn_wait();
         let starting = Some(Starting { output: out_tx, input: in_rx, bell, until, exited: false });
-        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false, gave_up: false }
+        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false, gave_up: false, typed: None }
     }
 
     /// Asks the broker for the process; the pane takes input at once and gets its master in `attach`.
@@ -238,7 +240,7 @@ impl Pty {
         let (out_tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         start(id, &master, out_tx, in_rx, bell)?;
-        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false })
+        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None })
     }
 
     /// A pane in a test: `master` takes what is written, and the sender plays the reader.
@@ -247,7 +249,7 @@ impl Pty {
         let (tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         writer(id, master.try_clone().unwrap(), in_rx);
-        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false }, tx)
+        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None }, tx)
     }
 
     /// The next chunk of output, if one is waiting.
@@ -264,6 +266,7 @@ impl Pty {
 
     /// Keys and pastes, in order with the replies.
     pub fn write(&mut self, bytes: &[u8]) {
+        self.typed = Some(std::time::SystemTime::now());
         if !self.queue(bytes) {
             self.stalled = true;
         }

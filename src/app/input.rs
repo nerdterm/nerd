@@ -1017,14 +1017,12 @@ impl App {
                     self.dirty = true;
                 }
             }
-            // Ctrl+click: a link or path under the cursor opens in the system; nothing found behaves like a plain click.
+            // Ctrl+click: a text file under the cursor opens in the block's editor, another link or path in the system;
+            // nothing found behaves like a plain click.
             Action::OpenLink { id, row, col } => {
                 let found = self.shown_pane(id).and_then(|p| crate::links::link_at(p.term.screen(), row, col).map(|l| (l, p.cwd.clone())));
                 match found {
-                    Some((link, cwd)) => match crate::links::open(&link, &cwd) {
-                        Ok(()) => self.toast = Some("opened".to_string()),
-                        Err(e) => self.notice = Some(e),
-                    },
+                    Some((link, cwd)) => self.open_link(link, &cwd),
                     None => {
                         self.word_anchor = None;
                         self.line_anchor = None;

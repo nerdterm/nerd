@@ -145,6 +145,19 @@ pub struct Activity {
     pub subs: Vec<Sub>,
     /// The log was cut: counts are no longer whole.
     pub cut: bool,
+    /// Files its calls changed, oldest first.
+    pub wrote: Vec<Wrote>,
+}
+
+/// Claude Code's tools that change the file they name.
+const WRITERS: [&str; 3] = ["Edit", "Write", "MultiEdit"];
+
+/// A file a call that ended well changed: the call, the file as the hook wrote it, and when the call ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wrote {
+    pub call: String,
+    pub path: String,
+    pub at: u64,
 }
 
 impl Activity {
@@ -219,6 +232,9 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
     // when each subagent last handed back its report
     let mut handed: HashMap<&str, u64> = HashMap::new();
     let (mut cut, mut idle) = (false, false);
+    // each call's target uncut, by its agent and place in that agent's list
+    let mut targets: HashMap<(&str, usize), &str> = HashMap::new();
+    let mut wrote = Vec::new();
     for (n, l) in events.lines().enumerate() {
         let f: Vec<&str> = l.split('\t').collect();
         let (Some(at), Some(&who)) = (num(f.first()), f.get(1)) else { continue };
@@ -241,13 +257,17 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
                     handed.insert(who, at);
                 }
                 let outcome = if report { Outcome::Ok } else { Outcome::Running };
+                targets.insert((who, list.len()), f[5]);
                 list.push(Call { id: f[3].into(), tool: clean(f[4], 32), target: clean(f[5], 120), at, outcome, summary: String::new() });
             }
             (end @ ("ok" | "fail"), 4 | 5) => {
                 // an agent without call ids (Qwen's results, Gemini, Copilot) answers its latest call in flight
                 let answers = |c: &Call| if f[3].is_empty() { c.outcome == Outcome::Running } else { c.id == f[3] };
-                if let Some(c) = calls.entry(who).or_default().iter_mut().rev().find(|c| answers(c)) {
+                if let Some((i, c)) = calls.entry(who).or_default().iter_mut().enumerate().rev().find(|(_, c)| answers(c)) {
                     c.outcome = if end == "ok" { Outcome::Ok } else { Outcome::Failed };
+                    if end == "ok" && WRITERS.contains(&c.tool.as_str()) && let Some(t) = targets.get(&(who, i)).filter(|t| !t.is_empty()) {
+                        wrote.push(Wrote { call: format!("{who}\t{}\t{}", c.id, c.at), path: t.to_string(), at });
+                    }
                     // the shell cut bytes: a character split at the end is dropped, not shown as a replacement mark
                     c.summary = clean(f.get(4).unwrap_or(&""), 120).trim_end_matches(char::REPLACEMENT_CHARACTER).trim().to_string();
                 }
@@ -316,7 +336,7 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
     // housekeeping, which stops an agent every half minute: no row for it
     subs.retain(|s| !s.calls.is_empty() || listed.contains(&s.id) || typed.contains(&s.id.as_str()));
     subs.sort_by_key(|s| s.started);
-    Activity { main: calls.remove("-").and_then(|mut v| v.pop()), subs, cut }
+    Activity { main: calls.remove("-").and_then(|mut v| v.pop()), subs, cut, wrote }
 }
 
 /// The agent is gone or the pane was set up again: the old word no longer applies to it.
@@ -1635,6 +1655,16 @@ pub(crate) mod tests {
         let summary = "\u{250c}\u{2500} claude \u{fffd}";
         let a = parse_activity(&format!("1\t-\tstart\tt\tBash\tx\n2\t-\tok\tt\t{summary}\n"), "");
         assert_eq!(a.main.unwrap().summary, "\u{250c}\u{2500} claude", "box drawing kept, the half character a byte cut left dropped");
+    }
+
+    #[test]
+    fn a_file_change_is_read_from_the_end_of_an_edit_write_or_multi_edit_with_its_whole_path() {
+        let long = format!("/{}/x.rs", "d".repeat(200));
+        let events = format!("1\t-\tstart\tt1\tEdit\t{long}\t\n2\t-\tok\tt1\tok\n3\t-\tstart\tt2\tBash\tsed -i x a.rs\n4\t-\tok\tt2\n5\t-\tstart\t\tWrite\tb.rs\n6\t-\tok\t\n7\t-\tstart\tt3\tMultiEdit\tc.rs\n8\t-\tfail\tt3\tno\n9\t-\tstart\tt4\tEdit\td.rs\n");
+        let a = parse_activity(&events, "");
+        let wrote: Vec<(&str, u64)> = a.wrote.iter().map(|w| (w.path.as_str(), w.at)).collect();
+        assert_eq!(wrote, [(long.as_str(), 2), ("b.rs", 6)], "a failed call, one still running and a shell command change nothing it names");
+        assert_eq!(a.main.unwrap().target.chars().count(), 4, "the call itself is as before");
     }
 
     #[test]
