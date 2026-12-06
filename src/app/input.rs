@@ -9,6 +9,17 @@ enum Step {
     Pass,
 }
 
+/// An area the keys can step to sideways.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Sidebar,
+    Panes,
+    /// The file tree's rows.
+    Rows,
+    /// The block's content part: the preview or an editor.
+    Content,
+}
+
 impl App {
     /// The selection is dragged past the pane's edge: the pane scrolls on its own.
     pub fn autoscroll_selection(&mut self) -> bool {
@@ -24,9 +35,9 @@ impl App {
         }
     }
 
-    /// `option` and a letter naming an action: the menu's action, on the focused pane.
+    /// `option` and a letter naming an action: the menu's action, on the pane the keys reach.
     fn act(&mut self, a: KeyAction) {
-        let ctx = self.tab().map_or(MenuCtx::Global, |t| MenuCtx::Pane(t.layout.focused()));
+        let ctx = self.key_pane().map_or(MenuCtx::Global, MenuCtx::Pane);
         self.overlay = self.run_action(a.into(), &ctx);
     }
 
@@ -47,7 +58,7 @@ impl App {
             let again = matches!(k.code, KeyCode::Char(c) if crate::keys::latin(c) == p) && k.modifiers == KeyModifiers::CONTROL;
             if armed && again {
                 // pressed twice, the chord belongs to the pane
-                if let Some(pane) = self.tab_mut().and_then(Tab::focused_mut) {
+                if let Some(pane) = self.key_pane_mut() {
                     pane.pty.write(&[p as u8 - b'a' + 1]);
                     let id = pane.id;
                     self.owner_typed(id);
@@ -96,7 +107,7 @@ impl App {
             self.dirty = true;
         }
         // Search takes keys only while its pane is focused; clicking elsewhere types there instead.
-        let focused = self.tab().map(|t| t.layout.focused());
+        let focused = self.key_pane();
         if self.search.as_ref().is_some_and(|(id, _)| Some(*id) == focused) && !self.overlay.is_open() {
             let outcome = self.search.as_mut().map(|(_, s)| s.key(k)).unwrap_or(crate::search::SearchOutcome::None);
             match outcome {
@@ -107,14 +118,14 @@ impl App {
             self.dirty = true;
             return;
         }
-        // `tree_rect` confirms the tree is actually drawn; in a narrow window it isn't, and keys must not go to it.
         // the sidebar and the tab bar use bare arrows: nothing in them competes for the keys
         if matches!(self.focus, Focus::Sidebar | Focus::Tabs) && !self.overlay.is_open() {
             self.area_key(k);
             return;
         }
+        // The rows or the preview confirm the tree is actually drawn; in a narrow window it isn't, and keys must not go to it.
         if self.focus == Focus::Tree
-            && self.view.tree_rect.is_some()
+            && self.tree_drawn()
             && !self.overlay.is_open()
             && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
@@ -140,7 +151,7 @@ impl App {
         {
             self.selection = None;
             self.router.has_selection = false;
-            if let Some(p) = self.tab_mut().and_then(Tab::focused_mut) {
+            if let Some(p) = self.key_pane_mut() {
                 p.pty.write(&vec![0x7f; n]);
                 let id = p.id;
                 self.owner_typed(id);
@@ -149,7 +160,7 @@ impl App {
             return;
         }
         if let Some(bytes) = crate::keys::encode_key(k).or_else(|| crate::keys::encode_key_fallback(k))
-            && let Some(p) = self.tab_mut().and_then(Tab::focused_mut) {
+            && let Some(p) = self.key_pane_mut() {
                 p.pty.write(&crate::keys::cursor_keys(bytes, p.term.screen().app_cursor()));
                 let id = p.id;
                 self.owner_typed(id);
@@ -336,27 +347,15 @@ impl App {
         use Step::*;
         let panes = self.pane_area();
         let tree_open = self.tree().is_some() && self.view.tree_rect.is_some();
-        let preview_on = self.view.preview_rect.is_some();
+        let block_right = !self.cfg.layout.files_first;
         let step = match (self.focus, code) {
             // Sideways inside the panes first; the sidebar and the tree are one step further,
             // reached only from the pane that has nothing beside it.
             (Focus::Panes, KeyCode::Left) => {
-                if self.nav(panes, Nav::Left) {
-                    Took
-                } else if self.sidebar {
-                    Go(Focus::Sidebar)
-                } else {
-                    Took
-                }
+                if self.nav(panes, Nav::Left) { Took } else { self.beside(code) }
             }
             (Focus::Panes, KeyCode::Right) => {
-                if self.nav(panes, Nav::Right) {
-                    Took
-                } else if tree_open {
-                    Go(Focus::Tree)
-                } else {
-                    Took
-                }
+                if self.nav(panes, Nav::Right) { Took } else { self.beside(code) }
             }
             // the tab bar sits above the topmost pane, so it is one more step up from there
             (Focus::Panes, KeyCode::Up) => {
@@ -369,39 +368,20 @@ impl App {
             // The sidebar spans the whole height and the tab bar sits above the panes, so from
             // each of them there is exactly one way on - and with the modifier held, an arrow
             // that leads nowhere does nothing rather than acting as the area's own.
-            (Focus::Sidebar, KeyCode::Right) => Go(Focus::Panes),
+            (Focus::Sidebar, KeyCode::Right) => self.beside(code),
             (Focus::Sidebar, _) => Took,
             (Focus::Tabs, KeyCode::Down) => Go(Focus::Panes),
             (Focus::Tabs, KeyCode::Left) => {
                 if self.sidebar { Go(Focus::Sidebar) } else { Took }
             }
             (Focus::Tabs, KeyCode::Right) => {
-                if tree_open { Go(Focus::Tree) } else { Took }
+                if tree_open && block_right { Go(Focus::Tree) } else { Took }
             }
             (Focus::Tabs, _) => Took,
-            // Inside the tree the modifier is only ever for leaving: a bare arrow is the tree's
+            // Inside the block the modifier is only ever for leaving: a bare arrow is the tree's
             // own, and one held with option must never walk the rows or climb a directory.
-            (Focus::Tree, KeyCode::Left) => {
-                // the preview has its own column left of the rows; from it, one more step leaves
-                let in_preview = self.tree().is_some_and(crate::tree::Tree::in_preview);
-                if preview_on && !in_preview {
-                    if let Some(t) = self.tree_mut() {
-                        t.show_preview();
-                    }
-                    self.dirty = true;
-                    Took
-                } else {
-                    Go(Focus::Panes)
-                }
-            }
-            (Focus::Tree, KeyCode::Right) => {
-                if let Some(t) = self.tree_mut().filter(|t| t.in_preview()) {
-                    t.show_rows();
-                    self.dirty = true;
-                }
-                Took
-            }
-            (Focus::Tree, _) => Took,
+            (Focus::Tree | Focus::Content, KeyCode::Left | KeyCode::Right) => self.beside(code),
+            (Focus::Tree | Focus::Content, _) => Took,
             _ => Pass,
         };
         match step {
@@ -411,6 +391,65 @@ impl App {
             }
             Took => true,
             Pass => false,
+        }
+    }
+
+    /// The tree's rows or its preview were drawn in the last frame.
+    pub(super) fn tree_drawn(&self) -> bool {
+        self.view.tree_rect.is_some() || self.view.preview_rect.is_some()
+    }
+
+    /// The areas under the top bar from left to right, as the last frame drew them: the sidebar, then the panes
+    /// and the file block in their order, the block's tree facing the panes and its content at the outer edge.
+    fn spots(&self) -> Vec<Spot> {
+        let open = self.tree().is_some();
+        let mut block: Vec<Spot> = [(Spot::Rows, self.view.tree_rect), (Spot::Content, self.view.content_rect.or(self.view.preview_rect))]
+            .into_iter()
+            .filter(|(_, r)| open && r.is_some())
+            .map(|(s, _)| s)
+            .collect();
+        let mut row: Vec<Spot> = self.sidebar.then_some(Spot::Sidebar).into_iter().collect();
+        if self.cfg.layout.files_first {
+            block.reverse();
+            row.extend(block);
+            row.push(Spot::Panes);
+        } else {
+            row.push(Spot::Panes);
+            row.extend(block);
+        }
+        row
+    }
+
+    /// One step left or right of the area with the keys; at the row's end nothing happens.
+    fn beside(&mut self, code: KeyCode) -> Step {
+        let here = match self.focus {
+            Focus::Sidebar => Spot::Sidebar,
+            Focus::Tree if self.tree().is_some_and(crate::tree::Tree::in_preview) => Spot::Content,
+            Focus::Tree => Spot::Rows,
+            Focus::Content => Spot::Content,
+            Focus::Panes | Focus::Tabs => Spot::Panes,
+        };
+        let spots = self.spots();
+        let Some(at) = spots.iter().position(|s| *s == here) else { return Step::Took };
+        let next = if code == KeyCode::Left { at.checked_sub(1) } else { Some(at + 1) };
+        let Some(&to) = next.and_then(|i| spots.get(i)) else { return Step::Took };
+        self.dirty = true;
+        match to {
+            Spot::Sidebar => Step::Go(Focus::Sidebar),
+            Spot::Panes => Step::Go(Focus::Panes),
+            Spot::Content if self.view.content_rect.is_some() => Step::Go(Focus::Content),
+            Spot::Content => {
+                if let Some(t) = self.tree_mut() {
+                    t.show_preview();
+                }
+                Step::Go(Focus::Tree)
+            }
+            Spot::Rows => {
+                if let Some(t) = self.tree_mut() {
+                    t.show_rows();
+                }
+                Step::Go(Focus::Tree)
+            }
         }
     }
 
@@ -454,7 +493,7 @@ impl App {
                     _ => {}
                 }
             }
-            Focus::Panes | Focus::Tree => {}
+            Focus::Panes | Focus::Tree | Focus::Content => {}
         }
     }
 
@@ -529,7 +568,7 @@ impl App {
             }
             3 => {
                 if self.search.take().is_none()
-                    && let Some(id) = self.tab().map(|t| t.layout.focused())
+                    && let Some(id) = self.key_pane()
                 {
                     self.search = Some((id, crate::search::Search::new()));
                 }
@@ -552,16 +591,13 @@ impl App {
 
     /// Recompute matches; `follow` also scrolls to the current one.
     pub(super) fn search_refresh(&mut self, follow: bool) {
-        let Some((id, search)) = self.search.as_mut() else { return };
-        let id = *id;
-        let Some(p) = self.spaces.get_mut(self.active).and_then(|sp| sp.tab_mut()).and_then(|t| t.panes.get_mut(&id)) else {
-            self.search = None;
-            return;
-        };
+        let Some((id, mut search)) = self.search.take() else { return };
+        let Some(p) = self.shown_pane_mut(id) else { return };
         search.run(&mut p.term);
         if follow && let Some(target) = search.scroll_target() {
             p.term.scroll_by(p.term.scroll as isize - target as isize);
         }
+        self.search = Some((id, search));
         self.search_at = Instant::now();
     }
 
@@ -664,7 +700,7 @@ impl App {
         if self.view.preview_rect.as_ref().is_some_and(hit) {
             return if self.view.tree.clickable(x, y) { POINTER } else { TEXT }.into();
         }
-        if self.view.tree_frame.or(self.view.tree_rect).as_ref().is_some_and(hit) {
+        if self.on_block_frame(x, y) {
             return if self.view.tree.clickable(x, y) { POINTER } else { DEFAULT }.into();
         }
         if let Some(b) = h.borders.iter().find(|b| near(&b.rect)) {
@@ -679,6 +715,12 @@ impl App {
             return asked.unwrap_or_else(|| TEXT.into());
         }
         DEFAULT.into()
+    }
+
+    /// (x, y) is on the file block's frame and not in the editor it shows, which is a pane's.
+    fn on_block_frame(&self, x: u16, y: u16) -> bool {
+        let at = ratatui::layout::Position::new(x, y);
+        self.view.tree_frame.or(self.view.tree_rect).is_some_and(|r| r.contains(at)) && !self.view.content_rect.is_some_and(|r| r.contains(at))
     }
 
     /// Sends the pointer shape for (x, y) when it changed; not inside tmux, which does not pass OSC 22 on.
@@ -755,8 +797,8 @@ impl App {
         {
             let at = ratatui::layout::Position::new(ev.column, ev.row);
             // The frame, not just the halves: □ and × sit on its title row. A selection being
-            // dragged keeps the events even when the pointer wanders out of it.
-            let inside = r.contains(at)
+            // dragged keeps the events even when the pointer wanders out of it. The editor it shows is a pane's.
+            let inside = (r.contains(at) && !self.view.content_rect.is_some_and(|c| c.contains(at)))
                 || self.view.preview_rect.is_some_and(|p| p.contains(at))
                 || (self.view.tree.selecting() && matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)));
             if inside {
@@ -818,11 +860,11 @@ impl App {
                 self.dirty = true;
             }
             // Sidebar rows name panes in any space and tab, not just the open one.
-            Action::FocusPane(id) => {
-                if let Some((si, ti)) = self.locate(id).and_then(Place::tab) {
-                    self.go_to(si, ti, id);
-                }
-            }
+            Action::FocusPane(id) => match self.locate(id) {
+                Some(Place::Tab(si, ti)) => self.go_to(si, ti, id),
+                Some(Place::Files(si)) if si == self.active => self.focus_pane(id),
+                _ => {}
+            },
             Action::BeginDrag => {}
             Action::Drag { path, ratio } => {
                 if let Some(t) = self.tab_mut() {
@@ -865,23 +907,32 @@ impl App {
                 self.save_cfg_soon();
             }
             Action::TreeEdge(x) => {
-                // The frame's own border: the tree half grows toward it, the preview keeps its width.
+                use crate::config::{CONTENT_WIDTH, TREE_WIDTH};
+                // The frame's border facing the panes: the half beside it grows toward it, the other keeps its width.
+                let right = !self.cfg.layout.files_first;
                 if let Some(r) = self.view.tree_rect {
-                    self.cfg.tree_width = r.right().saturating_sub(x + 2).clamp(crate::config::TREE_WIDTH.0, crate::config::TREE_WIDTH.1);
+                    let w = if right { r.right().saturating_sub(x + 2) } else { x.saturating_sub(r.x + 1) };
+                    self.cfg.tree_width = w.clamp(TREE_WIDTH.0, TREE_WIDTH.1);
+                    self.save_cfg_soon();
+                } else if let Some(c) = self.view.content_rect.or(self.view.preview_rect) {
+                    // folded: the strip and its gap lie between the border and the content
+                    let w = if right { c.right().saturating_sub(x + 4) } else { x.saturating_sub(c.x + 3) };
+                    self.cfg.content_width = w.clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
                     self.save_cfg_soon();
                 }
             }
             Action::PreviewEdge(x) => {
+                use crate::config::{CONTENT_WIDTH, TREE_WIDTH};
                 // The seam inside the frame: the halves trade width, the pair keeps its own.
                 // In full screen the preview takes whatever is left, so the width it keeps for
                 // the ordinary layout is not spent on it.
                 if let Some(r) = self.view.tree_rect {
-                    let border = r.x.saturating_sub(2);
-                    let total = self.cfg.tree_width + self.cfg.preview_width;
-                    let tree = x.saturating_sub(border + 2).clamp(crate::config::TREE_WIDTH.0, crate::config::TREE_WIDTH.1);
+                    let total = self.cfg.tree_width + self.cfg.content_width;
+                    let tree = if self.cfg.layout.files_first { r.right().saturating_sub(x + 2) } else { x.saturating_sub(r.x) };
+                    let tree = tree.clamp(TREE_WIDTH.0, TREE_WIDTH.1);
                     self.cfg.tree_width = tree;
                     if !self.tree_zoom() {
-                        self.cfg.preview_width = total.saturating_sub(tree).clamp(crate::config::PREVIEW_WIDTH.0, crate::config::PREVIEW_WIDTH.1);
+                        self.cfg.content_width = total.saturating_sub(tree).clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
                     }
                     self.save_cfg_soon();
                 }
@@ -1147,8 +1198,7 @@ impl App {
     pub(super) fn open_context_menu(&mut self, x: u16, y: u16) {
         let at = (x, y);
         // The file tree first: it sits on top of the pane area's right edge.
-        let on_tree = self.view.tree_frame.or(self.view.tree_rect).is_some_and(|r| inside(r, x, y))
-            || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
+        let on_tree = self.on_block_frame(x, y) || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
         if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
             tree.select_at(&self.view.tree, x, y);
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y).unwrap_or_else(|| (tree.selected_dir(), true));
@@ -1204,7 +1254,7 @@ impl App {
         }
         // Terminals paste a line break as CR as often as LF.
         let line = crate::render::unspoofed(s.split(['\n', '\r']).next().unwrap_or_default());
-        let focused = self.tab().map(|t| t.layout.focused());
+        let focused = self.key_pane();
         if !self.overlay.is_open() && self.search.as_ref().is_some_and(|(id, _)| Some(*id) == focused) {
             if let Some((_, search)) = self.search.as_mut() {
                 search.paste(&line);
@@ -1218,7 +1268,7 @@ impl App {
         }
         if !self.overlay.is_open()
             && self.focus == Focus::Tree
-            && self.view.tree_rect.is_some()
+            && self.tree_drawn()
             && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
             tree.paste(&line);
@@ -1244,7 +1294,7 @@ impl App {
             };
             return;
         }
-        let Some(id) = self.tab().map(|t| t.layout.focused()) else { return };
+        let Some(id) = self.key_pane() else { return };
         self.owner_typed(id);
         self.paste_into(id, s);
     }

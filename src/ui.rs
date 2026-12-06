@@ -56,8 +56,32 @@ pub struct Areas {
     pub tree_w: u16,
     /// The frame holding the tree and its preview, when the tree is open and fits.
     pub pair: Option<Rect>,
-    /// What is left for the panes, and for the tabs above them.
+    /// What is left for the panes.
     pub panes: Rect,
+    /// Right of the sidebar: the panes and the block. The tab bar starts at its left edge, whichever side the block takes.
+    pub main: Rect,
+    /// The block's side, and whether its tree folds to its strip, by choice or for room.
+    pub shape: crate::tree::Shape,
+    /// Where the block's editors go, while the block shows one.
+    pub content: Option<Rect>,
+}
+
+/// Columns the panes keep beside a file block with content: the least they ever had beside the tree and its preview.
+pub(crate) const PANES_MIN: u16 = 17;
+/// The block with both halves, less the halves: the frame's borders and padding, the seam and its padding.
+const PAIR_FRAME: u16 = 7;
+/// The folded block less its content: the frame's borders and padding, the strip and the gap after it.
+const FOLDED_FRAME: u16 = 6;
+
+/// The width of a block with content in `room` columns, and whether its tree folds there: the tree folds to its
+/// strip first, then the content narrows to its least, then the block gives way; the panes keep `PANES_MIN`.
+pub(crate) fn block_width(room: u16, tree_w: u16, content_w: u16, folded: bool) -> Option<(u16, bool)> {
+    let full = tree_w + content_w + PAIR_FRAME;
+    if !folded && room > full + PANES_MIN {
+        return Some((full, false));
+    }
+    let content = content_w.min(room.saturating_sub(PANES_MIN + SIDE_GAP + FOLDED_FRAME));
+    (content >= crate::config::CONTENT_WIDTH.0).then_some((content + FOLDED_FRAME, true))
 }
 
 pub fn areas(app: &App, full: Rect) -> Areas {
@@ -78,28 +102,36 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     } else {
         (None, None, body)
     };
-    // One frame holds the tree and its preview: the tree half first, the preview after it.
-    let (tw, pw) = (app.cfg.tree_width, app.cfg.preview_width);
+    // One frame holds the tree and its content: the tree on the side facing the panes, the content at the outer edge.
+    let (tw, pw) = (app.cfg.tree_width, app.cfg.content_width);
+    let side = if app.cfg.layout.files_first { crate::tree::Side::Left } else { crate::tree::Side::Right };
+    let editor = app.block_shows_editor();
+    let content = app.cfg.preview || editor;
+    let folded = content && app.files().is_some_and(|f| f.folded);
     // A tree half dragged wide in full screen must not swallow a narrow window when it leaves it.
     let tw = tw.min(right.width.saturating_sub(24)).max(20);
     // zoomed: the pair takes the whole area; panes get a zero one, so no geometry
-    let (pair, panes) = match app.tree() {
-        Some(_) if right.width > tw + 24 => {
-            // tree + seam + preview, plus the frame's borders and its column of padding.
-            let pair_w = if zoom {
-                right.width
-            } else if app.cfg.preview && right.width > tw + pw + 24 {
-                tw + pw + 7
-            } else {
-                tw + 4
-            };
-            let pair = Rect { x: right.right() - pair_w, width: pair_w, ..right };
-            let panes = if zoom { Rect { width: 0, ..right } } else { Rect { width: right.width.saturating_sub(pair_w + SIDE_GAP), ..right } };
-            (Some(pair), panes)
-        }
-        _ => (None, right),
+    let fit = match app.tree() {
+        Some(_) if zoom => (right.width > tw + 24).then_some((right.width, folded)),
+        Some(_) if content => block_width(right.width, tw, pw, folded),
+        // the tree alone, its border and its column of padding
+        Some(_) => (right.width > tw + 24).then_some((tw + 4, false)),
+        None => None,
     };
-    Areas { top, body, zoom, sidebar, rail, tree_w: tw, pair, panes }
+    let (pair, panes, folded) = match fit {
+        Some((w, folded)) => {
+            let rest = right.width.saturating_sub(w + SIDE_GAP);
+            let (pair, panes) = match side {
+                crate::tree::Side::Right => (Rect { x: right.right() - w, width: w, ..right }, Rect { width: rest, ..right }),
+                crate::tree::Side::Left => (Rect { width: w, ..right }, Rect { x: right.x + w + SIDE_GAP, width: rest, ..right }),
+            };
+            (Some(pair), if zoom { Rect { width: 0, ..right } } else { panes }, folded)
+        }
+        None => (None, right, false),
+    };
+    let shape = crate::tree::Shape { side, folded, editor, editor_keys: app.focus == crate::app::Focus::Content };
+    let content = pair.filter(|_| editor).and_then(crate::tree::frame_inner).and_then(|inner| crate::tree::slots(inner, tw, shape, true).content);
+    Areas { top, body, zoom, sidebar, rail, tree_w: tw, pair, panes, main: right, shape, content }
 }
 
 /// Places, replaces or removes the logo image so it stands at `at` (None: nowhere) in the current theme;
@@ -196,7 +228,9 @@ pub fn frame(f: &mut Frame, app: &mut App) -> Effects {
     if let Some(t) = app.tree_mut() {
         t.badges = badges;
     }
-    let geometry = app.pane_geometry(areas(app, f.area()).panes);
+    let a = areas(app, f.area());
+    let geometry = app.pane_geometry(a.panes);
+    let block = app.block_geometry(a.content);
     if matches!(&app.overlay, crate::app::Overlay::Messages(w) if w.message.is_some()) {
         let v = app.mail_view();
         if let crate::app::Overlay::Messages(w) = &mut app.overlay
@@ -206,14 +240,15 @@ pub fn frame(f: &mut Frame, app: &mut App) -> Effects {
         }
     }
     let mut view = std::mem::take(&mut app.view);
-    let fx = draw(f, app, &mut view, &geometry);
+    let fx = draw(f, app, &mut view, &geometry, &block);
     app.view = view;
     crate::render::strip_spoofing(f.buffer_mut());
     fx
 }
 
-/// Draws the frame from `areas` into `view`; the panes must already be sized to it, and placed as `geometry`.
-pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::app::PaneGeometry]) -> Effects {
+/// Draws the frame from `areas` into `view`; the panes must already be sized to it, and placed as `geometry`, the
+/// block's editors as `block`.
+pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::app::PaneGeometry], block: &[crate::app::PaneGeometry]) -> Effects {
     crate::paths::set_full(app.cfg.paths == crate::config::PathStyle::Full);
     let full = f.area();
     let theme = app.theme;
@@ -307,7 +342,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     match (app.tree(), a.pair) {
         (Some(tree), Some(pair_area)) => {
             view.tree.cover(if app.overlay.is_open() { Some(full) } else { card });
-            let pair = tree.draw_pair(&mut view.tree, f.buffer_mut(), pair_area, &theme, tw);
+            let pair = tree.draw_block(&mut view.tree, f.buffer_mut(), pair_area, &theme, tw, a.shape);
             // preview image goes to the client as Kitty graphics, outside the frame - ratatui cells can't hold it
             let img = view.tree.take_image_bytes();
             let copied = view.tree.take_copy();
@@ -320,11 +355,13 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
                 fx.toast = Some("copied".to_string());
             }
             view.tree_frame = Some(pair.frame);
-            view.tree_rect = Some(pair.tree);
+            view.tree_rect = pair.fold.is_none().then_some(pair.tree);
             view.preview_rect = pair.preview;
-            // The outer border drags the pair's width, the seam the ratio between its halves.
-            // Full screen has no width of its own to give, so only the seam answers there.
-            view.hits.tree_divider = (!zoom).then_some(Rect { x: pair_area.x, width: 1, ..pair_area });
+            view.content_rect = pair.editor;
+            // The border facing the panes drags the tree's width (the content's while the tree is folded), the
+            // seam the ratio between its halves. Full screen has no width of its own to give, so only the seam answers there.
+            let edge = if a.shape.side == crate::tree::Side::Right { pair_area.x } else { pair_area.right() - 1 };
+            view.hits.tree_divider = (!zoom).then_some(Rect { x: edge, width: 1, ..pair_area });
             view.hits.preview_divider = pair.seam.map(|x| Rect { x, width: 1, ..pair_area });
         }
         _ => {
@@ -336,6 +373,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.tree_frame = None;
             view.tree_rect = None;
             view.preview_rect = None;
+            view.content_rect = None;
         }
     }
     let right = a.panes;
@@ -347,10 +385,12 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
 
     // Without the sidebar the server's name joins the machine badge, cut short so the tabs keep their room.
     let server = if a.sidebar.is_none() { server_label(16) } else { None };
-    let badge = machine_badge(f.buffer_mut(), app.caps.machine.as_deref(), server.as_deref(), right.x, full.right(), top.y, &theme);
+    // The tabs start at the sidebar's edge whichever side the block takes, so the top row never moves.
+    let tabs_x = a.main.x;
+    let badge = machine_badge(f.buffer_mut(), app.caps.machine.as_deref(), server.as_deref(), tabs_x, full.right(), top.y, &theme);
     // The tabs, and with them the + button, stop a cell short of the badge.
-    let tabs_w = badge.map_or(right.width, |b| right.width.min(b.x.saturating_sub(right.x + 1)));
-    let tabs_area = Rect { x: right.x, y: top.y, width: tabs_w, height: 1 };
+    let tabs_w = badge.map_or(right.width, |b| right.width.min(b.x.saturating_sub(tabs_x + 1)));
+    let tabs_area = Rect { x: tabs_x, y: top.y, width: tabs_w, height: 1 };
     // The clock's time keeps its cells from what runs in a tab, which is cut short first; a tab itself is never dropped for it.
     let time = app.clock.rsplit(' ').next().filter(|t| !t.is_empty()).map_or(0, |t| crate::slots::cells(t) as u16 + 2);
     let (tab_rects, plus) = crate::chrome::draw_tabs_keeping(f.buffer_mut(), tabs_area, &tabs, app.focus == crate::app::Focus::Tabs, &theme, time, app.tab_room());
@@ -389,23 +429,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             // lit only while the keys are in the panes: a lit frame says where the keys are
             let is_focused = g.id == focused && app.focus == crate::app::Focus::Panes;
 
-            crate::render::blit_grid(f.buffer_mut(), inner, pane.term.screen(), &theme);
-            if let Some(sel) = app.selection.filter(|s| s.pane == g.id) {
-                crate::render::highlight(f.buffer_mut(), inner, &sel, &theme);
-            }
-            // only while scrolled up: at the live screen there is nothing to say
-            if let Some((offset, above)) = g.scrollbar
-                && offset > 0
-            {
-                crate::render::draw_scrollbar(f.buffer_mut(), g.inner, offset, above, theme.muted, &theme);
-            }
-            if let Some((_, s)) = app.search.as_ref().filter(|(sid, _)| *sid == g.id) {
-                s.highlight(f.buffer_mut(), inner, pane.term.scroll, &theme);
-                if inner.height > 0 {
-                    let bar = Rect { y: inner.bottom() - 1, height: 1, ..inner };
-                    s.draw_bar(f.buffer_mut(), bar, &theme);
-                }
-            }
+            pane_text(f.buffer_mut(), app, pane, g);
             if is_focused {
                 cursor = crate::render::cursor_at(inner, pane.term.screen());
             }
@@ -419,15 +443,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
                 title.push_str("  □");
             }
             frames.push((pr.rect, title, is_focused));
-
-            hits.push(PaneHit {
-                id: pr.id,
-                rect: pr.rect,
-                inner,
-                wants_mouse: pane.term.wants_mouse(),
-                mouse_mode: pane.term.screen().mouse_protocol_mode(),
-                wheel: pane.term.wheel_routing(),
-            });
+            hits.push(pane_hit(pane, g));
         }
         let borders = tab.layout.borders(panes_area, gap);
         (frames, hits, cursor, borders)
@@ -437,10 +453,24 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     view.hits.panes = hits;
     view.hits.borders = borders;
 
+    // The block's editors in its content part, with no frames of their own: the block's frame is theirs.
+    let mut cursor = cursor;
+    if let Some(files) = app.files() {
+        let keys = app.focus == crate::app::Focus::Content;
+        let focused = files.editors.layout.as_ref().map(crate::layout::Layout::focused);
+        for g in block {
+            let Some(pane) = files.editors.panes.get(&g.id) else { continue };
+            pane_text(f.buffer_mut(), app, pane, g);
+            if keys && Some(g.id) == focused {
+                cursor = crate::render::cursor_at(g.text, pane.term.screen());
+            }
+            view.hits.panes.push(pane_hit(pane, g));
+        }
+    }
+
     // A subagent's run: the right part of its agent's pane, as wide as the file tree until its seam
     // is dragged; the pane keeps its size underneath, so nothing on screen moves for it. Zoomed,
     // it takes everything under the top bar.
-    let mut cursor = cursor;
     if let Some(pane) = app.run.as_ref().map(|r| r.pane) {
         let placed = geometry.iter().find(|g| g.id == pane).map(|g| (g.rect, g.inner != g.rect));
         let focused = app.tab().is_some_and(|t| t.layout.focused() == pane) && app.focus == crate::app::Focus::Panes;
@@ -544,6 +574,39 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
         f.set_cursor_position((x, y));
     }
     fx
+}
+
+/// A pane's text where `g` places it: its screen, the selection, the scrollbar while scrolled up, the search.
+fn pane_text(buf: &mut Buffer, app: &App, pane: &crate::app::Pane, g: &crate::app::PaneGeometry) {
+    let (inner, theme) = (g.text, &app.theme);
+    crate::render::blit_grid(buf, inner, pane.term.screen(), theme);
+    if let Some(sel) = app.selection.filter(|s| s.pane == g.id) {
+        crate::render::highlight(buf, inner, &sel, theme);
+    }
+    // only while scrolled up: at the live screen there is nothing to say
+    if let Some((offset, above)) = g.scrollbar
+        && offset > 0
+    {
+        crate::render::draw_scrollbar(buf, g.inner, offset, above, theme.muted, theme);
+    }
+    if let Some((_, s)) = app.search.as_ref().filter(|(sid, _)| *sid == g.id) {
+        s.highlight(buf, inner, pane.term.scroll, theme);
+        if inner.height > 0 {
+            let bar = Rect { y: inner.bottom() - 1, height: 1, ..inner };
+            s.draw_bar(buf, bar, theme);
+        }
+    }
+}
+
+fn pane_hit(pane: &crate::app::Pane, g: &crate::app::PaneGeometry) -> PaneHit {
+    PaneHit {
+        id: g.id,
+        rect: g.rect,
+        inner: g.text,
+        wants_mouse: pane.term.wants_mouse(),
+        mouse_mode: pane.term.screen().mouse_protocol_mode(),
+        wheel: pane.term.wheel_routing(),
+    }
 }
 
 /// Widest a notice card gets, frame included.
@@ -836,6 +899,41 @@ mod tests {
         app.screen = ratatui::layout::Rect::new(0, 0, w + 10, 20);
         app.run_action(crate::app::Action::ToggleSidebar, &crate::app::MenuCtx::Global);
         assert!(app.sidebar && app.toast.as_deref() == Some("the window is too narrow for the sidebar"), "its rail's toggle does not switch it off");
+    }
+
+    #[test]
+    fn the_tree_folds_first_then_the_content_narrows_then_the_block_gives_way_and_the_panes_keep_their_least() {
+        use super::{block_width, PANES_MIN};
+        let (tw, pw) = (34, 60);
+        assert_eq!(block_width(200, tw, pw, false), Some((101, false)), "room for both halves");
+        // Today's edge for both halves: more than tree + preview + 24 columns.
+        assert_eq!(block_width(tw + pw + 25, tw, pw, false), Some((101, false)));
+        assert_eq!(block_width(tw + pw + 24, tw, pw, false), Some((66, true)), "one column less: the tree folds to its strip");
+        assert_eq!(block_width(200, tw, pw, true), Some((66, true)), "folded by choice");
+        assert_eq!(block_width(80, tw, pw, false), Some((62, true)), "then the content narrows");
+        assert_eq!(block_width(54, tw, pw, false), Some((36, true)), "to its least");
+        assert_eq!(block_width(53, tw, pw, false), None, "then the block gives way");
+        for room in 0..300 {
+            for folded in [false, true] {
+                if let Some((w, f)) = block_width(room, tw, pw, folded) {
+                    assert!(room - w - super::SIDE_GAP >= PANES_MIN, "{room} {folded}: the panes keep {PANES_MIN}");
+                    assert!(f || !folded, "{room}: a fold by choice stays");
+                    assert!(w <= tw + pw + 7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tree_without_its_preview_keeps_today_s_widths() {
+        let mut app = crate::app::App::new(crate::config::Config { preview: false, sidebar_visible: false, ..Default::default() });
+        app.sidebar = false;
+        app.spaces.push(crate::app::Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        app.spaces[0].files.tree = Some(crate::tree::Tree::new("/".into(), false));
+        let shown = |w: u16| super::areas(&app, ratatui::layout::Rect::new(0, 0, w, 30)).pair.map(|p| p.width);
+        let room = |w: u16| w - crate::sidebar::RAIL_W - super::SIDE_GAP;
+        let w = (60..200).find(|w| shown(*w).is_some()).unwrap();
+        assert_eq!((room(w), shown(w)), (34 + 25, Some(38)), "the tree alone, from tree + 24 columns on, never folded");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::config::{
-    BorderMode, Config, ImageMode, PANE_GAP, PREVIEW_WIDTH, PathStyle, Prefix, SCROLLBACK, SIDEBAR_WIDTH, TREE_WIDTH, ThemeMode,
+    BorderMode, Config, ImageMode, PANE_GAP, CONTENT_WIDTH, PathStyle, Prefix, SCROLLBACK, SIDEBAR_WIDTH, TREE_WIDTH, ThemeMode,
     TmuxOffer,
 };
 use crate::render::Theme;
@@ -22,7 +22,7 @@ enum Item {
     SidebarWidth,
     TreeWidth,
     PaneGap,
-    PreviewWidth,
+    ContentWidth,
     Scrollback,
     EditConfig,
     NotifySound,
@@ -53,7 +53,7 @@ const ROWS: &[(Option<&str>, &str, Item)] = &[
     (None, "Battery in the top row", Item::Battery),
     (Some("Layout"), "Sidebar width", Item::SidebarWidth),
     (None, "File tree width", Item::TreeWidth),
-    (None, "Preview width", Item::PreviewWidth),
+    (None, "Content width", Item::ContentWidth),
     (Some("Files"), "File preview", Item::Preview),
     (None, "Wrap long lines", Item::Wrap),
     (None, "Images", Item::Images),
@@ -379,7 +379,7 @@ impl Settings {
             },
             Item::SidebarWidth => c.sidebar_width.to_string(),
             Item::TreeWidth => c.tree_width.to_string(),
-            Item::PreviewWidth => c.preview_width.to_string(),
+            Item::ContentWidth => c.content_width.to_string(),
             Item::Scrollback => c.scrollback.to_string(),
             Item::PaneGap => c.pane_gap.to_string(),
             Item::EditConfig => String::new(),
@@ -438,7 +438,7 @@ impl Settings {
             // Step of two cells: at one per step, crossing a width takes forever.
             Item::SidebarWidth => cfg.sidebar_width = bump(cfg.sidebar_width, delta * 2, SIDEBAR_WIDTH),
             Item::TreeWidth => cfg.tree_width = bump(cfg.tree_width, delta * 2, TREE_WIDTH),
-            Item::PreviewWidth => cfg.preview_width = bump(cfg.preview_width, delta * 2, PREVIEW_WIDTH),
+            Item::ContentWidth => cfg.content_width = bump(cfg.content_width, delta * 2, CONTENT_WIDTH),
             Item::PaneGap => cfg.pane_gap = bump(cfg.pane_gap, delta, PANE_GAP),
             Item::Scrollback => cfg.scrollback = snap_history(cfg.scrollback, delta),
             Item::Hook => return self.toggle_hook(),
@@ -937,7 +937,7 @@ mod tests {
             .collect();
         let want = [
             ("Theme", "auto"), ("Pane borders", "always"), ("Gap between panes", "1"), ("Scrollbars", "on"), ("Clock in the top row", "time"), ("Battery in the top row", "percent"),
-            ("Sidebar width", "34"), ("File tree width", "34"), ("Preview width", "60"),
+            ("Sidebar width", "34"), ("File tree width", "34"), ("Content width", "60"),
             ("File preview", "on"), ("Wrap long lines", "off"), ("Images", "auto"), ("Show paths", "from home"),
             ("Play a sound", "on"), ("Ring the terminal bell", "on"),
             ("Inside tmux", "ask"), ("tmux-style prefix", "⌃+B"), ("Terminal preset…", ""), ("History lines per pane", "10000"), ("Restore screens after a restart", "on"),
@@ -977,17 +977,17 @@ mod tests {
     }
 
     #[test]
-    fn preview_width_and_history_have_their_own_ranges_and_steps() {
+    fn content_width_and_history_have_their_own_ranges_and_steps() {
         let mut cfg = Config::default();
-        let mut s = at(Item::PreviewWidth, &cfg);
+        let mut s = at(Item::ContentWidth, &cfg);
         for _ in 0..80 {
             s.key(key(KeyCode::Right), &mut cfg);
         }
-        assert_eq!(cfg.preview_width, 120);
+        assert_eq!(cfg.content_width, 120);
         for _ in 0..80 {
             s.key(key(KeyCode::Left), &mut cfg);
         }
-        assert_eq!(cfg.preview_width, 30);
+        assert_eq!(cfg.content_width, 30);
 
         let mut s = at(Item::Scrollback, &cfg);
         let mut walk = |delta: KeyCode, cfg: &mut Config, n| (0..n).map(|_| { s.key(key(delta), cfg); cfg.scrollback }).collect::<Vec<_>>();
@@ -1010,13 +1010,13 @@ mod tests {
 
     #[test]
     fn every_limit_is_one_number_for_settings_the_drag_and_the_file() {
-        use crate::config::{PANE_GAP, PREVIEW_WIDTH, SIDEBAR_WIDTH, TREE_WIDTH};
-        assert_eq!((SIDEBAR_WIDTH, TREE_WIDTH, PREVIEW_WIDTH, PANE_GAP), ((20, 48), (20, 80), (30, 120), (0, 3)));
+        use crate::config::{PANE_GAP, CONTENT_WIDTH, SIDEBAR_WIDTH, TREE_WIDTH};
+        assert_eq!((SIDEBAR_WIDTH, TREE_WIDTH, CONTENT_WIDTH, PANE_GAP), ((20, 48), (20, 80), (30, 120), (0, 3)));
         let mut cfg = Config::default();
         for (item, get, lo, hi) in [
             (Item::SidebarWidth, (|c: &Config| c.sidebar_width) as fn(&Config) -> u16, SIDEBAR_WIDTH.0, SIDEBAR_WIDTH.1),
             (Item::TreeWidth, |c| c.tree_width, TREE_WIDTH.0, TREE_WIDTH.1),
-            (Item::PreviewWidth, |c| c.preview_width, PREVIEW_WIDTH.0, PREVIEW_WIDTH.1),
+            (Item::ContentWidth, |c| c.content_width, CONTENT_WIDTH.0, CONTENT_WIDTH.1),
         ] {
             let mut s = at(item, &cfg);
             for _ in 0..100 {
@@ -1028,8 +1028,8 @@ mod tests {
             }
             assert_eq!(get(&cfg), hi, "{item:?}");
         }
-        let wild = Config { sidebar_width: 1, tree_width: 1, preview_width: 500, scrollback: 5, ..Config::default() }.clamped();
-        assert_eq!((wild.sidebar_width, wild.tree_width, wild.preview_width, wild.scrollback), (20, 20, 120, 100));
+        let wild = Config { sidebar_width: 1, tree_width: 1, content_width: 500, scrollback: 5, ..Config::default() }.clamped();
+        assert_eq!((wild.sidebar_width, wild.tree_width, wild.content_width, wild.scrollback), (20, 20, 120, 100));
     }
 
     #[test]

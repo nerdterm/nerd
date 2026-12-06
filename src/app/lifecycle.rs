@@ -882,15 +882,27 @@ impl App {
                 t.idle(stale);
             }
         }
-        // The keys cannot stay on a tree this space does not have.
+        // The keys cannot stay on a tree this space does not have, nor on an editor its block does not show.
         if self.focus == Focus::Tree && self.tree().is_none() {
             self.focus = Focus::Panes;
+        }
+        if self.focus == Focus::Content && !self.block_shows_editor() {
+            self.focus = if self.tree().is_some() { Focus::Tree } else { Focus::Panes };
+        }
+        // Nor on rows folded out of sight: they go to what stays.
+        let folded = crate::ui::areas(self, self.screen).shape.folded;
+        let on_rows = self.focus == Focus::Tree && !self.tree().is_some_and(crate::tree::Tree::in_preview);
+        if folded && on_rows && self.block_shows_editor() {
+            self.focus = Focus::Content;
         }
         let cwd = self.spaces.get(self.active).map(|s| s.cwd.clone()).unwrap_or_default();
         let (on, wrap, active, view) = (self.cfg.preview, self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
         let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) else { return };
         tree.set_root(cwd);
         tree.preview_on = on;
+        if folded && active {
+            tree.show_preview();
+        }
         tree.active = active;
         tree.wrap = wrap;
         tree.set_image_view(view);

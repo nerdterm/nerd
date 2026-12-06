@@ -70,6 +70,8 @@ pub struct IsolationWin {
     pub advice: Vec<(String, String)>,
     /// The pane's folder (a tab's or space's: the space's) is the home folder itself.
     pub home: bool,
+    /// A pane in a tab, whose program can be restarted; never a block editor, a tab or a space.
+    pub restart: bool,
     pub scroll: Scroll,
 }
 
@@ -129,7 +131,7 @@ impl IsolationWin {
 
     fn buttons(&self) -> Vec<(String, Click)> {
         let mut b = vec![(" [Enter] save ".to_string(), Click::Save(false))];
-        if self.inherit.is_none() {
+        if self.restart {
             b.push((" [r] save and restart the program ".into(), Click::Save(true)));
         }
         b
@@ -310,7 +312,7 @@ impl IsolationWin {
         }
         match crate::keys::normalize(k).code {
             Enter => self.click(Click::Save(false)),
-            Char('r') if self.inherit.is_none() => self.click(Click::Save(true)),
+            Char('r') if self.restart => self.click(Click::Save(true)),
             Esc => Out::Close,
             code => {
                 self.scroll.key(code);
@@ -521,6 +523,7 @@ pub(crate) mod tests {
             view: None,
             advice: vec![("Codex".into(), "start it with --sandbox danger-full-access".into())],
             home: false,
+            restart: true,
             scroll: Scroll::default(),
         }
     }
@@ -856,9 +859,9 @@ pub(crate) mod tests {
     #[test]
     fn a_tab_can_go_back_to_its_space() {
         let launch = |w: &IsolationWin| [PROFILED_HEAD, "launchctl"].map(|t| rows(w, 76).iter().any(|s| s.contains(t)));
-        let w = IsolationWin { target: IsolationTarget::Tab(0, 1), inherit: Some("as the space"), pick: None, inherited: Isolation { files: Files::Folder, network: Network::None }, ..pane() };
+        let w = IsolationWin { target: IsolationTarget::Tab(0, 1), inherit: Some("as the space"), pick: None, restart: false, inherited: Isolation { files: Files::Folder, network: Network::None }, ..pane() };
         assert_eq!(launch(&w), [true, true], "the space's profile is what the tab's new panes get");
-        let mut w = IsolationWin { target: IsolationTarget::Tab(0, 1), inherit: Some("as the space"), pick: None, ..pane() };
+        let mut w = IsolationWin { target: IsolationTarget::Tab(0, 1), inherit: Some("as the space"), pick: None, restart: false, ..pane() };
         assert_eq!(launch(&w), [false, false], "a space left open");
         click_on(&mut w, "None");
         assert_eq!(w.pick, Some(Isolation { files: Files::Everything, network: Network::None }));

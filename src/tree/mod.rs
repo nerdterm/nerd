@@ -16,6 +16,7 @@ mod view;
 
 pub use keys::*;
 pub use model::*;
+pub use view::{frame_inner, slots};
 
 /// A folder with more children than this shows this many and a row offering the rest: every
 /// row costs a stat and a folder row a read, and the tree rebuilds whole on every expand.
@@ -50,10 +51,48 @@ use crossterm::event::KeyCode::{self, *};
 pub struct Pair {
     /// The whole frame, title row and borders included: what the mouse is routed by.
     pub frame: Rect,
+    /// The rows; zero while the tree is folded.
     pub tree: Rect,
     pub preview: Option<Rect>,
     /// The column between the halves; None when they are stacked instead.
     pub seam: Option<u16>,
+    /// The folded tree's strip: a click unfolds it.
+    pub fold: Option<Rect>,
+    /// The content part, while it holds the block's editor: the app draws the editor there.
+    pub editor: Option<Rect>,
+}
+
+/// Which side of the work panes the file block takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    #[default]
+    Right,
+}
+
+/// How the block is laid out in its frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub side: Side,
+    /// The tree shows only as its one-column strip.
+    pub folded: bool,
+    /// The content part holds the block's editor, not the preview.
+    pub editor: bool,
+    /// The keys are in that editor: the frame lights as it does for the tree.
+    pub editor_keys: bool,
+}
+
+/// The block's parts inside its frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slots {
+    /// The rows, or the folded strip.
+    pub tree: Rect,
+    pub content: Option<Rect>,
+    /// The column between the halves side by side.
+    pub seam: Option<u16>,
+    /// The row between them stacked.
+    pub rule: Option<u16>,
+    pub folded: bool,
 }
 
 /// The panel only emits actions; the app performs them (open, insert, delete, ...).
@@ -82,6 +121,8 @@ pub enum Outcome {
     ViewAt(usize),
     /// Close the tree (the header's × button).
     Hide,
+    /// The folded tree's strip was clicked.
+    Unfold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +281,8 @@ pub struct TreeView {
     /// Header buttons: full screen and close. Zero rects when not drawn.
     pub(super) btn_zoom: Rect,
     pub(super) btn_close: Rect,
+    /// The folded tree's strip.
+    pub(super) btn_fold: Rect,
     /// A selection inside the preview, in screen cells; it lives until the next click.
     pub(super) psel: Option<crate::select::Span>,
     /// Set when the mouse is released on a real span: the text is taken off the next frame,
@@ -1071,6 +1114,64 @@ mod tests {
         let (buf, _) = draw_wide(&mut t, 70, 16, 20);
         let strip = format!("{}\n{}", line_at(&buf, 13, 69), line_at(&buf, 14, 69));
         assert!(strip.contains("Tab tree") && strip.contains("w wrap"), "strip: {strip:?}");
+        rm(&d);
+    }
+
+    #[test]
+    fn the_tree_faces_the_panes_and_the_content_the_outer_edge_on_either_side() {
+        let body = Rect::new(10, 2, 100, 30);
+        let shape = |side, folded| Shape { side, folded, ..Shape::default() };
+        let s = slots(body, 34, shape(Side::Right, false), true);
+        assert_eq!((s.tree, s.seam, s.content), (Rect::new(10, 2, 34, 30), Some(45), Some(Rect::new(47, 2, 63, 30))), "the block right of the panes");
+        let s = slots(body, 34, shape(Side::Left, false), true);
+        assert_eq!((s.tree, s.seam, s.content), (Rect::new(76, 2, 34, 30), Some(74), Some(Rect::new(10, 2, 63, 30))), "mirrored left of them");
+        let s = slots(body, 34, shape(Side::Right, true), true);
+        assert_eq!((s.tree, s.content, s.seam, s.folded), (Rect::new(10, 2, 1, 30), Some(Rect::new(12, 2, 98, 30)), None, true), "folded: the strip, a gap, the content");
+        let s = slots(body, 34, shape(Side::Left, true), true);
+        assert_eq!((s.tree, s.content), (Rect::new(109, 2, 1, 30), Some(Rect::new(10, 2, 98, 30))));
+        let s = slots(body, 34, shape(Side::Right, true), false);
+        assert_eq!((s.tree, s.content, s.folded), (body, None, false), "with no content the tree never folds away");
+        let s = slots(Rect::new(0, 0, 40, 30), 34, shape(Side::Left, false), true);
+        assert_eq!((s.seam, s.rule, s.content.map(|c| c.y)), (None, Some(18), Some(19)), "too narrow for two columns: stacked");
+    }
+
+    #[test]
+    fn an_editor_in_the_content_keeps_its_rows_and_the_strip_runs_under_the_tree_alone() {
+        let d = tmp("block-editor");
+        fs::write(d.join("a.txt"), "x").unwrap();
+        let mut t = at(&d);
+        t.active = true;
+        let area = Rect::new(0, 0, 110, 30);
+        let mut buf = Buffer::empty(area);
+        t.t.settle(&mut t.v);
+        let shape = Shape { editor: true, ..Shape::default() };
+        let pair = t.t.draw_block(&mut t.v, &mut buf, area, &theme(), 34, shape);
+        let editor = pair.editor.expect("the content part is the editor's");
+        assert_eq!((pair.preview, editor), (None, Rect::new(39, 1, 69, 28)), "every row inside the frame");
+        assert!(pair.tree.bottom() < 29, "the strip came off the tree: {:?}", pair.tree);
+        let strip: String = (pair.tree.x..pair.tree.right()).map(|x| buf[(x, pair.tree.bottom())].symbol().to_string()).collect();
+        assert!(strip.contains("move") || strip.contains("go") || strip.contains("do"), "{strip}");
+        let under_editor: String = (editor.x..editor.right()).map(|x| buf[(x, 28)].symbol().to_string()).collect();
+        assert!(under_editor.trim().is_empty(), "nothing drawn into the editor's rows: {under_editor:?}");
+        rm(&d);
+    }
+
+    #[test]
+    fn the_folded_strip_is_drawn_answers_a_click_and_shows_the_hand() {
+        let d = tmp("block-fold");
+        fs::write(d.join("a.txt"), "x").unwrap();
+        let mut t = at(&d);
+        t.active = false;
+        let area = Rect::new(0, 0, 70, 20);
+        let mut buf = Buffer::empty(area);
+        t.t.settle(&mut t.v);
+        let pair = t.t.draw_block(&mut t.v, &mut buf, area, &theme(), 34, Shape { folded: true, ..Shape::default() });
+        let strip = pair.fold.expect("a strip");
+        assert_eq!((strip, pair.tree, pair.preview), (Rect::new(2, 1, 1, 18), Rect::ZERO, Some(Rect::new(4, 1, 64, 18))));
+        assert_eq!(buf[(2, 10)].symbol(), "\u{203a}");
+        assert!(t.v.hits.is_empty(), "no rows to click while folded");
+        assert!((strip.y..strip.bottom()).all(|y| t.v.clickable(2, y)), "the whole strip shows the hand");
+        assert!(matches!(t.mouse(click(2, 5), area, pair.preview), Outcome::Unfold));
         rm(&d);
     }
 

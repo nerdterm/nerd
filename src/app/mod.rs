@@ -49,6 +49,8 @@ pub enum Focus {
     Tabs,
     /// The file tree, or its preview; which of the two is the tree's own business.
     Tree,
+    /// The editor the file block shows: keys, paste and the pane's search reach it as they reach a pane.
+    Content,
 }
 
 /// A row of the sidebar the keys can sit on. Spaces and panes are drawn in one list, so the
@@ -275,12 +277,14 @@ pub struct ViewState {
     pub hits: crate::mouse::Hits,
     /// Where the logo image stands on the client's screen, in which theme and from which raster: (x, y, dark, height). None: not shown.
     pub logo_at: Option<(u16, u16, bool, u16)>,
-    /// Where the tree was in the last frame, for mouse routing.
+    /// Where the tree's rows were in the last frame, for mouse routing; None while it is folded.
     pub tree_rect: Option<Rect>,
     /// The frame around both halves: the title row carries □ and ×, so the mouse is routed by it.
     pub tree_frame: Option<Rect>,
-    /// Preview column to the left of the tree, if it fit.
+    /// The preview, beside the tree on its outer side or under it, if it fit.
     pub preview_rect: Option<Rect>,
+    /// The block's content part while it shows an editor: inside the frame, yet the editor's, not the tree's.
+    pub content_rect: Option<Rect>,
     pub tree: crate::tree::TreeView,
     /// The shown space as (index, number of spaces) when `tree` last synced: another one drops the preview's selection.
     pub tree_space: (usize, usize),
@@ -432,16 +436,34 @@ impl App {
     }
 
     /// Brings pty sizes in line with the layout; the process redraws itself, so no replay is needed.
-    pub fn sync_sizes(&mut self, area: Rect) {
-        let geometry = self.pane_geometry(area);
-        let Some(tab) = self.space_mut().and_then(Space::tab_mut) else { return };
+    pub fn sync_sizes(&mut self, a: &crate::ui::Areas) {
+        let mut geometry = self.pane_geometry(a.panes);
+        geometry.extend(self.block_geometry(a.content));
         for g in geometry {
-            if let Some(p) = tab.panes.get_mut(&g.id)
+            if let Some(p) = self.shown_pane_mut(g.id)
                 && (g.text.width != p.pty.cols || g.text.height != p.pty.rows) {
                     p.pty.resize(g.text.width, g.text.height);
                     p.term.resize(g.text.width, g.text.height);
                 }
         }
+    }
+
+    /// Where the block's editors are in its content part `slot`, and how much text space each has. Apart from
+    /// `pane_geometry`: they have no frames, and the work panes' borders and sizes never count them.
+    pub fn block_geometry(&mut self, slot: Option<Rect>) -> Vec<PaneGeometry> {
+        let scrollbar = self.cfg.scrollbar;
+        let (Some(slot), Some(files)) = (slot, self.files_mut()) else { return Vec::new() };
+        let Some(layout) = files.editors.layout.as_ref() else { return Vec::new() };
+        layout
+            .panes(slot, 1)
+            .into_iter()
+            .filter_map(|pr| {
+                let p = files.editors.panes.get_mut(&pr.id)?;
+                let (offset, above, alt) = p.term.history();
+                let show = scrollbar && crate::render::has_scrollback(offset, above, alt);
+                Some(PaneGeometry { id: pr.id, rect: pr.rect, inner: pr.rect, text: crate::render::content_area(pr.rect, scrollbar), scrollbar: show.then_some((offset, above)) })
+            })
+            .collect()
     }
 
     /// Where each pane is and how much text space it has. Sizing and drawing share
@@ -472,19 +494,11 @@ impl App {
             .collect()
     }
 
-    /// Where the panes are drawn: the screen less the sidebar and whatever the tree took.
+    /// Where the panes are drawn: the screen less the sidebar and whatever the file block took, on either side.
     /// Navigation between panes is relative, so only the proportions matter.
     fn pane_area(&self) -> Rect {
-        let a = crate::ui::areas(self, self.screen);
-        let left = a.sidebar.or(a.rail).map_or(0, |r| r.width);
-        let right = self
-            .view
-            .tree_frame
-            .or(self.view.preview_rect)
-            .or(self.view.tree_rect)
-            .map_or(self.screen.width, |r| r.x)
-            .max(left);
-        Rect::new(left, 0, right.saturating_sub(left).max(1), self.screen.height.max(1))
+        let p = crate::ui::areas(self, self.screen).panes;
+        Rect { width: p.width.max(1), height: p.height.max(1), ..p }
     }
 
     /// The theme follows the setting, and in auto mode the appearance the client reported.
@@ -5250,8 +5264,8 @@ mod tests {
         let menu = |app: &App, path: &std::path::Path| rows(app.tree_menu(path.to_path_buf(), path.is_dir(), (1, 1)));
         let file = ["Open in editor [⌥+E]", "Open in its app [⌥+J]", "Insert path into pane [⌥+I]", "Copy path [⌥+Y]"];
         let folder = ["Go to this folder in the pane [⌥+D]", "Open as a space [⌥+P]", "Make it the root [⌥+=]", "New file or folder… [⌥+A]", "Open in Finder [⌥+J]", "Copy path [⌥+Y]"];
-        let on = ["Full screen [z]", "~Next view [v]", "Wrap long lines [w]"];
-        let off = ["~Full screen [z]", "~Next view [v]", "~Wrap long lines [w]"];
+        let on = ["Full screen [z]", "Fold file tree", "~Next view [v]", "Wrap long lines [w]"];
+        let off = ["~Full screen [z]", "~Fold file tree", "~Next view [v]", "~Wrap long lines [w]"];
         let expect = |what: &[&str], view: &str, shape: &str, hidden: &str, zoom: &[&str]| -> Vec<String> {
             let mut v = strings(what);
             v.extend(strings(&["—", view, hidden, "Filter names…", "Search contents… [⌥+G]", shape, "—", "Root one level up [⌫]", "Reload [⌥+R]", "—"]));
@@ -6611,6 +6625,273 @@ mod tests {
             drop(app);
             producer.join().unwrap();
         });
+    }
+
+    /// A pane whose program's input comes out of the stream returned.
+    fn socket_pane(app: &App, id: PaneId) -> (Pane, std::os::unix::net::UnixStream) {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut pane = agent_pane(app, id, Default::default());
+        pane.pty = Pty::adopt(id, theirs.into_raw_fd(), None, 80, 24, app.bell.clone()).unwrap();
+        ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        (pane, ours)
+    }
+
+    /// A 160×40 window: one tab with pane 1, the tree open, and editor 5 in the block; their input comes out of the streams.
+    fn block_with_an_editor(tag: &str) -> (App, PathBuf, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+        let (mut app, dir) = tree_on(tag, &[("a.txt", "x")]);
+        app.screen = Rect::new(0, 0, 160, 40);
+        let (shell, work) = socket_pane(&app, 1);
+        app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
+        let (mut ed, editor) = socket_pane(&app, 5);
+        ed.label = Some("vim".into());
+        app.spaces[0].files.editors.add(ed);
+        app.next_id = 10;
+        app.toggle_tree();
+        (app, dir, work, editor)
+    }
+
+    #[test]
+    fn the_block_s_editor_takes_the_content_part_with_no_frame_and_the_panes_stay_as_they_were() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-geometry");
+        let a = crate::ui::areas(&app, app.screen);
+        let (slot, pair) = (a.content.expect("the block shows its editor"), a.pair.unwrap());
+        assert!(slot.x > pair.x && slot.right() + 2 == pair.right() && slot.y == pair.y + 1 && slot.bottom() + 1 == pair.bottom(), "inside the frame, at its outer edge, every row: {slot:?} in {pair:?}");
+        let block = app.block_geometry(a.content);
+        assert_eq!(block.iter().map(|g| (g.id, g.rect, g.inner)).collect::<Vec<_>>(), [(5, slot, slot)], "no frame of its own");
+        let work = |app: &mut App, a: &crate::ui::Areas| app.pane_geometry(a.panes).iter().map(|g| (g.id, g.rect, g.text)).collect::<Vec<_>>();
+        let with = work(&mut app, &a);
+        let ed = app.spaces[0].files.editors.remove(5).unwrap();
+        let without = crate::ui::areas(&app, app.screen);
+        assert_eq!((without.panes, work(&mut app, &without)), (a.panes, with.clone()), "the work panes neither shrink nor gain a border for it");
+        app.spaces[0].files.editors.add(ed);
+
+        app.sync_sizes(&a);
+        let size = |app: &App, id| app.pane(id).map(|p| (p.pty.cols, p.pty.rows));
+        assert_eq!(size(&app, 5), Some((block[0].text.width, block[0].text.height)), "the editor is sized to its part");
+        assert_eq!(size(&app, 1), Some((with[0].2.width, with[0].2.height)));
+
+        app.pane_mut(5).unwrap().term.feed(b"hello from the editor");
+        let shown = screen(&mut app);
+        let line = shown.lines().nth(slot.y as usize).unwrap();
+        assert_eq!(line.chars().skip(slot.x as usize).take(21).collect::<String>(), "hello from the editor", "{shown}");
+        assert_eq!((app.view.content_rect, app.view.preview_rect), (Some(slot), None), "the content part is the editor's, not the preview's");
+        assert!(app.view.hits.panes.iter().any(|h| h.id == 5 && h.inner == block[0].text), "the mouse reaches it");
+        assert!(app.view.hits.borders.is_empty(), "no border between it and the panes");
+
+        // A click on it gives it the keys; one on the work pane takes them back.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (slot.x + 2, slot.y + 2));
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let pane = app.view.hits.panes.iter().find(|h| h.id == 1).unwrap().inner;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (pane.x + 2, pane.y + 2));
+        assert_eq!((app.focus, app.key_pane()), (Focus::Panes, Some(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_a_paste_and_the_search_reach_the_block_s_editor_while_it_has_the_keys_and_insert_path_the_tab_s_pane() {
+        let (mut app, dir, mut work, mut editor) = block_with_an_editor("block-keys");
+        screen(&mut app);
+        app.focus = Focus::Content;
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!((written(&mut editor), written(&mut work)), (b"x".to_vec(), Vec::new()), "a key");
+        app.paste("pasted");
+        assert!(String::from_utf8_lossy(&written(&mut editor)).contains("pasted") && written(&mut work).is_empty(), "a paste");
+        app.key(alt('/'));
+        assert_eq!(app.search.as_ref().map(|(id, _)| *id), Some(5), "the search in the pane");
+        app.key(alt('/'));
+        assert!(app.search.is_none());
+        app.tree_outcome(crate::tree::Outcome::InsertPath(dir.join("a.txt")));
+        let mut typed = Vec::new();
+        loop {
+            let b = written(&mut work);
+            if b.is_empty() {
+                break;
+            }
+            typed.extend(b);
+        }
+        assert!(String::from_utf8_lossy(&typed).ends_with("a.txt") && written(&mut editor).is_empty(), "a path goes to the tab's pane: {typed:?}");
+        assert_eq!(app.focus, Focus::Panes);
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!((written(&mut work), written(&mut editor)), (b"y".to_vec(), Vec::new()), "back in the panes");
+        app.focus = Focus::Tree;
+        assert_eq!(app.key_pane(), Some(1), "the tree's keys leave the tab's pane where it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_and_full_screen_act_on_the_block_s_editor_while_split_and_restart_do_not() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-actions");
+        let (second, _s) = socket_pane(&app, 6);
+        app.spaces[0].files.editors.add(second);
+        screen(&mut app);
+        app.focus = Focus::Content;
+        assert_eq!(app.key_pane(), Some(6), "the block's focused editor");
+        let menu = rows(app.pane_menu(6, (1, 1)));
+        assert!(menu.iter().any(|r| r.starts_with("~Split right")) && menu.iter().any(|r| r.starts_with("~Split down")), "{menu:?}");
+        assert!(rows(app.pane_menu(1, (1, 1))).iter().any(|r| r.starts_with("Split right")), "a tab's pane splits as before");
+        app.key(alt('\\'));
+        app.key(alt('-'));
+        assert_eq!((app.next_id, app.spaces[0].tabs[0].layout.pane_count(), app.spaces[0].files.editors.panes.len()), (10, 1, 2), "no shell anywhere");
+
+        app.key(alt('z'));
+        assert!(app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed() && !app.spaces[0].tabs[0].layout.is_zoomed(), "full screen in the block");
+        app.key(alt('z'));
+        assert!(!app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed());
+
+        let Overlay::Isolation(mut w) = app.run_action(Action::Isolation, &MenuCtx::Pane(6)) else { panic!("its Isolation window") };
+        assert!(!w.restart, "a block editor is never restarted into a shell");
+        assert_eq!(w.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)), crate::isolation_ui::Out::None);
+        let Overlay::Isolation(w) = app.run_action(Action::Isolation, &MenuCtx::Pane(1)) else { panic!("its Isolation window") };
+        assert!(w.restart, "a tab's pane keeps its restart");
+        app.overlay = Overlay::None;
+
+        app.key(alt('w'));
+        let Overlay::Confirm(c, Pending::ClosePane) = &app.overlay else { panic!("close pane asks") };
+        assert!(c.body.starts_with("1 pane will close") && c.about == "claude", "{} / {}", c.body, c.about);
+        app.overlay = Overlay::None;
+        app.perform(Pending::ClosePane);
+        assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only that editor closed");
+        app.sync_tree();
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)), "the block's other editor has the keys");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_option_and_sideways_walk_the_areas_in_their_order_on_either_side() {
+        for files_first in [false, true] {
+            let (mut app, dir, _w, _e) = block_with_an_editor(&format!("block-arrows-{files_first}"));
+            app.cfg.layout = if files_first { crate::config::Order::files_first() } else { Default::default() };
+            screen(&mut app);
+            let (out, back) = if files_first { (KeyCode::Left, KeyCode::Right) } else { (KeyCode::Right, KeyCode::Left) };
+            let rows_have_keys = |app: &App| app.focus == Focus::Tree && !app.tree().unwrap().in_preview();
+            app.focus = Focus::Panes;
+            app.key(shift_alt(out));
+            assert!(rows_have_keys(&app), "{files_first}: the rows face the panes");
+            app.key(shift_alt(out));
+            assert_eq!(app.focus, Focus::Content, "{files_first}: the content at the outer edge");
+            app.key(shift_alt(back));
+            assert!(rows_have_keys(&app), "{files_first}: back to the rows");
+            app.key(shift_alt(back));
+            assert_eq!(app.focus, Focus::Panes, "{files_first}");
+            app.focus = Focus::Content;
+            app.key(shift_alt(out));
+            assert_eq!(app.focus, if files_first { Focus::Sidebar } else { Focus::Content }, "{files_first}: the sidebar, or the screen's edge");
+            app.key(shift_alt(KeyCode::Right));
+            assert_eq!(app.focus, Focus::Content, "{files_first}: from the sidebar, the block beside it, or the edge again");
+
+            // The preview in place of the editor: the same order, the rows' arrows no longer the wrong way round.
+            app.spaces[0].files.editors.remove(5);
+            screen(&mut app);
+            app.focus = Focus::Panes;
+            app.key(shift_alt(out));
+            assert!(rows_have_keys(&app), "{files_first}: the rows");
+            app.key(shift_alt(out));
+            assert!(app.focus == Focus::Tree && app.tree().unwrap().in_preview(), "{files_first}: the preview");
+            app.key(shift_alt(back));
+            assert!(rows_have_keys(&app), "{files_first}: and back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_tree_folds_to_its_strip_by_its_menu_and_the_strip_shows_the_hand_and_unfolds_it() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-fold");
+        app.spaces[0].files.editors.remove(5);
+        let file = dir.join("a.txt");
+        screen(&mut app);
+        assert!(rows(app.tree_menu(file.clone(), false, (1, 1))).contains(&"Fold file tree".to_string()));
+        app.overlay = app.run_action(Action::TreeFold, &MenuCtx::Tree(file.clone()));
+        assert!(app.spaces[0].files.folded && app.tree().unwrap().in_preview(), "folded, and the keys left the rows for the preview");
+        let shown = screen(&mut app);
+        let pair = app.view.tree_frame.unwrap();
+        let x = pair.x + 2;
+        assert!(shown.lines().any(|l| l.chars().nth(x as usize) == Some('\u{203a}')), "the strip at the edge facing the panes: {shown}");
+        assert!(app.view.tree_rect.is_none() && app.view.preview_rect.is_some_and(|p| p.x == x + 2 && p.right() + 2 == pair.right()), "the content takes the block");
+        assert_eq!(app.pointer_at(app.screen, x, pair.y + 2), crate::pointer::POINTER, "the whole strip answers a click");
+        assert!(rows(app.tree_menu(file.clone(), false, (1, 1))).contains(&"Unfold file tree".to_string()));
+
+        // Folded, the block's edge drags the content's width.
+        let edge = app.view.hits.tree_divider.unwrap();
+        assert_eq!((edge.x, app.pointer_at(app.screen, edge.x, edge.y + 3)), (pair.x, crate::pointer::EW.to_string()));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (edge.x, edge.y + 3));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left), (edge.x - 10, edge.y + 3));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (edge.x - 10, edge.y + 3));
+        assert_eq!((app.cfg.content_width, app.cfg.tree_width), (70, 34), "the content grows toward the panes");
+        app.cfg_save_pending = None;
+        // back to a width this window has room for unfolded
+        app.cfg.content_width = 60;
+        screen(&mut app);
+
+        let strip = app.view.tree_frame.unwrap().x + 2;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (strip, pair.y + 3));
+        assert!(!app.spaces[0].files.folded, "a click on the strip unfolds it");
+        screen(&mut app);
+        assert!(app.view.tree_rect.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_the_whole_block_folds_the_tree_and_says_so_when_asked_to_unfold() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-narrow");
+        app.screen = Rect::new(0, 0, 140, 40);
+        app.focus = Focus::Tree;
+        let a = crate::ui::areas(&app, app.screen);
+        assert!(a.shape.folded && !app.spaces[0].files.folded, "folded for room, not by choice");
+        assert!(a.panes.width >= crate::ui::PANES_MIN && a.content.is_some_and(|c| c.width == app.cfg.content_width), "{a:?}", a = (a.panes, a.content));
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Content, "the rows are out of sight: the editor has the keys");
+        app.fold_tree(false);
+        assert_eq!(app.toast.as_deref(), Some("the window is too narrow for the file tree"));
+        app.screen = Rect::new(0, 0, 160, 40);
+        assert!(!crate::ui::areas(&app, app.screen).shape.folded, "a wider window shows it whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tab_bar_and_the_sidebar_stay_where_they_are_whichever_side_the_block_takes() {
+        let mut tabs = Vec::new();
+        for files_first in [false, true] {
+            let (mut app, dir, _w, _e) = block_with_an_editor(&format!("block-side-{files_first}"));
+            app.cfg.layout = if files_first { crate::config::Order::files_first() } else { Default::default() };
+            let shown = screen(&mut app);
+            let a = crate::ui::areas(&app, app.screen);
+            let (pair, panes) = (a.pair.unwrap(), a.panes);
+            if files_first {
+                assert!(pair.x == a.main.x && panes.x == pair.right() + 1 && panes.right() == a.main.right(), "{pair:?} {panes:?}");
+                let tree = app.view.tree_rect.unwrap();
+                assert!(tree.right() + 2 == pair.right() && app.view.content_rect.unwrap().x == pair.x + 2, "the tree faces the panes");
+                assert_eq!(app.view.hits.tree_divider.map(|d| d.x), Some(pair.right() - 1), "the edge facing the panes drags");
+            } else {
+                assert!(pair.right() == a.main.right() && panes.x == a.main.x && panes.right() + 1 == pair.x);
+            }
+            tabs.push((app.view.hits.tabs.first().map(|(r, _)| *r), a.sidebar, shown.lines().next().map(str::to_string)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(tabs[0], tabs[1], "the top row and the sidebar never move");
+    }
+
+    #[test]
+    fn the_tree_s_edge_and_seam_drag_the_right_widths_on_the_left_too() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-left-drag");
+        app.spaces[0].files.editors.remove(5);
+        app.cfg.layout = crate::config::Order::files_first();
+        screen(&mut app);
+        let drag = |app: &mut App, from: u16, to: u16, y: u16| {
+            use crossterm::event::{MouseButton, MouseEventKind};
+            mouse_at(app, MouseEventKind::Down(MouseButton::Left), (from, y));
+            mouse_at(app, MouseEventKind::Drag(MouseButton::Left), (to, y));
+            mouse_at(app, MouseEventKind::Up(MouseButton::Left), (to, y));
+            let _ = screen(app);
+        };
+        let edge = app.view.hits.tree_divider.unwrap();
+        drag(&mut app, edge.x, edge.x + 6, edge.y + 3);
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (40, 60), "outward, the tree grows and the content keeps its width");
+        let seam = app.view.hits.preview_divider.unwrap();
+        drag(&mut app, seam.x, seam.x - 4, seam.y + 3);
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (44, 56), "the seam trades the halves' widths");
+        app.cfg_save_pending = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

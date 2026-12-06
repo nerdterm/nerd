@@ -292,6 +292,9 @@ impl Tree {
                 if v.btn_close.contains(at) {
                     return Outcome::Hide;
                 }
+                if v.btn_fold.contains(at) {
+                    return Outcome::Unfold;
+                }
                 if let Some(&(_, k)) = v.hits.iter().find(|(r, _)| r.contains(at)) {
                     self.focus = Focus::Tree;
                     self.selected = k;

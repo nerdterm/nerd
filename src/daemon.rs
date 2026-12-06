@@ -893,7 +893,7 @@ fn gap(secs: u64) -> String {
 /// Sizes the panes to the frame's areas, then draws it; what it returns goes out right after the frame.
 fn draw_turn<B: ratatui::backend::Backend>(tui: &mut ratatui::Terminal<B>, app: &mut App) -> Result<crate::ui::Effects, B::Error> {
     app.sync_tree();
-    app.sync_sizes(crate::ui::areas(app, app.screen).panes);
+    app.sync_sizes(&crate::ui::areas(app, app.screen));
     let mut fx = crate::ui::Effects::default();
     tui.draw(|f| fx = crate::ui::frame(f, app))?;
     Ok(fx)

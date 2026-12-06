@@ -371,6 +371,30 @@ impl App {
         self.files_mut()?.tree.as_mut()
     }
 
+    /// The active space's block is open and shows one of its editors in its content part.
+    pub fn block_shows_editor(&self) -> bool {
+        self.files().is_some_and(|f| f.tree.is_some() && f.editors.layout.is_some())
+    }
+
+    /// The pane the keys, a paste and the pane's search reach: the block's focused editor while the keys are there,
+    /// else the active tab's focused pane.
+    pub(super) fn key_pane(&self) -> Option<PaneId> {
+        match self.focus {
+            super::Focus::Content => self.files()?.editors.layout.as_ref().map(Layout::focused),
+            _ => self.tab().map(|t| t.layout.focused()),
+        }
+    }
+
+    pub(super) fn key_pane_mut(&mut self) -> Option<&mut Pane> {
+        let id = self.key_pane()?;
+        self.shown_pane_mut(id)
+    }
+
+    /// The pane is one of a space's block editors.
+    pub(super) fn in_block(&self, id: PaneId) -> bool {
+        matches!(self.locate(id), Some(Place::Files(_)))
+    }
+
     /// The active space's tree and preview take the whole screen.
     pub fn tree_zoom(&self) -> bool {
         self.files().is_some_and(|f| f.zoom)
@@ -706,9 +730,17 @@ impl App {
         order.get(at.checked_add_signed(step)?).copied()
     }
 
+    /// Gives a shown pane the keys: a block editor takes them into the block, a tab pane into the panes.
     pub(super) fn focus_pane(&mut self, id: PaneId) {
+        if self.files_mut().and_then(|f| f.editors.layout.as_mut()).is_some_and(|l| l.focus(id)) {
+            self.focus = super::Focus::Content;
+            return;
+        }
         if let Some(t) = self.tab_mut() {
             t.layout.focus(id);
+        }
+        if self.focus == super::Focus::Content {
+            self.focus = super::Focus::Panes;
         }
     }
 

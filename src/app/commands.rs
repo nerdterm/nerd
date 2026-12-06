@@ -228,11 +228,7 @@ impl App {
         // The name of the thing goes on its own line, so the sentence carries the consequence
         // and nothing else. A body that is only a count answers a question nobody asked.
         let about = match &what {
-            Pending::ClosePane => self
-                .tab()
-                .and_then(|t| t.panes.get(&t.layout.focused()))
-                .map(Pane::label)
-                .unwrap_or_default(),
+            Pending::ClosePane => self.key_pane().and_then(|id| self.pane(id)).map(Pane::label).unwrap_or_default(),
             Pending::CloseTab(i) => {
                 self.space().and_then(|sp| sp.tabs.get(*i)).map(|t| t.label(*i)).unwrap_or_default()
             }
@@ -280,6 +276,8 @@ impl App {
         // The block's editors close with their space: its last tab takes them too.
         let of_space = |sp: &Space| sp.all_panes().count();
         match what {
+            // A block editor goes alone; the space's last pane takes the block's editors with it.
+            Pending::ClosePane if self.key_pane().is_some_and(|id| self.in_block(id)) => 1,
             Pending::ClosePane => 1 + self.space().filter(|sp| sp.tabs.len() == 1 && sp.tab().is_some_and(|t| t.panes.len() == 1)).map_or(0, |sp| sp.files.editors.panes.len()),
             Pending::CloseTab(i) => self
                 .space()
@@ -776,6 +774,24 @@ impl App {
         self.dirty = true;
     }
 
+    /// Folds the tree to its strip, so the content takes the block, or unfolds it; the keys leave rows that go out of
+    /// sight for what stays. A window too narrow for the whole block keeps it folded, and says so.
+    pub(super) fn fold_tree(&mut self, on: bool) {
+        let Some(f) = self.files_mut() else { return };
+        f.folded = on;
+        if on && self.focus == Focus::Tree {
+            if self.block_shows_editor() {
+                self.focus = Focus::Content;
+            } else if let Some(t) = self.tree_mut() {
+                t.show_preview();
+            }
+        }
+        if !on && crate::ui::areas(self, self.screen).shape.folded {
+            self.toast = Some("the window is too narrow for the file tree".into());
+        }
+        self.dirty = true;
+    }
+
     /// Closes the active space's tree; other spaces keep theirs.
     pub fn close_tree(&mut self) {
         if let Some(f) = self.files_mut() {
@@ -786,6 +802,7 @@ impl App {
         self.view.tree_rect = None;
         self.view.tree_frame = None;
         self.view.preview_rect = None;
+        self.view.content_rect = None;
         self.view.tree = Default::default();
         // The image, if any, lives in the terminal on its own; we clear it.
         if self.graphics && !self.caps.mux {
@@ -810,6 +827,7 @@ impl App {
             Outcome::View => self.next_view(),
             Outcome::ViewAt(i) => self.pick_view(i),
             Outcome::Hide => self.close_tree(),
+            Outcome::Unfold => self.fold_tree(false),
             Outcome::OpenInEditor(p, line) => self.open_in_editor(p, line, false),
             Outcome::InsertPath(p) => {
                 match shell_word(&p.to_string_lossy()) {
@@ -1012,7 +1030,7 @@ impl App {
     }
 
     fn close_pane(&mut self) {
-        let Some(id) = self.tab().map(|t| t.layout.focused()) else { return };
+        let Some(id) = self.key_pane() else { return };
         crate::log::info(&format!("pane {id} closed by the user"));
         self.drop_pane(id, None);
     }
@@ -1093,6 +1111,8 @@ impl App {
         let split = layout.is_some_and(|l| l.pane_count() > 1);
         let zoomed = layout.is_some_and(|l| l.is_zoomed());
         let pane = self.pane(id);
+        // ceiling: a block editor splits into nothing yet; "Open in new editor pane" under it is the way past.
+        let tab_pane = !self.in_block(id);
         let mut view = vec![
             Item::new(if zoomed { "Leave full screen" } else { "Full screen" }, Action::Zoom).key(global_label(KeyActionName::Act(KeyAction::Zoom))).enabled(split),
             Item::new("Search in pane", Action::Search).key(global_label(KeyActionName::Surface(3))),
@@ -1113,8 +1133,8 @@ impl App {
         }
         let items = grouped(vec![
             vec![
-                Item::new("Split right", Action::SplitRight).key(global_label(KeyActionName::Act(KeyAction::SplitSide))),
-                Item::new("Split down", Action::SplitDown).key(global_label(KeyActionName::Act(KeyAction::SplitDown))),
+                Item::new("Split right", Action::SplitRight).key(global_label(KeyActionName::Act(KeyAction::SplitSide))).enabled(tab_pane),
+                Item::new("Split down", Action::SplitDown).key(global_label(KeyActionName::Act(KeyAction::SplitDown))).enabled(tab_pane),
             ],
             view,
             mail,
@@ -1295,6 +1315,7 @@ impl App {
         view.push(Item::new("Filter names…", Action::TreeFilter));
         view.push(Item::new("Search contents…", Action::TreeGrep).key(k(Char('g'), true)));
         view.push(Item::new(if t.is_some_and(|t| t.changes_flat()) { "Changes as a tree" } else { "Changes as a list" }, Action::TreeShape).enabled(changes));
+        let folded = crate::ui::areas(self, self.screen).shape.folded;
         let moves = vec![Item::new("Root one level up", Action::TreeUp).key(k(Backspace, false)), Item::new("Reload", Action::TreeReload).key(k(Char('r'), true))];
         let items = grouped(vec![
             what,
@@ -1302,6 +1323,7 @@ impl App {
             moves,
             vec![
                 Item::new(if self.tree_zoom() { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
+                Item::new(if folded { "Unfold file tree" } else { "Fold file tree" }, Action::TreeFold).enabled(folded || self.cfg.preview || self.block_shows_editor()),
                 Item::new(self.next_view_label(), Action::NextView).key(k(Char('v'), false)).enabled(self.preview_views().is_some() || self.svg_view().is_some()),
                 Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap).key(k(Char('w'), false)).enabled(self.cfg.preview),
             ],
@@ -1448,6 +1470,8 @@ impl App {
                     return self.confirm_overlay(Pending::CloseGroup(key));
                 }
             }
+            // A block editor is never split into a shell.
+            (Action::SplitRight | Action::SplitDown, MenuCtx::Pane(id)) if self.in_block(*id) => {}
             (Action::SplitRight, MenuCtx::Pane(id)) => {
                 self.focus_pane(*id);
                 self.split(Dir::Horizontal);
@@ -1458,8 +1482,10 @@ impl App {
             }
             (Action::Zoom, MenuCtx::Pane(id)) => {
                 self.focus_pane(*id);
-                if let Some(t) = self.tab_mut() {
-                    t.layout.toggle_zoom();
+                let block = self.in_block(*id);
+                let layout = if block { self.files_mut().and_then(|f| f.editors.layout.as_mut()) } else { self.tab_mut().map(|t| &mut t.layout) };
+                if let Some(l) = layout {
+                    l.toggle_zoom();
                 }
             }
             (Action::ClosePane, MenuCtx::Pane(id)) => {
@@ -1546,7 +1572,7 @@ impl App {
             (Action::Search, ctx) => {
                 let id = match ctx {
                     MenuCtx::Pane(id) => Some(*id),
-                    _ => self.tab().map(|t| t.layout.focused()),
+                    _ => self.key_pane(),
                 };
                 if let Some(id) = id {
                     self.focus_pane(id);
@@ -1603,6 +1629,7 @@ impl App {
                 }
             }
             (Action::TreeZoom, _) => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
+            (Action::TreeFold, _) => self.fold_tree(!crate::ui::areas(self, self.screen).shape.folded),
             (Action::TreeWrap, _) => self.toggle_wrap(),
             (Action::NextView, _) => self.next_view(),
             (Action::ReviewChanges, MenuCtx::Pane(id)) => return self.review_overlay(*id),
@@ -1859,7 +1886,8 @@ impl App {
         if let Some(crate::policy::Isolation { network: crate::policy::Network::Providers(p), .. }) = pick.as_mut() {
             *p = crate::policy::entries(&chosen);
         }
-        Overlay::Isolation(crate::isolation_ui::IsolationWin { target, about, pick, inherit, inherited, accounts, providers, groups, chosen, stale, view: None, advice, home, scroll: Default::default() })
+        let restart = matches!(target, IsolationTarget::Pane(id) if !self.in_block(id));
+        Overlay::Isolation(crate::isolation_ui::IsolationWin { target, about, pick, inherit, inherited, accounts, providers, groups, chosen, stale, view: None, advice, home, restart, scroll: Default::default() })
     }
 
     pub(super) fn isolation_outcome(&mut self, w: crate::isolation_ui::IsolationWin, out: crate::isolation_ui::Out) -> Overlay {
@@ -2115,6 +2143,7 @@ pub enum Action {
     TreeGrep,
     TreeUp,
     TreeZoom,
+    TreeFold,
     TreeClose,
     TreeSpace,
     TreeView,

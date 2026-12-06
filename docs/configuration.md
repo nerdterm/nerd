@@ -13,7 +13,8 @@ Settings live in `~/Library/Application Support/nerd/config.json`. **Settings…
 | `tree_width` | `34` | File tree width, 20 to 80 |
 | `tree_hidden` | `true` | A file tree opens with hidden files (names starting with a dot) shown; `false` hides them. The tree's own switch flips it for that tree, and **Search…** lists files by what the open tree shows; with no tree open it skips hidden files. The tree's filter, **Search…** and Search contents never enter a folder whose name starts with a dot below the folder they start in. A change here reaches an open tree once, when the file is read again |
 | `editor` | `""` | What **Open in editor** on a file in the file tree starts in a new pane: `"nvim"`, `"vim"`, `"vi"`, `"nvim -u NONE"`. Split on spaces, so one argument cannot hold a space. Empty: the server's `EDITOR`, then `vi`. Any other editor: nvim, else vim, with a notice. See [Open in editor](usage.md#open-in-editor) |
-| `preview_width` | `60` | File preview width, 30 to 120 |
+| `content_width` | `60` | Width of the file block's content part, the preview beside the tree, 30 to 120. Its edge drags it while the tree is folded |
+| `layout` | `["work", "files"]` | The order of the panes and the file block right of the sidebar: `["work", "files"]` puts the file block on the right, `["files", "work"]` on the left. Inside the block the tree faces the panes. The sidebar and the top row never move. Any other value keeps the default and stays in the file as written |
 | `scrollback` | `10000` | History lines per pane, 100 to 100000; panes opened after a change get it |
 | `pane_border` | `"always"` | `always`, `multiple` or `never` |
 | `pane_gap` | `1` | Space between panes, 0 to 3 |
