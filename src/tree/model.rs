@@ -18,6 +18,7 @@ impl Tree {
             rows: Vec::new(),
             expanded: HashSet::new(),
             shown_all: HashSet::new(),
+            aside: None,
             empty: String::new(),
             selected: 0,
             top: 0,
@@ -126,9 +127,26 @@ impl Tree {
         &self.space
     }
 
+    /// What the preview should show: the file set aside, else the selection.
     pub fn wanted(&self) -> Option<Wanted> {
+        match &self.aside {
+            Some((p, _)) => Some(Wanted { path: p.clone(), diff: false, reloads: self.reloads }),
+            None => self.selection(),
+        }
+    }
+
+    /// The selected row, as the preview would show it.
+    pub fn selection(&self) -> Option<Wanted> {
         let r = self.rows.get(self.selected)?;
         Some(Wanted { path: r.path.clone(), diff: self.view == View::Changes && !r.is_dir, reloads: self.reloads })
+    }
+
+    /// The preview shows `file`, which the rows do not hold, in place of the selection; None gives it back.
+    pub fn set_aside(&mut self, file: Option<PathBuf>) {
+        self.aside = file.map(|f| {
+            let size = std::fs::metadata(&f).map_or(0, |m| m.len());
+            (f, size)
+        });
     }
 
     /// The selected row's file: None on a folder, on `../` and on a row standing for more.
@@ -138,7 +156,7 @@ impl Tree {
 
     /// The selection is a file seen whole: not a folder, nor a search hit's line.
     pub fn whole_file(&self) -> bool {
-        self.rows.get(self.selected).is_some_and(|r| !r.is_dir && r.line.is_none())
+        self.aside.is_some() || self.rows.get(self.selected).is_some_and(|r| !r.is_dir && r.line.is_none())
     }
 
     /// What to load for the preview, once per change of the selection; None while nothing new is wanted.
@@ -157,7 +175,8 @@ impl Tree {
             return false;
         }
         // A folder that will not open says so on its row as soon as the cursor has tried it, not only once expanded.
-        if let Some(r) = self.rows.get_mut(self.selected)
+        let row = if self.aside.is_some() { None } else { self.rows.get_mut(self.selected) };
+        if let Some(r) = row
             && r.is_dir
             && matches!(p.kind, crate::preview::Kind::Note(_))
         {
@@ -166,7 +185,7 @@ impl Tree {
         v.psel = None;
         let mut p = p;
         p.view = self.image_view;
-        if let Some(l) = self.rows.get(self.selected).and_then(|r| r.line) {
+        if self.aside.is_none() && let Some(l) = self.rows.get(self.selected).and_then(|r| r.line) {
             p.goto(l);
         }
         self.preview = Some(p);
@@ -299,15 +318,12 @@ impl Tree {
         }
     }
 
-    /// Selects `file` (a whole path) in the files view: outside the root, its folder becomes the root, as Go to folder
-    /// makes it; a filter is left, and a hidden file or folder on the way, or one past a folder's cut, is listed.
+    /// Selects `file`, a whole path under the root, in the files view: a filter is left, and a hidden file or folder on
+    /// the way, or one past a folder's cut, is listed.
     pub fn reveal(&mut self, file: &Path) {
         self.set_view(View::Files);
         if self.mode != Mode::Tree {
             self.leave_query();
-        }
-        if !file.starts_with(&self.root) && let Some(dir) = file.parent() {
-            self.goto_root(dir.to_path_buf());
         }
         let root = self.root.clone();
         self.on_path.extend(file.ancestors().take_while(|d| *d != root && d.starts_with(&root)).map(Path::to_path_buf));

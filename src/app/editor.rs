@@ -167,7 +167,7 @@ fn found(name: &str) -> Option<PathBuf> {
 
 /// Where the tree's selection is, and whether it shows as a diff: what tells a person's act that moved it.
 pub(super) fn tree_at(t: &crate::tree::Tree) -> Option<(PathBuf, bool)> {
-    t.wanted().map(|w| (w.path, w.diff))
+    t.selection().map(|w| (w.path, w.diff))
 }
 
 /// The editor's own word in a pane's argv, without its folder: what the lines about it name.
@@ -404,7 +404,14 @@ impl App {
     /// that moves the selection, a plain left click on a row); the wheel, a right click, typing and a paste only move it.
     /// Reloads and git's marks never come here.
     pub(super) fn after_tree_act(&mut self, before: Option<(PathBuf, bool)>, opens: bool) {
-        if opens && self.tree().and_then(tree_at) != before {
+        if self.tree().and_then(tree_at) == before {
+            return;
+        }
+        // A file Ctrl+click showed from outside the tree gives the preview back to the selection.
+        if let Some(t) = self.tree_mut() {
+            t.set_aside(None);
+        }
+        if opens {
             self.selection_moved();
         }
     }
@@ -511,6 +518,9 @@ impl App {
             f.over = true;
             f.unreachable = why;
         }
+        if let Some(t) = self.tree_mut() {
+            t.set_aside(None);
+        }
         self.dirty = true;
     }
 
@@ -519,6 +529,9 @@ impl App {
         if let Some(f) = self.files_mut() {
             f.over = false;
             f.unreachable = None;
+        }
+        if let Some(t) = self.tree_mut() {
+            t.set_aside(None);
         }
     }
 
@@ -832,19 +845,28 @@ impl App {
             if self.tree().is_none() {
                 self.toggle_tree();
             }
-            // The preview shows the tree's selection: a file the editor cannot take is selected, so it is the one shown.
+            // A file the editor cannot take shows in the preview: selected when the tree holds it, else set aside, the tree untouched.
+            let mut aside = None;
             if self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some())
                 && let Some(t) = self.tree_mut()
             {
-                // Under the root as written, through a linked folder too, it keeps that row; else its real place.
+                // Under the root as written, through a linked folder too, it keeps that row.
                 let written = abs.components().fold(PathBuf::new(), |mut p, c| {
                     if c == std::path::Component::ParentDir { p.pop(); } else { p.push(c) }
                     p
                 });
-                let file = if written.starts_with(t.root()) { written } else { abs.canonicalize().unwrap_or(written) };
-                t.reveal(&file);
+                let real = abs.canonicalize().unwrap_or_else(|_| written.clone());
+                match [&written, &real].into_iter().find(|f| f.starts_with(t.root())) {
+                    Some(file) => t.reveal(file),
+                    None => aside = Some(real.clone()),
+                }
             }
             self.open_in_editor(path, line, false);
+            if let Some(file) = aside
+                && let Some(t) = self.tree_mut()
+            {
+                t.set_aside(Some(file));
+            }
             return;
         }
         #[cfg(not(test))]

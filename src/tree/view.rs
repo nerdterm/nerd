@@ -241,8 +241,11 @@ impl Tree {
     /// The preview half: header with path and kind, the content, and the line it sits on.
     fn draw_preview_body(&self, v: &mut TreeView, buf: &mut Buffer, inner: Rect, theme: &Theme) {
         let focused = self.focus == Focus::Preview && self.active;
-        let Some((path, line, size)) = self.rows.get(self.selected).map(|r| (r.path.clone(), r.line, r.size))
-        else {
+        let file = match &self.aside {
+            Some((p, size)) => Some((p.clone(), None, *size)),
+            None => self.rows.get(self.selected).map(|r| (r.path.clone(), r.line, r.size)),
+        };
+        let Some((path, line, size)) = file else {
             let y = inner.y + inner.height / 2;
             let x = inner.x + inner.width.saturating_sub(13) / 2;
             buf.set_stringn(x, y, "select a file", inner.width as usize, Style::default().fg(theme.faint));

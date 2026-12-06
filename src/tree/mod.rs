@@ -207,6 +207,8 @@ pub struct Tree {
     expanded: HashSet<PathBuf>,
     /// Folders past `HUGE_ROWS` the user asked to see whole.
     shown_all: HashSet<PathBuf>,
+    /// A file outside the rows, and its size, that the preview shows in place of the selection's until the app clears it.
+    aside: Option<(PathBuf, u64)>,
     /// What an empty root says about itself, read when the rows were.
     empty: String,
     selected: usize,
