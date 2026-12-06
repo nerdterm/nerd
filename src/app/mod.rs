@@ -2916,6 +2916,37 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_values_and_the_editor_list_show_the_hand_and_a_click_writes_config_json() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        crate::config::tests::with_temp_home(|| {
+            let path = crate::paths::config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut app = with_one_space();
+            app.cfg.editor = "nvim".into();
+            app.screen = Rect::new(0, 0, 160, 40);
+            app.overlay = Overlay::Settings(crate::settings::Settings::new(&app.cfg));
+            let at = |app: &mut App, row: &str, word: &str| {
+                let shown = screen(app);
+                let (y, line) = shown.lines().enumerate().find(|(_, l)| l.contains(row)).expect("the row drawn");
+                (line[..line.find(word).expect("the word in the row")].chars().count() as u16 + 1, y as u16)
+            };
+            let (x, y) = at(&mut app, "Order", "files, panes");
+            assert_eq!(app.pointer_at(app.screen, x, y), crate::pointer::POINTER, "a value in a row shows the hand");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            assert!(app.cfg.layout.files_first);
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"files\""), "config.json follows the click");
+
+            let (x, y) = at(&mut app, "Editor", "nvim");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            let (x, y) = at(&mut app, "automatic", "automatic");
+            assert_eq!(app.pointer_at(app.screen, x, y), crate::pointer::POINTER, "a row of the list shows the hand");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            assert_eq!(app.cfg.editor, "");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"editor\": \"\""));
+        });
+    }
+
+    #[test]
     fn a_plugin_turned_off_and_on_through_search_outside_a_pane_shows_its_new_value() {
         with_policy("search-plugin-toggle", || {
             let mut app = with_one_space();

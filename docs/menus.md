@@ -57,6 +57,13 @@ taste.
     or space: not for another agent, another folder or a setting that is off. Faint is information; warn is a risk the
     person should act on, and at most one warn line per group (Isolation's Network group has one for each saved entry that no longer applies). The last column is wrapped before the first is cut; a
     window too narrow for two columns stacks them (the how under the what, indented).
+17. **A settings row shows its values by how many there are:** two to four short values are all in the row, joined by
+    " · ", the current one in bold and each a click away (rule 15); more than four open a list under the row, like a
+    context menu, with ● on the current one: a click on a line chooses it, the arrows and Enter too, Esc closes the
+    list and not the window, and a click anywhere else closes it. A value in use that the list does not hold is
+    added to it. On/off rows and number rows stay as they are; a number that is also dragged (Content width) says
+    so in its docs. A window too narrow for all the values beside the label shows the current one, and a click
+    steps to the next.
 
 ## Windows
 
@@ -238,7 +245,7 @@ from (turning a plugin on, removing, installing, updating).
 
 ## Settings
 
-Only what a person changes often is on the Settings screen. The security switch `sandbox`, `mouse` and structured
+Only what a person changes often is on the Settings screen (its rows follow rule 17). The security switch `sandbox`, `mouse` and structured
 values (`colors`, `remotes`, `plugins`) stay in config.json on purpose;
 "Edit config.json…" opens it. A config.json that does not parse is never overwritten: nerd keeps the last good
 settings and writes nothing until the file parses again. The Messages rows (Messaging, Programs in panes may stop
