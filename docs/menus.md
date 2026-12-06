@@ -57,13 +57,14 @@ taste.
     or space: not for another agent, another folder or a setting that is off. Faint is information; warn is a risk the
     person should act on, and at most one warn line per group (Isolation's Network group has one for each saved entry that no longer applies). The last column is wrapped before the first is cut; a
     window too narrow for two columns stacks them (the how under the what, indented).
-17. **A settings row shows its values by how many there are:** two to four short values are all in the row, joined by
-    " · ", the current one in bold and each a click away (rule 15); more than four open a list under the row, like a
-    context menu, with ● on the current one: a click on a line chooses it, the arrows and Enter too, Esc closes the
-    list and not the window, and a click anywhere else closes it. A value in use that the list does not hold is
-    added to it. On/off rows and number rows stay as they are; a number that is also dragged (Content width) says
-    so in its docs. A window too narrow for all the values beside the label shows the current one, and a click
-    steps to the next.
+17. **A settings row shows its values by what they are:** a row whose values are found on the Mac (the Editor row's
+    editors), may be long (a path), or are more than four opens a list under the row, like a context menu, with ● on
+    the current one: a click on a line chooses it, the arrows and Enter too, Esc closes the list and not the window,
+    and a click anywhere else only closes the list, acting on nothing under it. Any other row with two to four short
+    values shows them all in the row, joined by " · ", the current one in bold and each a click away (rule 15). A
+    value in use that the list does not hold is added to it. On/off rows and number rows stay as they are; a number
+    that is also dragged (Content width) says so in its docs. A window too narrow for all the values beside the
+    label shows the current one, and a click steps to the next.
 
 ## Windows
 

@@ -117,7 +117,6 @@ fn editors_found(env: Option<&str>, dirs: &[&std::path::Path]) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let there = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     let mut out = Vec::new();
-    // ceiling: the Mac this window runs on, not the server's; a window from another Mac lists that Mac's editors.
     if let Some(word) = env.and_then(|e| e.split_whitespace().next()) {
         let path = std::path::Path::new(word);
         let name = path.file_name().and_then(|n| n.to_str());
@@ -388,6 +387,14 @@ impl Settings {
                 SettingsOutcome::None
             }
             Down(button) => {
+                // As a context menu: while the list is open, a click off its lines only closes it.
+                if self.list.is_some() {
+                    if let (crossterm::event::MouseButton::Left, Some(Hit::Choice(j))) = (button, hit) {
+                        return self.pick_editor(j, cfg);
+                    }
+                    self.list = None;
+                    return SettingsOutcome::None;
+                }
                 let r = self.rect(screen);
                 if !r.contains((ev.column, ev.row).into()) || crate::chrome::close_rect(r).contains((ev.column, ev.row).into()) {
                     return SettingsOutcome::Close;
@@ -397,19 +404,9 @@ impl Settings {
                     crossterm::event::MouseButton::Right => -1,
                     _ => return SettingsOutcome::None,
                 };
-                if button == crossterm::event::MouseButton::Left {
-                    match hit {
-                        Some(Hit::Choice(j)) => return self.pick_editor(j, cfg),
-                        Some(Hit::Value(i, j)) => {
-                            self.selected = i;
-                            return self.pick_value(j, cfg);
-                        }
-                        None => {}
-                    }
-                }
-                // A click off the open list closes it; one on its own row does no more.
-                if self.list.take().is_some() && at == Some(self.selected) {
-                    return SettingsOutcome::None;
+                if button == crossterm::event::MouseButton::Left && let Some(Hit::Value(i, j)) = hit {
+                    self.selected = i;
+                    return self.pick_value(j, cfg);
                 }
                 match at {
                     Some(i) => {
@@ -1496,11 +1493,23 @@ mod tests {
         assert_eq!(s.key(key(KeyCode::Esc), &mut cfg), SettingsOutcome::None, "Esc closes the list, not the window");
         assert!(s.list.is_none());
         assert_eq!(s.key(key(KeyCode::Esc), &mut cfg), SettingsOutcome::Close);
-        s.open_list(vec!["nvim".into()]);
-        let (_, rows) = drawn(&s);
-        let other = rows.iter().find(|(_, i)| ROWS[*i].2 == Item::Theme).unwrap().0;
-        click(&mut s, &mut cfg, &rows, Rect::new(other.x + 3, other.y, 1, 1));
-        assert!(s.list.is_none() && cfg.editor == "vim", "the click closed the list");
+        let before = cfg.clone();
+        for what in ["label", "value", "close", "outside"] {
+            s.open_list(vec!["nvim".into()]);
+            let (_, rows) = drawn(&s);
+            let theme = rows.iter().find(|(_, i)| ROWS[*i].2 == Item::Theme).unwrap().0;
+            let dark = s.hits.borrow().iter().find(|(_, h)| matches!(h, Hit::Value(r, 1) if ROWS[*r].2 == Item::Theme)).unwrap().0;
+            let spot = match what {
+                "label" => Rect::new(theme.x + 3, theme.y, 1, 1),
+                "value" => dark,
+                "close" => crate::chrome::close_rect(s.rect(Rect::new(0, 0, 80, 70))),
+                _ => Rect::new(0, 0, 1, 1),
+            };
+            assert_eq!(click(&mut s, &mut cfg, &rows, spot), SettingsOutcome::None, "{what}: nothing to save, the window stays");
+            assert!(s.list.is_none(), "{what}: the click closed the list");
+            assert!(changed_keys(&before, &cfg).is_empty(), "{what}: the clicked row kept its value, config.json is not written");
+            assert_eq!(ROWS[s.selected].2, Item::Editor, "{what}: the selection stayed on Editor");
+        }
     }
 
     #[test]

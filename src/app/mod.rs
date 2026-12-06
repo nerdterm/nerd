@@ -7075,6 +7075,20 @@ mod tests {
     }
 
     #[test]
+    fn control_click_in_a_tab_set_to_another_account_with_no_editor_leaves_the_closed_block_closed_and_says_why() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-account");
+        app.spaces[0].files.editors.remove(5);
+        app.close_tree();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Account("someone".into()), network: crate::policy::Network::None });
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./a.txt:2", 1);
+        assert!(app.tree().is_none(), "the block stays closed");
+        assert_eq!(app.notice.as_deref(), Some("Open in editor: not in a tab set to another account"));
+        assert_eq!((app.next_id, app.focus, app.to_system().len()), (10, Focus::Panes, 0), "nothing started, the keys stay, nothing went to the system");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn enter_on_the_file_the_block_s_editor_shows_gives_it_the_keys_and_starts_nothing() {
         let (mut app, dir, _w, _e) = block_with_an_editor("open-shown");
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));

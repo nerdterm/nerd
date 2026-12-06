@@ -135,6 +135,9 @@ pub struct PaneHandover {
     pub channel: Option<i32>,
     #[serde(default)]
     pub channel_next: u32,
+    /// The calls of its agent's hook whose file changes the build that handed it over already read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrote: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -162,6 +165,9 @@ pub struct Handover {
     /// The build that wrote it, as `nerd --version` prints it; empty from an older build.
     #[serde(default)]
     pub from: String,
+    /// Unix seconds the first server of this run started: a hook call that ended before is no news to an editor; 0 from an older build.
+    #[serde(default)]
+    pub hooks_since: u64,
 }
 
 pub fn handover_path() -> PathBuf {
@@ -628,6 +634,7 @@ pub(crate) mod tests {
             clients: Vec::new(),
             next_id: 1,
             from: "nerd 0.6.0 (abc1234, 2026-09-30 22:25)".into(),
+            hooks_since: 0,
         };
         let mut v = serde_json::to_value(&h).unwrap();
         for key in ["graphics", "terminal", "opened_by_nerd", "dark", "clients", "bye", "connects", "reattach", "machine"] {
@@ -1054,7 +1061,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0 };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new() };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),
@@ -1082,6 +1089,7 @@ pub(crate) mod tests {
             clients: vec![record],
             next_id: 3,
             from: String::new(),
+            hooks_since: 0,
         }
     }
 

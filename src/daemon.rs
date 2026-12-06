@@ -1052,6 +1052,7 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
             clients: app.clients.clone(),
             next_id: app.next_id,
             from: crate::version_line(),
+            hooks_since: app.hooks_since(),
         };
         crate::session::write_handover(&h)?;
         info(&format!("handover: {} panes, exec {}", h.panes.len(), std::env::current_exe()?.display()));

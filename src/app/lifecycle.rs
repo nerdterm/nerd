@@ -127,6 +127,7 @@ impl App {
                 wrapped: p.pty.wrapped,
                 channel,
                 channel_next,
+                wrote: p.activity.wrote.iter().map(|w| w.call.clone()).collect(),
             });
         }
         Ok(out)
@@ -151,8 +152,14 @@ impl App {
                 term.restore(&dump, ph.scroll);
             }
             term.carry(ph.changed_ms_ago.map(Duration::from_millis), ph.unseen);
-            Some(Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) })
+            let mut pane = Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) };
+            // What the build before read of its hook is no news here; what it had not read yet is.
+            pane.activity.wrote = ph.wrote.iter().map(|call| crate::hook::Wrote { call: call.clone(), path: String::new(), at: 0 }).collect();
+            Some(pane)
         });
+        if h.hooks_since > 0 {
+            self.editors.since = self.editors.since.min(h.hooks_since);
+        }
         for ph in &h.panes {
             if let Some(fd) = ph.channel {
                 self.adopt_channel(ph.id, fd, ph.channel_next);
@@ -457,7 +464,7 @@ impl App {
                 let read = f.activity.is_some();
                 let seen: Vec<String> = if read { p.activity.wrote.iter().map(|w| w.call.clone()).collect() } else { Vec::new() };
                 p.apply_probe(f);
-                // Calls that ended before this server started were before any editor of its.
+                // Calls that ended before the run's first server started were before any editor; an Update hands over what was read.
                 let new: Vec<String> = p.activity.wrote.iter().filter(|w| read && w.at >= since && !seen.contains(&w.call)).map(|w| w.path.clone()).collect();
                 changed |= before != (p.agent.clone(), p.command.clone(), p.activity_key);
                 if !new.is_empty() {
@@ -1124,9 +1131,12 @@ pub struct Probed {
     pub activity: Option<crate::hook::Activity>,
     /// The folder its shell is in now; None when the kernel did not say.
     pub cwd: Option<PathBuf>,
-    /// A block editor's files and when each last changed; None for one that could not be read.
-    pub mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    /// A block editor's files and when each last changed.
+    pub mtimes: Vec<Looked>,
 }
+
+/// A file as its whole path, when it last changed (None for one that could not be read), and when the probe looked.
+pub type Looked = (PathBuf, Option<std::time::SystemTime>, std::time::SystemTime);
 
 /// Runs on the probe worker, once a second: the process table parsed once for every pane, then each agent's hook files.
 pub(super) fn probe_work(mut jobs: Vec<Vec<ProbeAsk>>) -> Vec<Vec<Probed>> {
@@ -1153,8 +1163,10 @@ pub(super) fn probe_work(mut jobs: Vec<Vec<ProbeAsk>>) -> Vec<Vec<Probed>> {
                 key,
                 cwd: p.pid.and_then(crate::detect::cwd_of),
                 mtimes: p.files.into_iter().map(|f| {
+                    let f = f.canonicalize().unwrap_or(f);
+                    let looked = std::time::SystemTime::now();
                     let m = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
-                    (f, m)
+                    (f, m, looked)
                 }).collect(),
             }
         })

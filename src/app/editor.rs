@@ -28,6 +28,21 @@ const READ_ONLY: &str = "opened read-only: it has a swap file (another vim, or o
 const DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 /// Agents whose hooks name the files they change; a change by any other is seen by its file's time of change.
 const NAMING: &[&str] = &["claude"];
+/// How long after a hook named a file its time of change is left to the hook: two looks of the probe, and slack.
+const HOOKED: Duration = Duration::from_secs(5);
+/// How long after the person's key their editor's save may still reach the disk.
+const SAVE: Duration = Duration::from_millis(500);
+
+/// A look of the probe at a file a block editor holds.
+#[derive(Clone, Debug)]
+struct Seen {
+    /// The file's time of change.
+    changed: std::time::SystemTime,
+    /// When the probe looked.
+    looked: std::time::SystemTime,
+    /// The working agent a change this look found is told of at the next look, unless a hook names the file by then.
+    due: Option<String>,
+}
 
 /// The notice that an agent changed a file a block editor holds; nerd sends the editor nothing.
 fn changed_line(file: &Path, agent: &str, editor: &str) -> String {
@@ -237,10 +252,12 @@ pub(super) struct Editors {
     off: Option<String>,
     /// The notice that an editor is not supported was shown.
     told: bool,
-    /// Unix seconds this server started: an agent's change that ended before is no news to its editors.
+    /// Unix seconds the run's first server started, handed on at an Update: an agent's change that ended before is no news.
     pub(super) since: u64,
-    /// When each file a block editor holds last changed, as the probe saw it.
-    mtimes: HashMap<PaneId, HashMap<PathBuf, std::time::SystemTime>>,
+    /// What the probe's last look saw of each file a block editor holds.
+    mtimes: HashMap<PaneId, HashMap<PathBuf, Seen>>,
+    /// Files an agent's hook said it changed, and when nerd read that: their time of change is that agent's.
+    hooked: HashMap<PathBuf, Instant>,
     #[cfg(test)]
     refused: usize,
     /// Links Ctrl+click handed to the system.
@@ -269,6 +286,7 @@ impl Editors {
             told: false,
             since: crate::hook::now(),
             mtimes: HashMap::new(),
+            hooked: HashMap::new(),
             #[cfg(test)]
             refused: 0,
             #[cfg(test)]
@@ -321,8 +339,8 @@ impl App {
     pub(super) fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>, new: bool) {
         self.set_tree_zoom(false);
         let path = std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned();
-        if path.chars().any(char::is_control) {
-            self.notice = Some(CONTROL_NAME.into());
+        if let Some(no) = self.refused(&path, new) {
+            self.notice = Some(no.into());
             return;
         }
         let target = if new { None } else { self.block_target(Path::new(&path)) };
@@ -344,6 +362,16 @@ impl App {
         self.focus_pane(id);
         self.dirty = true;
         self.file_chosen(path.into());
+    }
+
+    /// Why absolute `path` can open in no editor of the active space's block: a control character in its name, or a tab
+    /// set to another account where a new editor would have to start.
+    fn refused(&self, path: &str, new: bool) -> Option<&'static str> {
+        if path.chars().any(char::is_control) {
+            return Some(CONTROL_NAME);
+        }
+        let account = matches!(self.block_isolation(self.active).files, crate::policy::Files::Account(_));
+        (account && (new || self.block_target(Path::new(path)).is_none())).then_some(ACCOUNT)
     }
 
     /// A file the person opened: plugins hear of it, never of one a selection showed.
@@ -777,6 +805,10 @@ impl App {
     /// line, as the tree's explicit opens do, the block opened if it is closed; anything else opens in the system.
     pub(super) fn open_link(&mut self, link: crate::links::Link, cwd: &Path) {
         if let Some((path, line)) = link_file(&link, cwd) {
+            if let Some(no) = self.refused(&std::path::absolute(&path).unwrap_or_else(|_| path.clone()).to_string_lossy(), false) {
+                self.notice = Some(no.into());
+                return;
+            }
             if self.tree().is_none() {
                 self.toggle_tree();
             }
@@ -796,6 +828,11 @@ impl App {
         }
     }
 
+    /// For the next build: since when a hook call's file change is news to an editor.
+    pub fn hooks_since(&self) -> u64 {
+        self.editors.since
+    }
+
     /// The block editor, in any space, that holds `file` (a canonical path), by its editor's word.
     fn editor_holding(&self, file: &Path) -> Option<String> {
         self.spaces.iter().map(|sp| &sp.files.editors).find_map(|e| {
@@ -812,6 +849,8 @@ impl App {
         for path in paths {
             let Ok(file) = crate::links::resolve_path(&path, &cwd).canonicalize() else { continue };
             if let Some(editor) = self.editor_holding(&file) {
+                self.editors.hooked.retain(|_, at| at.elapsed() < HOOKED);
+                self.editors.hooked.insert(file.clone(), Instant::now());
                 self.notice = Some(changed_line(&file, &agent, &editor));
                 crate::log::info("an agent changed a file open in the editor pane (its hook said)");
                 told = true;
@@ -820,29 +859,35 @@ impl App {
         told
     }
 
-    /// When the files block editor `id` holds last changed: a newer time while an agent whose hook names no files works
-    /// in its space, and no key of the person reached the editor since the time before, gives the notice once.
+    /// A look of the probe at the files block editor `id` holds, each with its time of change and when it was looked at:
+    /// a newer time while an agent whose hook names no files works in its space gives the notice once, at the next look,
+    /// unless a key of the person reached the editor after the look before, or a hook named the file.
     // ceiling: buffers closed inside the editor are not seen, so their files are still watched; the way past is the editor telling nerd.
-    pub(super) fn editor_mtimes(&mut self, id: PaneId, mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)>) -> bool {
+    pub(super) fn editor_mtimes(&mut self, id: PaneId, mtimes: Vec<Looked>) -> bool {
         let Some(Place::Files(si)) = self.locate(id) else { return false };
         let Some(p) = self.pane(id) else { return false };
         let (typed, editor) = (p.pty.typed, editor_word(&p.argv).unwrap_or("the editor").to_string());
         let working = |p: &&Pane| p.term.shown() == AgentState::Working && p.agent.as_deref().is_some_and(|a| !NAMING.contains(&a));
         let agent = self.spaces[si].tab_panes().find(working).map(|p| agent_title(p.agent.as_deref()));
-        let seen = self.editors.mtimes.entry(id).or_default();
-        seen.retain(|f, _| mtimes.iter().any(|(m, _)| m == f));
+        let Editors { mtimes: all, hooked, .. } = &mut self.editors;
+        let seen = all.entry(id).or_default();
+        seen.retain(|f, _| mtimes.iter().any(|(m, ..)| m == f));
         let mut said = None;
-        for (file, m) in mtimes {
+        for (file, m, looked) in mtimes {
             let Some(m) = m else {
                 seen.remove(&file);
                 continue;
             };
-            let before = seen.insert(file.clone(), m);
-            if let (Some(old), Some(agent)) = (before, agent.as_deref())
-                && m > old
-                && typed.is_none_or(|t| t < old)
-            {
-                said = Some(changed_line(&file, agent, &editor));
+            let Some(before) = seen.insert(file.clone(), Seen { changed: m, looked, due: None }) else { continue };
+            if hooked.get(&file).is_some_and(|at| at.elapsed() < HOOKED) {
+                continue;
+            }
+            if let Some(agent) = before.due {
+                said = Some(changed_line(&file, &agent, &editor));
+            }
+            // A key after the look before, or just before it, came with the change: the person's own save.
+            if m > before.changed && typed.is_none_or(|t| t + SAVE <= before.looked) && let Some(s) = seen.get_mut(&file) {
+                s.due = agent.clone();
             }
         }
         let Some(n) = said else { return false };
@@ -887,6 +932,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::time::SystemTime;
 
     fn words(w: &[&str]) -> Vec<String> {
         w.iter().map(|s| s.to_string()).collect()
@@ -1767,6 +1813,7 @@ mod tests {
                 clients: Vec::new(),
                 next_id: 3,
                 from: String::new(),
+                hooks_since: 0,
             };
             let mut new = App::new(Config::default());
             assert!(new.adopt(&h));
@@ -1857,6 +1904,7 @@ mod tests {
                 clients: Vec::new(),
                 next_id: 4,
                 from: String::new(),
+                hooks_since: 0,
             };
             let mut new = App::new(Config::default());
             assert!(new.adopt(&h));
@@ -1958,36 +2006,133 @@ mod tests {
         });
     }
 
-    /// What the probe brings from editor 2: `file` last changed at `secs` past the epoch.
-    fn changed_at(app: &mut App, file: &Path, secs: u64) -> bool {
-        let m = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-        app.apply_foregrounds(vec![Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: vec![(file.to_path_buf(), Some(m))] }])
+    /// One look of the probe, now: editor 2's `file` last changed at `m`, and pane 1's hook files read as `events`.
+    fn look(app: &mut App, file: &Path, m: SystemTime, events: Option<(&str, u64)>) -> Option<String> {
+        let mut found = Vec::new();
+        if let Some((events, n)) = events {
+            let key = [Some((SystemTime::UNIX_EPOCH + Duration::from_secs(n), n)), None];
+            found.push(Probed { id: 1, fg: None, hook: None, session: None, key, activity: Some(crate::hook::parse_activity(events, "")), cwd: None, mtimes: Vec::new() });
+        }
+        found.push(Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: vec![(file.to_path_buf(), Some(m), SystemTime::now())] });
+        app.notice = None;
+        app.apply_foregrounds(found);
+        app.notice.take()
     }
 
+    /// Pane `id` runs `agent`, in `state`.
+    fn work(app: &mut App, id: PaneId, agent: &str, state: AgentState) {
+        let p = app.pane_mut(id).unwrap();
+        p.agent = Some(agent.into());
+        p.term.set_hook_state(Some(state));
+        p.term.tick_state();
+    }
+
+    const BY_CODEX: &str = "x.rs was changed by Codex; vim may still show the old text until you reload it with :e";
+    const BY_CLAUDE: &str = "x.rs was changed by Claude Code; vim may still show the old text until you reload it with :e";
+
     #[test]
-    fn a_newer_time_of_change_while_an_agent_works_gives_one_notice_unless_the_person_typed_in_the_editor() {
+    fn a_newer_time_of_change_while_an_agent_works_gives_one_notice_unless_the_person_typed_since_the_look_before() {
         with_app("d9-mtime", "vim", |app| {
             let (dir, file) = held_file(app, "mtime");
             assert_eq!(app.spaces[0].files.editors.files_of(2).len(), 1, "the probe is asked about the file editor 2 holds");
-            let work = |app: &mut App, agent: &str, state: AgentState| {
-                let p = app.pane_mut(1).unwrap();
-                p.agent = Some(agent.into());
-                p.term.set_hook_state(Some(state));
-                p.term.tick_state();
-            };
-            let now = crate::hook::now();
-            work(app, "codex", AgentState::Working);
-            assert!(!changed_at(app, &file, now - 100) && app.notice.is_none(), "the first look only learns the time");
-            assert!(changed_at(app, &file, now - 90));
-            assert_eq!(app.notice.take().as_deref(), Some("x.rs was changed by Codex; vim may still show the old text until you reload it with :e"));
-            assert!(!changed_at(app, &file, now - 90) && app.notice.is_none(), "once per change");
+            let after_a_save = || std::thread::sleep(SAVE + Duration::from_millis(100));
+            let said = Some(BY_CODEX.to_string());
+            work(app, 1, "codex", AgentState::Working);
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            assert_eq!(look(app, &file, old, None), None, "the first look only learns the time");
+            app.pane_mut(2).unwrap().pty.write(b"j");
+            after_a_save();
+            assert_eq!(look(app, &file, old, None), None, "a key an hour after the last change; nothing changed");
+            let codex = SystemTime::now();
+            assert_eq!(look(app, &file, codex, None), None, "a change waits one look for a hook that may name it");
+            assert_eq!(look(app, &file, codex, None), said, "the agent's change after the person's key is told");
+            assert_eq!(look(app, &file, codex, None), None, "once per change");
             app.pane_mut(2).unwrap().pty.write(b":w\r");
-            assert!(!changed_at(app, &file, now + 100) && app.notice.is_none(), "the person's keys since the last time: their own save");
-            assert!(changed_at(app, &file, now + 200) && app.notice.take().is_some(), "the next change without keys is told");
-            work(app, "codex", AgentState::Idle);
-            assert!(!changed_at(app, &file, now + 300) && app.notice.is_none(), "no agent at work");
-            work(app, "claude", AgentState::Working);
-            assert!(!changed_at(app, &file, now + 400) && app.notice.is_none(), "an agent whose hook names files is told by its hook");
+            let saved = SystemTime::now();
+            assert_eq!(look(app, &file, saved, None), None);
+            assert_eq!(look(app, &file, saved, None), None, "a key since the look before came with the change: the person's own save");
+            after_a_save();
+            assert_eq!(look(app, &file, saved, None), None);
+            let again = SystemTime::now();
+            assert_eq!(look(app, &file, again, None), None);
+            assert_eq!(look(app, &file, again, None), said, "the next change without keys is told");
+            work(app, 1, "codex", AgentState::Idle);
+            let idle = SystemTime::now();
+            assert_eq!((look(app, &file, idle, None), look(app, &file, idle, None)), (None, None), "no agent at work");
+            work(app, 1, "claude", AgentState::Working);
+            let claude = SystemTime::now();
+            assert_eq!((look(app, &file, claude, None), look(app, &file, claude, None)), (None, None), "an agent whose hook names files is told by its hook");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn claude_code_s_edit_while_codex_works_in_the_same_space_is_told_as_claude_code_s() {
+        with_app("d9-both", "vim", |app| {
+            let (dir, file) = held_file(app, "both");
+            let (pty, _out) = Pty::fake(3, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
+            app.spaces[0].tabs[0].panes.insert(3, Pane::new(3, Term::new(80, 24, 100), pty, dir.clone(), shell_argv()));
+            work(app, 3, "codex", AgentState::Working);
+            work(app, 1, "claude", AgentState::Working);
+            app.pane_mut(1).unwrap().cwd = dir.clone();
+            let now = crate::hook::now();
+            let edit = |n: u32| format!("{now}\t-\tstart\tt{n}\tEdit\tsrc/x.rs\t\n{now}\t-\tok\tt{n}\tdone\n");
+            let (said, codex) = (Some(BY_CLAUDE.to_string()), Some(BY_CODEX.to_string()));
+            assert_eq!(look(app, &file, SystemTime::now() - Duration::from_secs(3600), None), None, "the first look only learns the time");
+            let one = SystemTime::now();
+            assert_eq!(look(app, &file, one, Some((&edit(1), 1))), said, "the hook and the time of change in one round");
+            assert_eq!(look(app, &file, one, None), None, "the time of change is never told as Codex's after it");
+            app.editors.hooked.clear();
+            let two = SystemTime::now();
+            assert_eq!(look(app, &file, two, None), None, "a change seen before its hook ended waits a look");
+            assert_eq!(look(app, &file, two, Some((&(edit(1) + &edit(2)), 2))), said, "the hook names it: Claude Code's");
+            assert_eq!(look(app, &file, two, None), None, "and never Codex's");
+            app.editors.hooked.clear();
+            let three = SystemTime::now();
+            assert_eq!(look(app, &file, three, None), None);
+            assert_eq!(look(app, &file, three, None), codex, "a change no hook names, past the hook's time, is the working agent's");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_hook_change_read_before_an_update_is_not_told_again_and_one_ended_since_the_last_read_is() {
+        crate::session::tests::with_temp_state_dir("d9-update", || {
+            let mut old = App::new(Config::default());
+            let (shell, _t1) = socket_pane(1, shell_argv());
+            let (ed, _t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
+            let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None };
+            old.spaces.push(Space { name: None, cwd: "/private/tmp".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
+            old.spaces[0].files.editors.add(ed);
+            let (dir, _) = held_file(&mut old, "update");
+            old.pane_mut(1).unwrap().agent = Some("claude".into());
+            let now = crate::hook::now();
+            old.editors.since = now - 60;
+            let edit = |n: u32, at: u64| format!("{at}\t-\tstart\tt{n}\tEdit\t{}/src/x.rs\t\n{at}\t-\tok\tt{n}\tdone\n", dir.display());
+            let read = edit(1, now - 5);
+            assert!(hook_said(&mut old, &read, 1).is_some(), "the build before told the change it read");
+            let panes = old.handover_panes().unwrap();
+            assert_eq!(panes.iter().find(|p| p.id == 1).map(|p| p.wrote.len()), Some(1), "and hands over that it read it");
+            let h = crate::session::Handover {
+                snapshot: serde_json::from_slice(&serde_json::to_vec(&old.snapshot()).unwrap()).unwrap(),
+                panes,
+                broker_fd: -1,
+                broker_pid: 0,
+                broker_protocol: 0,
+                listener_fd: -1,
+                client: None,
+                caps: Default::default(),
+                clients: Vec::new(),
+                next_id: 3,
+                from: String::new(),
+                hooks_since: old.hooks_since(),
+            };
+            std::mem::forget(old);
+            let mut new = App::new(Config::default());
+            assert!(new.adopt(&h));
+            assert_eq!(hook_said(&mut new, &read, 2), None, "a change the build before read is not told again");
+            let unread = read + &edit(2, now - 3);
+            assert!(hook_said(&mut new, &unread, 3).is_some(), "one that ended after its last read, seconds before this build started, is told");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
