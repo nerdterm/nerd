@@ -467,7 +467,8 @@ impl App {
     /// Why block editor `id` cannot take a file now; None while it can, or is still starting and the file waits for it.
     pub(super) fn unreachable(&self, id: PaneId) -> Option<String> {
         if !self.fits_tab(id) {
-            return Some(WIDER.into());
+            let account = matches!(self.block_isolation(self.active).files, crate::policy::Files::Account(_));
+            return Some(if account { ACCOUNT } else { WIDER }.into());
         }
         let off = (!self.editors.on).then(|| self.off_reason());
         let word = self.pane(id).and_then(|p| editor_word(&p.argv)).unwrap_or("the editor").to_string();
@@ -1043,6 +1044,13 @@ mod tests {
                 assert_eq!((requests(&mut peer), app.next_id, app.editors.wanted.len()), (Vec::new(), 3, 0), "nothing sent, no pane opens on its own");
             });
         }
+        with_app("account", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.spaces[0].tabs[0].isolation_new = Some(iso(Files::Account("scout".into()), Network::Open));
+            app.select_text(Path::new("/d/a.txt"));
+            assert_eq!(shows(app), (true, Some(ACCOUNT.to_string())), "a tab set to another account says so");
+            assert!(requests(&mut peer).is_empty(), "nothing sent");
+        });
         let fits = [
             (iso(Files::Folder, Network::None), iso(Files::Folder, Network::None)),
             (iso(Files::Folder, Network::None), iso(Files::Everything, Network::Open)),

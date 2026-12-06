@@ -94,6 +94,7 @@ While the block's editor cannot take files, a text file you select or open shows
 - `Editing is off: nerd could not create its editor socket (…). Restart nerd; the log has details.`
 - `Editing is off: the connection to nvim ended. Close this editor and open the file again.`
 - `Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.`, when the editor started under wider isolation than the active tab now gives new panes (it reaches files or the network the tab's would not).
+- `Open in editor: not in a tab set to another account`, when the active tab's panes run as another account.
 - `nvim did not connect to nerd: close this editor and open the file again.`, about 2 seconds after it started; a file you chose before then waits for it, and opens if it connects later.
 
 No editor starts on its own then; **Open in new editor pane** still starts one.
