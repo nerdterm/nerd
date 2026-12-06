@@ -7098,6 +7098,20 @@ mod tests {
         until(&mut app, "the file outside the tree in the preview", |a| screen(a).contains("a file outside the tree"));
         let s = screen(&mut app);
         assert!(s.contains("/c.txt · 24B · text") && s.contains("Editing here is off") && !s.contains("a linked file"), "its path on top, the why-line, its text:\n{s}");
+        let c = away.canonicalize().unwrap().join("c.txt");
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        app.open_context_menu(p.x + 2, p.y + 3);
+        let menu = std::mem::replace(&mut app.overlay, Overlay::None);
+        let Overlay::Menu(_, MenuCtx::Tree(for_file)) = &menu else { panic!("a menu over the preview") };
+        assert_eq!(for_file, &c, "the menu is for the file the preview shows");
+        let items = rows(menu);
+        for want in ["Back to editor", "Open in editor", "Open in new editor pane", "Open in its app", "Insert path into pane", "Copy path"] {
+            assert!(items.iter().any(|i| i == want), "{want} in {items:?}");
+        }
+        assert!(!items.iter().any(|i| i.starts_with("Rename") || i.starts_with("Delete")), "nothing that changes a row of the tree: {items:?}");
+        app.run_action(Action::TreeCopy, &MenuCtx::Tree(c.clone()));
+        assert_eq!(app.toast, Some(format!("copied: {}", c.display())), "Copy path copies the file shown, not the selection");
+        assert_eq!(kept(&app), tree_before, "the menu moved nothing in the tree");
         app.focus = Focus::Tree;
         press(&mut app, KeyCode::Down);
         until(&mut app, "the tree's file after a move", |a| screen(a).contains("the tree's own file"));
@@ -7115,6 +7129,11 @@ mod tests {
         ctrl_click(&mut app, &dir, &outside, 1);
         app.back_to_editor();
         assert_eq!(app.tree().map(|t| t.wanted() == t.selection()), Some(true), "Back to editor gives the preview back to the selection");
+        ctrl_click(&mut app, &dir, &outside, 1);
+        screen(&mut app);
+        let rows_at = app.view.tree_rect.expect("the tree is drawn");
+        app.open_context_menu(rows_at.x + 4, rows_at.y + 1);
+        assert_eq!(app.tree().map(|t| (t.aside().is_none(), t.wanted() == t.selection())), Some((true, true)), "a right click that selects another row gives the preview back to it");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&away);
     }

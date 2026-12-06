@@ -141,6 +141,11 @@ impl Tree {
         Some(Wanted { path: r.path.clone(), diff: self.view == View::Changes && !r.is_dir, reloads: self.reloads })
     }
 
+    /// The file the preview shows in place of the selection, which the rows do not hold.
+    pub fn aside(&self) -> Option<&Path> {
+        self.aside.as_ref().map(|(p, _)| p.as_path())
+    }
+
     /// The preview shows `file`, which the rows do not hold, in place of the selection; None gives it back.
     pub fn set_aside(&mut self, file: Option<PathBuf>) {
         self.aside = file.map(|f| {

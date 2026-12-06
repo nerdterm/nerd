@@ -1293,6 +1293,9 @@ impl App {
         use crate::tree::key_label as k;
         let t = self.tree();
         let changes = t.is_some_and(|t| t.view() == crate::tree::View::Changes);
+        // The file Ctrl+click set aside in the preview is no row: its items name no keys, which act on the selection.
+        let aside = !is_dir && t.and_then(crate::tree::Tree::aside) == Some(path.as_path());
+        let fk = |code, alt| if aside { "" } else { k(code, alt) };
         let what = if is_dir {
             vec![
                 Item::new("Go to this folder in the pane", Action::TreeCd).key(k(Char('d'), true)),
@@ -1303,14 +1306,14 @@ impl App {
                 Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
             ]
         } else {
-            let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(k(Char('e'), true))];
+            let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(fk(Char('e'), true))];
             if self.files().is_some_and(|f| f.editors.layout.is_some()) {
                 what.push(Item::new("Open in new editor pane", Action::TreeEditNew));
             }
             what.extend([
-                Item::new("Open in its app", Action::TreeOpen).key(k(Char('j'), true)),
-                Item::new("Insert path into pane", Action::TreeInsert).key(k(Char('i'), true)),
-                Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
+                Item::new("Open in its app", Action::TreeOpen).key(fk(Char('j'), true)),
+                Item::new("Insert path into pane", Action::TreeInsert).key(fk(Char('i'), true)),
+                Item::new("Copy path", Action::TreeCopy).key(fk(Char('y'), true)),
             ]);
             what
         };
@@ -1339,11 +1342,16 @@ impl App {
                 Item::new(self.next_view_label(), Action::NextView).key(k(Char('v'), false)).enabled(self.preview_views().is_some() || self.svg_view().is_some()),
                 Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap).key(k(Char('w'), false)).enabled(self.cfg.preview),
             ],
-            plugin_group(if is_dir { crate::agents::Place::Folder } else { crate::agents::Place::File }, self.builtins),
-            vec![
-                Item::new("Rename…", Action::TreeRename).key(k(Char('l'), true)),
-                Item::new("Delete…", Action::TreeDelete).key(k(Char('x'), true)),
-            ],
+            // A plugin's file items and Rename and Delete are for the tree's rows, so a set-aside file has none.
+            if aside { Vec::new() } else { plugin_group(if is_dir { crate::agents::Place::Folder } else { crate::agents::Place::File }, self.builtins) },
+            if aside {
+                Vec::new()
+            } else {
+                vec![
+                    Item::new("Rename…", Action::TreeRename).key(k(Char('l'), true)),
+                    Item::new("Delete…", Action::TreeDelete).key(k(Char('x'), true)),
+                ]
+            },
             vec![Item::new("Close file tree", Action::TreeClose).key(global_label(KeyActionName::Surface(4)))],
         ]);
         Overlay::Menu(Menu::new(items, at), MenuCtx::Tree(path))
