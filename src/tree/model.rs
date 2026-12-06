@@ -299,6 +299,21 @@ impl Tree {
         }
     }
 
+    /// Selects `file` (a whole path) in the files view: outside the root, its folder becomes the root, as Go to folder
+    /// makes it; a filter is left and a hidden file or folder on the way is listed.
+    pub fn reveal(&mut self, file: &Path) {
+        self.set_view(View::Files);
+        if self.mode != Mode::Tree {
+            self.leave_query();
+        }
+        if !file.starts_with(&self.root) && let Some(dir) = file.parent() {
+            self.goto_root(dir.to_path_buf());
+        }
+        let root = self.root.clone();
+        self.on_path.extend(file.ancestors().take_while(|d| *d != root && d.starts_with(&root)).map(Path::to_path_buf));
+        self.select_path(file);
+    }
+
     pub fn svg_source(&self) -> bool {
         self.svg_source
     }

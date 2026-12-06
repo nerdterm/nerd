@@ -7062,16 +7062,31 @@ mod tests {
     #[test]
     fn control_click_on_a_text_file_gives_an_editor_wider_than_the_tab_nothing_and_the_preview_says_why() {
         let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-wider");
-        std::fs::write(dir.join("b.txt"), "y\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        std::fs::create_dir_all(dir.join(".hid")).unwrap();
+        std::fs::write(dir.join(".hid/b.txt"), "the clicked file\n").unwrap();
+        let away = dir.with_extension("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("c.txt"), "a file outside the tree\n").unwrap();
         let mut vim = app.fake_vim(5);
         app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().set_hidden(false);
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
         app.focus = Focus::Panes;
-        ctrl_click(&mut app, &dir, "./b.txt:4", 1);
+        ctrl_click(&mut app, &dir, "./.hid/b.txt:4", 1);
         assert_eq!((vim_calls(&mut vim), app.next_id), (Vec::new(), 10), "nothing sent, nothing started");
         let f = app.files().unwrap();
         assert_eq!((f.over, f.unreachable.as_deref()), (true, Some("Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.")));
         assert!(app.to_system().is_empty(), "a text file never goes to the system");
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join(".hid/b.txt").as_path()), "the clicked file is selected, hidden or not");
+        until(&mut app, "the clicked file in the preview", |a| screen(a).contains("the clicked file"));
+        let s = screen(&mut app);
+        assert!(s.contains("/.hid/b.txt · 17B · text") && s.contains("Editing here is off") && !s.contains("the tree's own file"), "its path on top, the why-line, its text, not the tree's file:\n{s}");
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        assert_eq!(app.tree().map(|t| (t.root().to_path_buf(), t.selected_file().map(std::path::Path::to_path_buf))), Some((away.canonicalize().unwrap(), Some(away.canonicalize().unwrap().join("c.txt")))), "outside the tree, its folder becomes the root");
+        until(&mut app, "the file outside the tree in the preview", |a| screen(a).contains("a file outside the tree"));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
     }
 
     #[test]

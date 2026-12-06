@@ -44,10 +44,12 @@ struct Seen {
     due: Option<String>,
 }
 
-/// The notice that an agent changed a file a block editor holds; nerd sends the editor nothing.
-fn changed_line(file: &Path, agent: &str, editor: &str) -> String {
+/// The notice that a file a block editor holds changed; nerd sends the editor nothing. `hook`: the agent's hook named the
+/// file; else only its time of change said so, while that agent worked.
+fn changed_line(file: &Path, agent: &str, editor: &str, hook: bool) -> String {
     let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy();
-    format!("{name} was changed by {agent}; {editor} may still show the old text until you reload it with :e")
+    let how = if hook { format!("was changed by {agent}") } else { format!("changed on disk while {agent} was working") };
+    format!("{name} {how}; {editor} may still show the old text until you reload it with :e")
 }
 
 /// An agent as people know it: its manifest's title, else its name.
@@ -805,12 +807,19 @@ impl App {
     /// line, as the tree's explicit opens do, the block opened if it is closed; anything else opens in the system.
     pub(super) fn open_link(&mut self, link: crate::links::Link, cwd: &Path) {
         if let Some((path, line)) = link_file(&link, cwd) {
-            if let Some(no) = self.refused(&std::path::absolute(&path).unwrap_or_else(|_| path.clone()).to_string_lossy(), false) {
+            let abs = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+            if let Some(no) = self.refused(&abs.to_string_lossy(), false) {
                 self.notice = Some(no.into());
                 return;
             }
             if self.tree().is_none() {
                 self.toggle_tree();
+            }
+            // The preview shows the tree's selection: a file the editor cannot take is selected, so it is the one shown.
+            if self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some())
+                && let Some(t) = self.tree_mut()
+            {
+                t.reveal(&abs.canonicalize().unwrap_or(abs));
             }
             self.open_in_editor(path, line, false);
             return;
@@ -851,7 +860,7 @@ impl App {
             if let Some(editor) = self.editor_holding(&file) {
                 self.editors.hooked.retain(|_, at| at.elapsed() < HOOKED);
                 self.editors.hooked.insert(file.clone(), Instant::now());
-                self.notice = Some(changed_line(&file, &agent, &editor));
+                self.notice = Some(changed_line(&file, &agent, &editor, true));
                 crate::log::info("an agent changed a file open in the editor pane (its hook said)");
                 told = true;
             }
@@ -883,7 +892,7 @@ impl App {
                 continue;
             }
             if let Some(agent) = before.due {
-                said = Some(changed_line(&file, &agent, &editor));
+                said = Some(changed_line(&file, &agent, &editor, false));
             }
             // A key after the look before, or just before it, came with the change: the person's own save.
             if m > before.changed && typed.is_none_or(|t| t + SAVE <= before.looked) && let Some(s) = seen.get_mut(&file) {
@@ -2027,7 +2036,7 @@ mod tests {
         p.term.tick_state();
     }
 
-    const BY_CODEX: &str = "x.rs was changed by Codex; vim may still show the old text until you reload it with :e";
+    const BY_CODEX: &str = "x.rs changed on disk while Codex was working; vim may still show the old text until you reload it with :e";
     const BY_CLAUDE: &str = "x.rs was changed by Claude Code; vim may still show the old text until you reload it with :e";
 
     #[test]
