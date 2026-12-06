@@ -6720,7 +6720,7 @@ mod tests {
     }
 
     #[test]
-    fn close_and_full_screen_act_on_the_block_s_editor_while_split_and_restart_do_not() {
+    fn close_and_full_screen_act_on_the_block_s_editor_split_opens_its_file_in_another_and_restart_does_not() {
         let (mut app, dir, _w, _e) = block_with_an_editor("block-actions");
         let (second, _s) = socket_pane(&app, 6);
         app.spaces[0].files.editors.add(second);
@@ -6728,11 +6728,20 @@ mod tests {
         app.focus = Focus::Content;
         assert_eq!(app.key_pane(), Some(6), "the block's focused editor");
         let menu = rows(app.pane_menu(6, (1, 1)));
-        assert!(menu.iter().any(|r| r.starts_with("~Split right")) && menu.iter().any(|r| r.starts_with("~Split down")), "{menu:?}");
+        assert!(menu.iter().any(|r| r.starts_with("Split right")) && menu.iter().any(|r| r.starts_with("Split down")), "{menu:?}");
         assert!(rows(app.pane_menu(1, (1, 1))).iter().any(|r| r.starts_with("Split right")), "a tab's pane splits as before");
         app.key(alt('\\'));
-        app.key(alt('-'));
-        assert_eq!((app.next_id, app.spaces[0].tabs[0].layout.pane_count(), app.spaces[0].files.editors.panes.len()), (10, 1, 2), "no shell anywhere");
+        assert_eq!(app.next_id, 10, "an editor that names no file of its own splits into nothing");
+        app.spaces[0].files.editors.shown.insert(6, dir.join("a.txt"));
+        for (key, next) in [('\\', 11), ('-', 12)] {
+            app.notice = None;
+            app.key(alt(key));
+            let notice = app.notice.clone().unwrap_or_default();
+            // No broker in a unit test: the editor nerd tried to start says what it was.
+            assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("a.txt").to_string_lossy()), "{key}: {notice}");
+            assert_eq!((app.next_id, app.spaces[0].tabs[0].layout.pane_count()), (next, 1), "{key}: an editor on its file, never a shell");
+        }
+        assert_eq!(app.spaces[0].files.editors.panes.len(), 2);
 
         app.key(alt('z'));
         assert!(app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed() && !app.spaces[0].tabs[0].layout.is_zoomed(), "full screen in the block");
@@ -6754,6 +6763,175 @@ mod tests {
         assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only that editor closed");
         app.sync_tree();
         assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)), "the block's other editor has the keys");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The open requests a fake vim has been sent so far.
+    fn vim_calls(vim: &mut std::os::unix::net::UnixStream) -> Vec<serde_json::Value> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n @ 1..) = vim.read(&mut b) {
+            bytes.extend_from_slice(&b[..n]);
+        }
+        serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>().map(Result::unwrap).collect()
+    }
+
+    fn vim_call(path: &std::path::Path, line: u32, selected: bool, id: i64) -> serde_json::Value {
+        serde_json::json!(["call", "NerdOpen", [path.to_string_lossy(), line, u8::from(selected)], -id])
+    }
+
+    /// A PNG's signature and header, 640×480: enough to be a picture to the preview and to Kitty's bytes.
+    fn png_head() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(640u32.to_be_bytes());
+        png.extend(480u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0]);
+        png
+    }
+
+    fn sorted(app: &mut App) {
+        until(app, "the preview worker's word on the file", |a| a.files().is_some_and(|f| f.picked.is_none() && f.opening.is_none()));
+    }
+
+    #[test]
+    fn a_text_file_selected_starts_the_block_s_editor_once_and_moves_no_keys() {
+        let (mut app, dir) = tree_on("select-starts", &[("a.txt", "x"), ("b.txt", "y")]);
+        std::fs::write(dir.join("c.png"), png_head()).unwrap();
+        let (shell, _w) = socket_pane(&app, 1);
+        app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
+        app.next_id = 10;
+        app.editors_listen();
+        app.toggle_tree();
+        screen(&mut app);
+        press(&mut app, KeyCode::Down);
+        sorted(&mut app);
+        let notice = app.notice.take().unwrap_or_default();
+        // No broker in a unit test: the editor nerd tried to start says what it was.
+        assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("b.txt").to_string_lossy()), "{notice}");
+        assert_eq!(app.next_id, 11, "one editor tried, for the one selection");
+        assert_eq!((app.focus, app.tree_zoom()), (Focus::Tree, false), "the keys stay in the tree");
+        assert!(app.chosen().is_empty(), "a selection is no file chosen");
+        press(&mut app, KeyCode::Down);
+        sorted(&mut app);
+        assert_eq!((app.next_id, app.notice.take()), (11, None), "a picture starts nothing");
+        assert!(app.files().unwrap().over, "it shows in the preview");
+        app.cfg.preview = false;
+        press(&mut app, KeyCode::Up);
+        screen(&mut app);
+        assert_eq!((app.next_id, app.files().unwrap().over), (11, false), "File preview off: a selection shows nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_selections_beside_the_block_s_editor_start_nothing_and_only_the_last_one_opens_there() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-quick");
+        for f in ["b", "c", "d", "e", "f"] {
+            std::fs::write(dir.join(format!("{f}.txt")), f).unwrap();
+        }
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let mut vim = app.fake_vim(5);
+        app.set_tree_zoom(true);
+        screen(&mut app);
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Down);
+        }
+        sorted(&mut app);
+        app.tick_editor();
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("f.txt"), 0, true, 1)], "the latest wanted file alone, as a selection's");
+        assert_eq!((app.next_id, app.spaces[0].files.editors.panes.len()), (10, 1), "no editor started beside one");
+        assert_eq!((app.focus, app.tree_zoom()), (Focus::Tree, true), "neither the keys nor full screen moved");
+        assert!(app.chosen().is_empty() && !app.files().unwrap().over);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enter_on_the_file_the_block_s_editor_shows_gives_it_the_keys_and_starts_nothing() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("open-shown");
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let mut vim = app.fake_vim(5);
+        app.spaces[0].files.editors.shown.insert(5, dir.join("a.txt"));
+        app.set_tree_zoom(true);
+        screen(&mut app);
+        press(&mut app, KeyCode::Enter);
+        sorted(&mut app);
+        assert_eq!((app.focus, app.key_pane(), app.tree_zoom()), (Focus::Content, Some(5), false), "the keys, out of full screen");
+        assert_eq!(app.next_id, 10, "nothing started");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, false, 1)], "the editor only goes to its window: never a selection's, so never wiped");
+        assert_eq!(app.chosen(), [dir.join("a.txt")], "an explicit open is a file chosen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_selected_shows_over_the_block_s_editor_which_keeps_its_size_and_gives_up_keys_and_mouse() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-over");
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        app.graphics = true;
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let _vim = app.fake_vim(5);
+        screen(&mut app);
+        let slot = app.view.content_rect.expect("the editor shows");
+        let size = app.pane(5).map(|p| (p.pty.cols, p.pty.rows));
+        press(&mut app, KeyCode::Down);
+        sorted(&mut app);
+        assert!(app.files().unwrap().over);
+        app.focus = Focus::Content;
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Tree, "the keys leave an editor no one sees");
+        until(&mut app, "the picture", |a| {
+            a.sync_tree();
+            a.tree().and_then(|t| t.shown_preview()).is_some_and(|p| p.path.ends_with("pic.png"))
+        });
+        let (_, out) = frame(&mut app);
+        assert_eq!((app.focus, app.view.content_rect), (Focus::Tree, None), "the keys leave an editor no one sees");
+        assert!(app.view.preview_rect.is_some_and(|p| p.intersects(slot)), "the preview in its place");
+        assert!(!app.view.hits.panes.iter().any(|h| h.id == 5), "the mouse cannot reach it");
+        assert_eq!(app.pane(5).map(|p| (p.pty.cols, p.pty.rows)), size, "it keeps its size");
+        assert!(String::from_utf8_lossy(&out).contains("\x1b_Ga=T"), "the picture is sent");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (slot.x + 2, slot.y + 3));
+        assert_ne!(app.key_pane(), Some(5), "a click there is the preview's");
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_rows();
+        press(&mut app, KeyCode::Up);
+        sorted(&mut app);
+        let (_, out) = frame(&mut app);
+        assert_eq!(out, crate::preview::clear_image_bytes(1), "back to the editor: the picture is deleted");
+        assert_eq!(app.view.content_rect, Some(slot));
+        assert!(app.view.hits.panes.iter().any(|h| h.id == 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_open_in_the_block_s_editors_carry_a_pencil_in_the_tree() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("pencil");
+        std::fs::write(dir.join("b.txt"), "y").unwrap();
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.spaces[0].files.editors.opened.insert(5, [dir.join("a.txt")].into());
+        let shown = screen(&mut app);
+        let row = |name: &str| shown.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+        assert!(row("a.txt").contains("a.txt ✎"), "{shown}");
+        assert!(!row("b.txt").contains('✎'), "{shown}");
+        app.spaces[0].files.editors.remove(5);
+        assert!(!screen(&mut app).contains('✎'), "it goes with its editor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_editor_is_in_neither_the_sidebar_nor_search() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-unlisted");
+        let (second, _s) = socket_pane(&app, 2);
+        let t = &mut app.spaces[0].tabs[0];
+        t.layout.split(Dir::Horizontal, 2);
+        t.panes.insert(2, second);
+        app.pane_mut(1).unwrap().label = Some("tabpane".into());
+        app.pane_mut(5).unwrap().label = Some("blockeditor".into());
+        app.sidebar = true;
+        let shown = screen(&mut app);
+        let listed: Vec<PaneId> = app.view.hits.sidebar_rows.iter().map(|(_, id)| *id).collect();
+        assert!(listed.contains(&1) && !listed.contains(&5), "{listed:?}\n{shown}");
+        app.overlay = app.find_overlay();
+        let shown = screen(&mut app);
+        assert!(shown.contains("tabpane") && !shown.contains("blockeditor"), "{shown}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

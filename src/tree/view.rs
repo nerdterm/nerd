@@ -284,6 +284,17 @@ impl Tree {
             }
         }
 
+        // Why the editor did not take this file comes first, taking at most half the rows.
+        let mut content = content;
+        if let Some(b) = self.banner.as_deref() {
+            let lines = crate::menu::wrap(b, w);
+            let n = (lines.len() as u16).min(content.height / 2);
+            for (i, l) in lines.iter().take(n as usize).enumerate() {
+                buf.set_stringn(inner.x, content.y + i as u16, l, w, Style::default().fg(theme.warn));
+            }
+            content = Rect { y: content.y + n, height: content.height - n, ..content };
+        }
+
         // Until the new one is loaded, the previous preview stays.
         let Some(p) = self.preview.as_ref() else { return };
         // Fresh and not yet measured by `follow`: this frame finds the line itself, as `follow` will.
@@ -445,6 +456,11 @@ impl Tree {
                 line.push_str(" →");
                 at
             });
+            let editing = (!row.is_dir && !row.up && self.editing.contains(&row.path)).then(|| {
+                let at = crate::slots::cells(&line) + 1;
+                line.push_str(" ✎");
+                at
+            });
             if row.err {
                 line.push_str(" ⚠");
             }
@@ -463,6 +479,9 @@ impl Tree {
             }
             if let Some(at) = arrow.filter(|&at| at < w) {
                 buf.set_stringn(area.x + at as u16, y, "→", 1, Style::default().fg(theme.faint));
+            }
+            if let Some(at) = editing.filter(|&at| at < w) {
+                buf.set_stringn(area.x + at as u16, y, "✎", 1, Style::default().fg(theme.muted));
             }
             let lw = crate::slots::cells(&line);
             let mut at = lw + 1;

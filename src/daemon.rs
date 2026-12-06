@@ -253,7 +253,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     let mut app = App::with_bell(cfg, bell.clone());
     match esock_listener {
         Ok(l) => app.listen_editors(l),
-        Err(e) => error(&format!("editor socket failed: {e}; editors nerd starts open only the file they start with")),
+        Err(e) => {
+            error(&format!("editor socket failed: {e}; editors nerd starts open only the file they start with"));
+            app.editors_off(&crate::session::esock_path(), &e);
+        }
     }
     app.waiting = waiting.clone();
     app.plugins.autostart = true;

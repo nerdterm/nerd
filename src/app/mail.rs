@@ -2007,6 +2007,19 @@ mod tests {
     }
 
     #[test]
+    fn nerd_agents_never_lists_a_block_editor_even_one_named_and_running_an_agent() {
+        with_policy("mail-agents-block", || {
+            let mut app = app();
+            let mut ed = crate::app::snapshots::agent_pane(&app, 9, crate::term::AgentState::Idle, 0);
+            ed.label = Some("editor".into());
+            app.spaces[0].files.editors.add(ed);
+            let got = ask(&mut app, 1, Request::Agents {});
+            let names: Vec<&str> = got[0]["agents"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["reader", "you"], "{got:?}");
+        });
+    }
+
+    #[test]
     fn a_changed_list_is_said_once_and_a_refused_name_gets_the_list() {
         with_policy("mail-reachable", || {
             let mut app = app();

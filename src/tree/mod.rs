@@ -101,6 +101,8 @@ pub enum Outcome {
     Close,
     /// Open in the editor; the line comes from a content-search hit, if any.
     OpenInEditor(PathBuf, Option<u32>),
+    /// Enter or a double click: a text file in the editor, any other in the preview.
+    Open(PathBuf, Option<u32>),
     InsertPath(PathBuf),
     OpenSystem(PathBuf),
     CopyPath(PathBuf),
@@ -232,6 +234,10 @@ pub struct Tree {
     preview_line: Option<u32>,
     /// Set by the UI before drawing: the preview column is switched on.
     pub preview_on: bool,
+    /// Set by the app before drawing: a line on top of the preview, saying why the editor did not take the file.
+    pub banner: Option<String>,
+    /// Set by the app before drawing: the files open in the block's editors, marked `✎`.
+    pub editing: HashSet<PathBuf>,
     /// Set by the UI before drawing, from the settings and the client terminal.
     pub image_view: crate::preview::ImageView,
     /// Git marks from the app: absolute path -> M/N/A/D.
@@ -882,7 +888,7 @@ mod tests {
         let want = d.join("sub/a.txt");
         assert!(matches!(
             t.key(key(KeyCode::Enter)),
-            Outcome::OpenInEditor(p, Some(2)) if p == want
+            Outcome::Open(p, Some(2)) if p == want
         ));
 
         // targeted the found line; nowhere to scroll since the file fits the panel. The second
@@ -919,7 +925,7 @@ mod tests {
 
         t.key(key(KeyCode::Down));
         assert!(matches!(t.key(alt(KeyCode::Char('e'))), Outcome::OpenInEditor(p, None) if p == file));
-        assert!(matches!(t.key(key(KeyCode::Enter)), Outcome::OpenInEditor(p, None) if p == file));
+        assert!(matches!(t.key(key(KeyCode::Enter)), Outcome::Open(p, None) if p == file));
         // cd from a file leads to its directory
         assert!(matches!(t.key(alt(KeyCode::Char('d'))), Outcome::Cd(p) if p == d));
         rm(&d);

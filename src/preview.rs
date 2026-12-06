@@ -937,6 +937,26 @@ fn pdf_pages(b: &[u8]) -> Option<u32> {
     most
 }
 
+/// A text file opens in the editor; past this size it stays in the preview.
+// ceiling: text over 10 MB stays in the preview, which shows its first 64 KiB; the way past is a size setting.
+const TEXT_MAX: u64 = 10 * 1024 * 1024;
+
+/// Whether a file whose first bytes are `head` is text for the editor: no picture, PDF or SVG, and no NUL byte.
+pub fn is_text(head: &[u8], path: &Path) -> bool {
+    ImageFormat::sniff(head).is_none() && !is_svg(path) && !head.contains(&0)
+}
+
+/// `is_text` for the file at `path`, read here: a folder, something not a regular file, one that cannot be read or
+/// one over `TEXT_MAX` is not.
+pub fn file_is_text(path: &Path) -> bool {
+    let Ok(md) = std::fs::metadata(path) else { return false };
+    if !md.is_file() || md.len() > TEXT_MAX {
+        return false;
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(SNIFF as u64).read_to_end(&mut head)).is_ok() && is_text(&head, path)
+}
+
 /// A path that names an SVG file.
 pub fn is_svg(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
@@ -1418,6 +1438,31 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn text_goes_to_the_editor_and_pictures_pdfs_svgs_and_binaries_to_the_preview() {
+        let p = Path::new;
+        for (head, path) in [(&b"# Title\n"[..], "a.md"), (b"{\"a\": 1}", "a.json"), (b"a,b\n1,2\n", "a.csv"), (b"fn main() {}", "main.rs"), (b"", "empty"), ("привет".as_bytes(), "ru.txt")] {
+            assert!(is_text(head, p(path)), "{path}");
+        }
+        for (head, path) in [(&b"\x89PNG\r\n\x1a\nrest"[..], "a.png"), (b"\xff\xd8\xffrest", "a.txt"), (b"GIF89a", "a.gif"), (b"%PDF-1.7", "a.pdf"), (b"<svg xmlns=\"\"/>", "a.svg"), (b"<svg/>", "B.SVG"), (b"ELF\0\0\0", "a.out")] {
+            assert!(!is_text(head, p(path)), "{path}");
+        }
+        let d = tmp("is-text");
+        let big = d.join("big.txt");
+        fs::write(&big, "x".repeat(200 * 1024)).unwrap();
+        assert!(file_is_text(&big), "past the preview's 64 KiB cut, still text");
+        // Text for its first 16 KiB, past the sniffed head; the rest of its length is a hole.
+        let huge = d.join("huge.txt");
+        fs::write(&huge, "x".repeat(16 * 1024)).unwrap();
+        fs::OpenOptions::new().write(true).open(&huge).unwrap().set_len(TEXT_MAX).unwrap();
+        assert!(file_is_text(&huge), "10 MB is text");
+        fs::OpenOptions::new().write(true).open(&huge).unwrap().set_len(TEXT_MAX + 1).unwrap();
+        assert!(!file_is_text(&huge), "over 10 MB stays in the preview");
+        assert!(!file_is_text(&d), "a folder");
+        assert!(!file_is_text(&d.join("gone.txt")), "a file that is not there");
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn rm(p: &Path) {

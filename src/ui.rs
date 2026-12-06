@@ -107,14 +107,16 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     let (tw, pw) = (app.cfg.tree_width, app.cfg.content_width);
     let side = if app.cfg.layout.files_first { crate::tree::Side::Left } else { crate::tree::Side::Right };
     let editor = app.block_shows_editor();
-    let content = app.cfg.preview || editor;
+    // The preview over the block's editors keeps their block's width, so the panes beside it never resize for it.
+    let holds = app.block_holds_editor();
+    let content = app.preview_shown() || holds;
     let folded = content && app.files().is_some_and(|f| f.folded);
     // A tree half dragged wide in full screen must not swallow a narrow window when it leaves it.
     let tw = tw.min(right.width.saturating_sub(24)).max(20);
     // zoomed: the pair takes the whole area; panes get a zero one, so no geometry
     let fit = match app.tree() {
         Some(_) if zoom => (right.width > tw + 24).then_some((right.width, folded)),
-        Some(_) if editor => block_width(right.width, tw, pw, folded),
+        Some(_) if holds => block_width(right.width, tw, pw, folded),
         Some(_) => {
             // The tree folds for room only beside an editor: short of room for both halves, the preview goes under it.
             let open = block_width(right.width, tw, pw, false)

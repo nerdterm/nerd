@@ -129,7 +129,9 @@ impl App {
             && !self.overlay.is_open()
             && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
+            let before = super::editor::tree_at(tree);
             let outcome = tree.key(&self.view.tree, k);
+            self.after_tree_act(before);
             self.tree_outcome(outcome);
             self.dirty = true;
             return;
@@ -805,7 +807,9 @@ impl App {
                 if matches!(ev.kind, MouseEventKind::Down(_)) {
                     self.focus = Focus::Tree;
                 }
+                let before = super::editor::tree_at(tree);
                 let outcome = tree.mouse(&mut self.view.tree, ev, r, self.view.preview_rect);
+                self.after_tree_act(before);
                 self.tree_outcome(outcome);
                 self.dirty = true;
                 return;
@@ -1200,9 +1204,11 @@ impl App {
         // The file tree first: it sits on top of the pane area's right edge.
         let on_tree = self.on_block_frame(x, y) || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
         if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
+            let before = super::editor::tree_at(tree);
             tree.select_at(&self.view.tree, x, y);
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y).unwrap_or_else(|| (tree.selected_dir(), true));
             self.focus = Focus::Tree;
+            self.after_tree_act(before);
             self.overlay = self.tree_menu(path, is_dir, at);
             self.dirty = true;
             return;
@@ -1271,7 +1277,9 @@ impl App {
             && self.tree_drawn()
             && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
+            let before = super::editor::tree_at(tree);
             tree.paste(&line);
+            self.after_tree_act(before);
             self.dirty = true;
             return;
         }

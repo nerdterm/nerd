@@ -48,7 +48,7 @@ pub const COMMAND: &[Key] = &[
     Key { code: Enter, alt: false, label: "enter", word: "open", what: "open a directory, or the file in the editor", group: Group::Go,
           act: |t, _, _| if t.on_up() { t.go_up(); Outcome::None } else if t.on_more() { t.show_all(t.selected); Outcome::None } else { match t.sel() {
               Some(r) if r.is_dir => { t.toggle(t.selected); Outcome::None }
-              Some(r) => Outcome::OpenInEditor(r.path, r.line),
+              Some(r) => Outcome::Open(r.path, r.line),
               None => Outcome::None,
           } } },
     Key { code: Right, alt: false, label: "→", word: "expand", what: "expand a directory", group: Group::Go,
@@ -307,7 +307,7 @@ impl Tree {
                         Some(r) if r.up => self.go_up(),
                         Some(r) if r.more > 0 => self.show_all(k),
                         Some(r) if r.is_dir => self.toggle(k),
-                        Some(r) if again => return Outcome::OpenInEditor(r.path.clone(), r.line),
+                        Some(r) if again => return Outcome::Open(r.path.clone(), r.line),
                         _ => {}
                     }
                 } else if on_preview {

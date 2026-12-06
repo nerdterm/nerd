@@ -829,6 +829,7 @@ impl App {
             Outcome::Hide => self.close_tree(),
             Outcome::Unfold => self.fold_tree(false),
             Outcome::OpenInEditor(p, line) => self.open_in_editor(p, line, false),
+            Outcome::Open(p, line) => self.open_chosen(p, line),
             Outcome::InsertPath(p) => {
                 match shell_word(&p.to_string_lossy()) {
                     Some(w) => self.pane_type(&w),
@@ -1111,7 +1112,6 @@ impl App {
         let split = layout.is_some_and(|l| l.pane_count() > 1);
         let zoomed = layout.is_some_and(|l| l.is_zoomed());
         let pane = self.pane(id);
-        // ceiling: a block editor splits into nothing yet; "Open in new editor pane" under it is the way past.
         let tab_pane = !self.in_block(id);
         let mut view = vec![
             Item::new(if zoomed { "Leave full screen" } else { "Full screen" }, Action::Zoom).key(global_label(KeyActionName::Act(KeyAction::Zoom))).enabled(split),
@@ -1134,8 +1134,8 @@ impl App {
         }
         let items = grouped(vec![
             vec![
-                Item::new("Split right", Action::SplitRight).key(global_label(KeyActionName::Act(KeyAction::SplitSide))).enabled(tab_pane),
-                Item::new("Split down", Action::SplitDown).key(global_label(KeyActionName::Act(KeyAction::SplitDown))).enabled(tab_pane),
+                Item::new("Split right", Action::SplitRight).key(global_label(KeyActionName::Act(KeyAction::SplitSide))),
+                Item::new("Split down", Action::SplitDown).key(global_label(KeyActionName::Act(KeyAction::SplitDown))),
             ],
             view,
             mail,
@@ -1301,7 +1301,7 @@ impl App {
             ]
         } else {
             let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(k(Char('e'), true))];
-            if self.editor_target().is_some() {
+            if self.files().is_some_and(|f| f.editors.layout.is_some()) {
                 what.push(Item::new("Open in new editor pane", Action::TreeEditNew));
             }
             what.extend([
@@ -1324,7 +1324,7 @@ impl App {
             moves,
             vec![
                 Item::new(if self.tree_zoom() { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
-                Item::new(if folded { "Unfold file tree" } else { "Fold file tree" }, Action::TreeFold).enabled(folded || self.cfg.preview || self.block_shows_editor()),
+                Item::new(if folded { "Unfold file tree" } else { "Fold file tree" }, Action::TreeFold).enabled(folded || self.preview_shown() || self.block_holds_editor()),
                 Item::new(self.next_view_label(), Action::NextView).key(k(Char('v'), false)).enabled(self.preview_views().is_some() || self.svg_view().is_some()),
                 Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap).key(k(Char('w'), false)).enabled(self.cfg.preview),
             ],
@@ -1473,8 +1473,8 @@ impl App {
                     return self.confirm_overlay(Pending::CloseGroup(key));
                 }
             }
-            // A block editor is never split into a shell.
-            (Action::SplitRight | Action::SplitDown, MenuCtx::Pane(id)) if self.in_block(*id) => {}
+            // A block editor is never split into a shell: its file opens in another editor under it.
+            (Action::SplitRight | Action::SplitDown, MenuCtx::Pane(id)) if self.in_block(*id) => self.split_editor(*id),
             (Action::SplitRight, MenuCtx::Pane(id)) => {
                 self.focus_pane(*id);
                 self.split(Dir::Horizontal);

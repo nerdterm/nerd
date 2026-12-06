@@ -240,6 +240,15 @@ pub struct Files {
     /// The preview last asked of a plugin or a public built-in for this tree.
     pub(super) asked: Option<Asked>,
     pub editors: BlockEditors,
+    /// The preview has the content part though the block holds editors (they keep running and their size, unseen),
+    /// or though File preview is off (a picture opened with Enter).
+    pub(super) over: bool,
+    /// On top of the preview while it shows a text file because the block's editor cannot take it: why, and the fix.
+    pub(super) unreachable: Option<String>,
+    /// The person's latest selection, waiting for the preview worker to say whether it is text.
+    pub(super) picked: Option<PathBuf>,
+    /// An explicit open waiting for the same, with its line.
+    pub(super) opening: Option<(PathBuf, Option<u32>)>,
 }
 
 /// The block's editor panes: never a shell, never a message recipient, never in the sidebar or Search.
@@ -248,13 +257,17 @@ pub struct BlockEditors {
     /// None while the block holds no editor: a layout cannot be empty.
     pub layout: Option<Layout>,
     pub panes: HashMap<PaneId, Pane>,
-    /// The files each editor was asked to open.
+    /// The files each editor holds, as far as its answers tell: opened, and not wiped as a selection's.
+    // ceiling: a file closed inside the editor by its own command stays here; the way past is the editor telling nerd.
     pub opened: HashMap<PaneId, std::collections::BTreeSet<PathBuf>>,
+    /// The file nerd last sent each editor: Split opens it in a new editor.
+    pub shown: HashMap<PaneId, PathBuf>,
+    /// The file a selection opened in each editor, which the editor wipes when the next one shows and it is untouched.
+    pub selected: HashMap<PaneId, PathBuf>,
 }
 
 impl BlockEditors {
     /// A pane under the block's focused one, taking the focus.
-    #[cfg(test)]
     pub(super) fn add(&mut self, pane: Pane) {
         match self.layout.as_mut() {
             Some(l) => l.split(Dir::Vertical, pane.id),
@@ -267,6 +280,8 @@ impl BlockEditors {
     pub(super) fn remove(&mut self, id: PaneId) -> Option<Pane> {
         let pane = self.panes.remove(&id)?;
         self.opened.remove(&id);
+        self.shown.remove(&id);
+        self.selected.remove(&id);
         if let Some(l) = self.layout.as_mut().filter(|l| l.pane_count() > 1) {
             l.close(id);
         } else {
@@ -371,9 +386,19 @@ impl App {
         self.files_mut()?.tree.as_mut()
     }
 
-    /// The active space's block is open and shows one of its editors in its content part.
+    /// The active space's block is open and shows one of its editors in its content part, not the preview over them.
     pub fn block_shows_editor(&self) -> bool {
+        self.files().is_some_and(|f| !f.over) && self.block_holds_editor()
+    }
+
+    /// The active space's block is open and holds an editor, shown or under the preview: it keeps an editor's width.
+    pub fn block_holds_editor(&self) -> bool {
         self.files().is_some_and(|f| f.tree.is_some() && f.editors.layout.is_some())
+    }
+
+    /// The block has a preview part: File preview is on, or the preview was opened over what the block shows.
+    pub fn preview_shown(&self) -> bool {
+        self.cfg.preview || self.files().is_some_and(|f| f.over)
     }
 
     /// The pane the keys, a paste and the pane's search reach: the block's focused editor while the keys are there,

@@ -35,6 +35,8 @@ impl Tree {
             wrap: false,
             preview_line: None,
             preview_on: true,
+            banner: None,
+            editing: HashSet::new(),
             image_view: crate::preview::ImageView::Pixels,
             marks: HashMap::new(),
             badges: Default::default(),
@@ -127,6 +129,11 @@ impl Tree {
     pub fn wanted(&self) -> Option<Wanted> {
         let r = self.rows.get(self.selected)?;
         Some(Wanted { path: r.path.clone(), diff: self.view == View::Changes && !r.is_dir, reloads: self.reloads })
+    }
+
+    /// The selected row's file: None on a folder, on `../` and on a row standing for more.
+    pub fn selected_file(&self) -> Option<&Path> {
+        self.rows.get(self.selected).filter(|r| !r.is_dir && !r.up && r.more == 0).map(|r| r.path.as_path())
     }
 
     /// The selection is a file seen whole: not a folder, nor a search hit's line.
