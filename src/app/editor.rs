@@ -284,8 +284,8 @@ impl App {
         self.editors.off = Some(off_line(path.as_os_str().len(), &e.to_string()));
     }
 
-    /// Open in editor, ⌥+E, or Open in new editor pane (`new`): into the block's editor that holds the file, else its
-    /// focused one, else a new editor in the block; `new` puts another under the focused one.
+    /// An SVG by Open in editor or ⌥+E, a text file `open_chosen` routed, or Open in new editor pane (`new`): into the
+    /// editor `block_target` picks, or a new one when the block has none; `new` puts another under the focused one.
     pub(super) fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>, new: bool) {
         self.set_tree_zoom(false);
         let path = std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned();
@@ -330,8 +330,8 @@ impl App {
         }
     }
 
-    /// Enter or a double click on a file: once the preview worker says what it is, a text file opens in the editor and
-    /// any other in the preview.
+    /// Enter, a double click, Open in editor or ⌥+E on a file: once the preview worker says what it is, a text file
+    /// opens in the editor and any other in the preview.
     pub(super) fn open_chosen(&mut self, path: PathBuf, line: Option<u32>) {
         let Some(f) = self.files_mut() else { return };
         f.opening = Some((path.clone(), line));

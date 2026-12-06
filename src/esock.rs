@@ -693,8 +693,9 @@ mod tests {
         assert!(nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).is_ok_and(|f| f & nix::libc::FD_CLOEXEC == 0), "kept open across exec");
         c.unexport();
         assert_eq!(nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD), Err(nix::errno::Errno::EBADF), "closed");
-        drop(c);
+        // Before the drop: macOS refuses the call with EINVAL once the other end is closed.
         theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        drop(c);
         assert!(matches!(theirs.read(&mut [0u8; 1]), Ok(0)), "this build owns the connection again and closes it");
     }
 

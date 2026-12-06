@@ -6868,11 +6868,14 @@ mod tests {
         assert!(matches!(app.overlay, Overlay::Menu(..)) && selected(app) != at, "the row is selected for its menu");
         app.overlay = Overlay::None;
         nothing(app, "a right click");
+        let at = selected(app);
+        app.paste("g");
+        assert!(selected(app) == Some(dir.join("g.txt")) && at != selected(app), "the paste moved the selection to its first match");
+        nothing(app, "a paste into the filter");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert_eq!(selected(app), Some(dir.join("e.txt")), "the filter's first match");
         nothing(app, "typing in the filter");
-        app.paste("f");
-        nothing(app, "a paste into the filter");
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
     }
@@ -6942,6 +6945,11 @@ mod tests {
             });
             let (_, out) = frame(&mut app);
             assert!(String::from_utf8_lossy(&out).contains("\x1b_Ga=T") && back(&app), "{by_menu}: the picture over the editor, and the item");
+            let item = |app: &App| rows(app.tree_menu(dir.join("pic.png"), false, (1, 1))).into_iter().find(|r| r.starts_with("Back to editor"));
+            assert!(item(&app).is_some_and(|r| r.contains('[')), "the keys in the preview: Escape is shown");
+            app.tree_mut().unwrap().show_rows();
+            assert_eq!(item(&app).as_deref(), Some("Back to editor"), "the keys on the rows: Escape there does not go back");
+            app.tree_mut().unwrap().show_preview();
             if by_menu {
                 app.run_action(Action::TreeBackToEditor, &MenuCtx::Tree(dir.join("pic.png")));
             } else {

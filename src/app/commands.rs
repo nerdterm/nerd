@@ -1321,7 +1321,13 @@ impl App {
         view.push(Item::new(if t.is_some_and(|t| t.changes_flat()) { "Changes as a tree" } else { "Changes as a list" }, Action::TreeShape).enabled(changes));
         let folded = crate::ui::areas(self, self.screen).shape.folded;
         let moves = vec![Item::new("Root one level up", Action::TreeUp).key(k(Backspace, false)), Item::new("Reload", Action::TreeReload).key(k(Char('r'), true))];
-        let back = if self.preview_covers_editor() { vec![Item::new("Back to editor", Action::TreeBackToEditor).key(k(KeyCode::Esc, false))] } else { Vec::new() };
+        let back = if self.preview_covers_editor() {
+            let item = Item::new("Back to editor", Action::TreeBackToEditor);
+            // Escape goes back only while the keys are in the preview.
+            vec![if t.is_some_and(crate::tree::Tree::in_preview) { item.key(k(KeyCode::Esc, false)) } else { item }]
+        } else {
+            Vec::new()
+        };
         let items = grouped(vec![
             back,
             what,
