@@ -6872,6 +6872,93 @@ mod tests {
     }
 
     #[test]
+    fn beside_the_preview_a_narrow_window_keeps_the_tree_with_its_preview_under_it_as_before() {
+        // As 1.0 drew them with the sidebar: (width, the frame, the rows, the preview); the panes take the rest.
+        let before = [
+            (80, None, None, None),
+            (120, Some(Rect::new(82, 2, 38, 28)), Some(Rect::new(84, 3, 34, 14)), Some(Rect::new(84, 18, 34, 9))),
+            (140, Some(Rect::new(102, 2, 38, 28)), Some(Rect::new(104, 3, 34, 14)), Some(Rect::new(104, 18, 34, 9))),
+        ];
+        for (w, frame, rows, preview) in before {
+            let (mut app, dir) = tree_on(&format!("narrow-preview-{w}"), &[("a.txt", "hello\nworld\n")]);
+            app.screen = Rect::new(0, 0, w, 30);
+            let pane = agent_pane(&app, 1, Default::default());
+            app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None });
+            app.toggle_tree();
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+            app.sync_tree();
+            term.draw(|f| _ = crate::ui::frame(f, &mut app)).unwrap();
+            let v = &app.view;
+            assert_eq!((v.tree_frame, v.tree_rect, v.preview_rect, v.content_rect), (frame, rows, preview, None), "{w} columns");
+            let a = crate::ui::areas(&app, app.screen);
+            assert_eq!(a.panes.width, w - 35 - frame.map_or(0, |f| f.width + 1), "{w}: the panes as wide as before");
+            assert!(!a.shape.folded, "{w}: never folded for room beside the preview");
+            if rows.is_some() {
+                app.focus = Focus::Panes;
+                app.key(shift_alt(KeyCode::Right));
+                assert!(app.focus == Focus::Tree && !app.tree().unwrap().in_preview(), "{w}: the rows are reachable");
+                app.fold_tree(false);
+                assert_eq!(app.toast, None, "{w}: nothing to say");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_editor_the_window_has_no_room_to_show_takes_no_keys() {
+        let (mut app, dir, mut work, mut editor) = block_with_an_editor("block-no-room");
+        app.focus = Focus::Content;
+        app.screen = Rect::new(0, 0, 80, 40);
+        assert!(app.block_shows_editor() && crate::ui::areas(&app, app.screen).content.is_none(), "the block gave way");
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Panes, "the keys went back to the panes");
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!((written(&mut work), written(&mut editor)), (b"q".to_vec(), Vec::new()), "the hidden editor gets nothing");
+        app.screen = Rect::new(0, 0, 160, 40);
+        app.focus = Focus::Content;
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Content, "an editor on screen keeps them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_editor_s_menu_has_no_messages_and_no_plugins_and_a_plugin_never_hears_of_it() {
+        crate::session::tests::with_temp_state_dir("block-menu", || {
+            let plug = crate::paths::state_root().join("plugins/menuplug");
+            std::fs::create_dir_all(&plug).unwrap();
+            let m = serde_json::json!({
+                "name": "menuplug", "title": "M",
+                "exec": { "command": "sh", "args": ["x.sh"] },
+                "commands": [{ "id": "p", "title": "Pane thing", "where": "pane" }],
+                "events": ["command"]
+            });
+            std::fs::write(plug.join("plugin.json"), m.to_string()).unwrap();
+            crate::agents::reload();
+            let (mut app, dir, _w, _e) = block_with_an_editor("block-menu");
+            let mail = ["Send message…", "Show inbox…", "Who can write here…", "Where it can write…", "Install the hook for exact delivery", "Pane thing"];
+            let has = |menu: &[String], label: &str| menu.iter().any(|r| r.trim_start_matches('~').starts_with(label));
+            let tab = rows(app.pane_menu(1, (1, 1)));
+            assert!(["Send message…", "Show inbox…", "Pane thing"].iter().all(|l| has(&tab, l)), "a tab's pane keeps them: {tab:?}");
+            let block = rows(app.pane_menu(5, (1, 1)));
+            assert!(mail.iter().all(|l| !has(&block, l)), "{block:?}");
+            assert!(has(&block, "Isolation…") && has(&block, "Rename pane…") && has(&block, "Close pane…"), "{block:?}");
+            let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(5)) else { panic!("a prompt") };
+            assert!(p.note.is_empty(), "no promise of messages");
+            let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(1)) else { panic!("a prompt") };
+            assert!(!p.note.is_empty());
+            let n = crate::plugins::menu_number("menuplug", "p").unwrap();
+            app.notice = None;
+            app.run_action(Action::Plugin(n), &MenuCtx::Pane(5));
+            assert_eq!(app.notice, None, "nothing was sent for a block editor");
+            app.run_action(Action::Plugin(n), &MenuCtx::Pane(1));
+            assert_eq!(app.notice.as_deref(), Some(crate::plugins::OLD_BROKER), "a tab's pane's command is tried");
+            std::fs::remove_dir_all(&plug).unwrap();
+            crate::agents::reload();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
     fn the_tree_s_edge_and_seam_drag_the_right_widths_on_the_left_too() {
         let (mut app, dir, _w, _e) = block_with_an_editor("block-left-drag");
         app.spaces[0].files.editors.remove(5);

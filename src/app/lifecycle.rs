@@ -889,8 +889,13 @@ impl App {
         if self.focus == Focus::Content && !self.block_shows_editor() {
             self.focus = if self.tree().is_some() { Focus::Tree } else { Focus::Panes };
         }
+        let a = crate::ui::areas(self, self.screen);
+        // An editor the window has no room to show takes no keys.
+        if self.focus == Focus::Content && a.content.is_none() {
+            self.focus = Focus::Panes;
+        }
         // Nor on rows folded out of sight: they go to what stays.
-        let folded = crate::ui::areas(self, self.screen).shape.folded;
+        let folded = a.shape.folded;
         let on_rows = self.focus == Focus::Tree && !self.tree().is_some_and(crate::tree::Tree::in_preview);
         if folded && on_rows && self.block_shows_editor() {
             self.focus = Focus::Content;

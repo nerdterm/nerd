@@ -18,7 +18,7 @@ taste.
    screen, ends with the one character "…" (U+2026). An item without it acts at once. A plugin's "Install …" and
    "Update …" start their fetch at once and end in the window that asks.
 6. **A switch names what it will do:** "Hide file tree" while it shows. Pairs: Show/Hide, Collapse/Expand,
-   Wrap/Don't wrap, Full screen/Leave full screen.
+   Wrap/Don't wrap, Full screen/Leave full screen, Fold/Unfold.
 7. **Groups, then order.** Separators split a menu into groups of related items, at most six each: make or open,
    view, the object's own tools, plugins, rename and move, then what destroys. Destroying is always last. Two
    exceptions: the plugins' group lists every command and panel plugins put in that menu, and the tree's menu ends

@@ -1121,14 +1121,15 @@ impl App {
             view.push(Item::new("Subagents…", Action::Subagents).enabled(!p.activity.subs.is_empty()));
         }
         view.push(Item::new("Review changes…", Action::ReviewChanges).enabled(pane.is_some_and(|p| p.agent.is_some() && crate::git::work_root(&p.cwd).is_some())));
-        let mut mail = vec![
+        // A block editor is never a message recipient, and plugins hear of tab panes only.
+        let mut mail = if !tab_pane { Vec::new() } else { vec![
             Item::new("Send message…", Action::SendMessage).enabled(self.address(id).is_some()),
             Item::new("Show inbox…", Action::ShowInbox),
             Item::new("Who can write here…", Action::WhoCanWrite),
             Item::new("Where it can write…", Action::WhereCanWrite),
-        ];
+        ] };
         // Settings' Agent hooks row is where the owner acts on it.
-        if pane.and_then(|p| p.agent.as_deref()).is_some_and(|a| crate::agents::get(a).is_some_and(|m| m.agent.mail.is_some()) && !crate::hook::hook_current(a)) {
+        if tab_pane && pane.and_then(|p| p.agent.as_deref()).is_some_and(|a| crate::agents::get(a).is_some_and(|m| m.agent.mail.is_some()) && !crate::hook::hook_current(a)) {
             mail.push(Item::new("Install the hook for exact delivery", Action::Settings).enabled(false));
         }
         let items = grouped(vec![
@@ -1139,7 +1140,7 @@ impl App {
             view,
             mail,
             vec![Item::new("Isolation…", Action::Isolation)],
-            plugin_group(crate::agents::Place::Pane, self.builtins),
+            if tab_pane { plugin_group(crate::agents::Place::Pane, self.builtins) } else { Vec::new() },
             vec![
                 Item::new("Rename pane…", Action::RenamePane),
                 Item::new("Close pane…", Action::ClosePane).key(global_label(KeyActionName::Act(KeyAction::ClosePane))),
@@ -1401,7 +1402,9 @@ impl App {
             (Action::RenamePane, MenuCtx::Space(i)) if let Some(id) = self.lone_pane(*i) => return self.run_action(Action::RenamePane, &MenuCtx::Pane(id)),
             (Action::RenamePane, MenuCtx::Pane(id)) => {
                 let cur = self.pane(*id).and_then(|p| p.label.clone()).unwrap_or_default();
-                return Overlay::Prompt(Prompt::new("Rename pane", cur).does("rename").note("A named pane can receive messages from other agents."), Ask::RenamePane(*id));
+                let p = Prompt::new("Rename pane", cur).does("rename");
+                let p = if self.in_block(*id) { p } else { p.note("A named pane can receive messages from other agents.") };
+                return Overlay::Prompt(p, Ask::RenamePane(*id));
             }
             (Action::Messages, _) => return Overlay::Messages(crate::messages::Messages::new()),
             (Action::RoutesMap, _) => return Overlay::Messages(crate::messages::Messages::routes_map()),
@@ -1516,6 +1519,7 @@ impl App {
                 self.reload_cfg();
             }
             (Action::Detach, _) => return self.detach_overlay(),
+            (Action::Plugin(_) | Action::Panel(_), MenuCtx::Pane(id)) if self.in_block(*id) => {}
             (Action::Plugin(n), ctx) => {
                 let Some((name, id)) = crate::plugins::menu_command(n) else { return Overlay::None };
                 if !crate::plugins::commands().iter().any(|(p, c)| *p == name && c.id == id) {
