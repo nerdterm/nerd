@@ -122,7 +122,7 @@ pub const PREVIEW: &[Key] = &[
           act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
     Key { code: BackTab, alt: false, label: "", word: "tree", what: "back to the tree", group: Group::Go,
           act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
-    Key { code: Esc, alt: false, label: "esc", word: "shell", what: "hand the keys back to the pane", group: Group::Go,
+    Key { code: Esc, alt: false, label: "esc", word: "shell", what: "hand the keys back to the pane, or to the editor under the preview", group: Group::Go,
           act: |_, _, _| Outcome::Close },
     Key { code: Char('z'), alt: false, label: "z", word: "full screen", what: "the whole screen, again to leave", group: Group::Do,
           act: |_, _, _| Outcome::Zoom },

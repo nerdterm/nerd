@@ -821,6 +821,7 @@ impl App {
         use crate::tree::Outcome;
         match o {
             Outcome::None => {}
+            Outcome::Close if self.tree().is_some_and(crate::tree::Tree::in_preview) && self.preview_covers_editor() => self.back_to_editor(),
             Outcome::Close => self.focus = Focus::Panes,
             Outcome::Zoom => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
             Outcome::Wrap => self.toggle_wrap(),
@@ -828,7 +829,9 @@ impl App {
             Outcome::ViewAt(i) => self.pick_view(i),
             Outcome::Hide => self.close_tree(),
             Outcome::Unfold => self.fold_tree(false),
-            Outcome::OpenInEditor(p, line) => self.open_in_editor(p, line, false),
+            // An SVG is text to edit here, though a selection or Enter shows its picture.
+            Outcome::OpenInEditor(p, line) if crate::preview::is_svg(&p) && p.is_file() => self.open_in_editor(p, line, false),
+            Outcome::OpenInEditor(p, line) => self.open_chosen(p, line),
             Outcome::Open(p, line) => self.open_chosen(p, line),
             Outcome::InsertPath(p) => {
                 match shell_word(&p.to_string_lossy()) {
@@ -1318,7 +1321,9 @@ impl App {
         view.push(Item::new(if t.is_some_and(|t| t.changes_flat()) { "Changes as a tree" } else { "Changes as a list" }, Action::TreeShape).enabled(changes));
         let folded = crate::ui::areas(self, self.screen).shape.folded;
         let moves = vec![Item::new("Root one level up", Action::TreeUp).key(k(Backspace, false)), Item::new("Reload", Action::TreeReload).key(k(Char('r'), true))];
+        let back = if self.preview_covers_editor() { vec![Item::new("Back to editor", Action::TreeBackToEditor).key(k(KeyCode::Esc, false))] } else { Vec::new() };
         let items = grouped(vec![
+            back,
             what,
             view,
             moves,
@@ -1587,6 +1592,7 @@ impl App {
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
             (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
+            (Action::TreeBackToEditor, MenuCtx::Tree(_)) => self.back_to_editor(),
             (Action::TreeInsert, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::InsertPath(p.clone())),
             (Action::TreeOpen, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenSystem(p.clone())),
             (Action::TreeCopy, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::CopyPath(p.clone())),
@@ -2136,6 +2142,7 @@ pub enum Action {
 
     TreeEdit,
     TreeEditNew,
+    TreeBackToEditor,
     TreeInsert,
     TreeOpen,
     TreeCopy,

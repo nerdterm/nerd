@@ -22,6 +22,7 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// Connections waiting for their pane's pid at once.
 const HELD: usize = 8;
 const ACCOUNT: &str = "Open in editor: not in a tab set to another account";
+const WIDER: &str = "Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.";
 const READ_ONLY: &str = "opened read-only: it has a swap file (another vim, or one that crashed)";
 /// Where nvim and vim are looked for in place of an editor nerd does not support.
 const DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
@@ -172,6 +173,19 @@ fn unreachable_line(off: Option<&str>, connected: bool, waiting: bool, lost: Opt
     })
 }
 
+/// Whether a pane under `iso` reaches nothing one under `tab` cannot: the same files or this folder only under
+/// everything, and the same network, none, anything under open, or providers that `tab` lists entry by entry.
+fn no_wider(iso: &crate::policy::Isolation, tab: &crate::policy::Isolation) -> bool {
+    use crate::policy::{Files, Network};
+    let files = iso.files == tab.files || (iso.files == Files::Folder && tab.files == Files::Everything);
+    let network = match (&iso.network, &tab.network) {
+        (Network::None, _) | (_, Network::Open) => true,
+        (Network::Providers(a), Network::Providers(b)) => a.iter().all(|x| b.contains(x)),
+        _ => false,
+    };
+    files && network
+}
+
 /// A file an editor should open: `selected` when a selection in the tree, not an explicit open, asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Want {
@@ -307,10 +321,11 @@ impl App {
         self.plugins.emit(crate::plugins::Event::FileChosen { path });
     }
 
-    /// After a key, a click or a paste of the person's in the tree: a selection it moved goes where it belongs.
+    /// After an act of the person's in the tree: a selection it moved goes where it belongs when the act `opens` (a key
+    /// that moves the selection, a plain left click on a row); the wheel, a right click, typing and a paste only move it.
     /// Reloads and git's marks never come here.
-    pub(super) fn after_tree_act(&mut self, before: Option<(PathBuf, bool)>) {
-        if self.tree().and_then(tree_at) != before {
+    pub(super) fn after_tree_act(&mut self, before: Option<(PathBuf, bool)>, opens: bool) {
+        if opens && self.tree().and_then(tree_at) != before {
             self.selection_moved();
         }
     }
@@ -394,6 +409,23 @@ impl App {
         }
     }
 
+    /// The preview shows over an editor of the active space's block.
+    pub(super) fn preview_covers_editor(&self) -> bool {
+        self.files().is_some_and(|f| f.over) && self.block_holds_editor()
+    }
+
+    /// Back to editor, or Escape in the preview over it: the block's focused editor shows again and takes the keys.
+    pub(super) fn back_to_editor(&mut self) {
+        let Some(id) = self.files().and_then(|f| f.editors.layout.as_ref()).map(Layout::focused) else { return };
+        self.set_tree_zoom(false);
+        self.uncover();
+        if let Some(t) = self.tree_mut() {
+            t.show_rows();
+        }
+        self.focus_pane(id);
+        self.dirty = true;
+    }
+
     /// The preview takes the content part, over the block's editors; `why` an editor did not take a text file.
     fn cover(&mut self, why: Option<String>) {
         if let Some(f) = self.files_mut() {
@@ -415,16 +447,28 @@ impl App {
         self.editors.off.clone().unwrap_or_else(|| off_line(0, "it was not made"))
     }
 
-    /// The active space's block editor a file goes to: the one that holds it, else the focused one.
+    /// The active space's block editor a file goes to, of those no wider than the active tab: the one that holds it,
+    /// else the focused one, else any; else the focused one, which `unreachable` turns down.
     pub(super) fn block_target(&self, path: &Path) -> Option<PaneId> {
         let e = &self.files()?.editors;
         let layout = e.layout.as_ref()?;
+        let fits = |id: &PaneId| self.fits_tab(*id);
         let holds = |id: &PaneId| e.opened.get(id).is_some_and(|s| s.contains(path)) || e.shown.get(id).is_some_and(|p| p == path);
-        layout.pane_ids().into_iter().find(holds).or(Some(layout.focused()))
+        let ids = layout.pane_ids();
+        let focused = layout.focused();
+        ids.iter().copied().find(|id| fits(id) && holds(id)).or_else(|| Some(focused).filter(fits)).or_else(|| ids.iter().copied().find(fits)).or(Some(focused))
+    }
+
+    /// Whether block editor `id` reaches nothing a new pane of the active tab could not.
+    fn fits_tab(&self, id: PaneId) -> bool {
+        self.pane(id).is_none_or(|p| no_wider(&p.isolation, &self.block_isolation(self.active)))
     }
 
     /// Why block editor `id` cannot take a file now; None while it can, or is still starting and the file waits for it.
     pub(super) fn unreachable(&self, id: PaneId) -> Option<String> {
+        if !self.fits_tab(id) {
+            return Some(WIDER.into());
+        }
         let off = (!self.editors.on).then(|| self.off_reason());
         let word = self.pane(id).and_then(|p| editor_word(&p.argv)).unwrap_or("the editor").to_string();
         let e = &self.editors;
@@ -975,6 +1019,60 @@ mod tests {
             app.editors.lost.remove(&2);
             app.editor_send(2);
             assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, false, 1)], "the file waited for it");
+        });
+    }
+
+    #[test]
+    fn a_block_editor_wider_than_the_active_tab_takes_no_file_and_one_no_wider_does() {
+        use crate::policy::{Files, Isolation, Network};
+        let iso = |files: Files, network: Network| Isolation { files, network };
+        let wider = [
+            (iso(Files::Everything, Network::Open), iso(Files::Folder, Network::Open)),
+            (iso(Files::Everything, Network::Open), iso(Files::Everything, Network::None)),
+            (iso(Files::Folder, Network::Providers(vec!["pi".into()])), iso(Files::Folder, Network::Providers(vec!["pi/deepseek".into()]))),
+        ];
+        for (editor, tab) in wider {
+            with_app("wider", "vim", |app| {
+                let mut peer = fake_channel(app, Wire::Json);
+                app.pane_mut(2).unwrap().isolation = editor.clone();
+                app.spaces[0].tabs[0].isolation_new = Some(tab.clone());
+                app.select_text(Path::new("/d/a.txt"));
+                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "{editor:?} under {tab:?}: the preview, with why on top");
+                app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
+                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "an explicit open too");
+                assert_eq!((requests(&mut peer), app.next_id, app.editors.wanted.len()), (Vec::new(), 3, 0), "nothing sent, no pane opens on its own");
+            });
+        }
+        let fits = [
+            (iso(Files::Folder, Network::None), iso(Files::Folder, Network::None)),
+            (iso(Files::Folder, Network::None), iso(Files::Everything, Network::Open)),
+            (iso(Files::Folder, Network::Providers(vec!["pi".into()])), iso(Files::Everything, Network::Providers(vec!["claude".into(), "pi".into()]))),
+        ];
+        for (editor, tab) in fits {
+            with_app("fits", "vim", |app| {
+                let mut peer = fake_channel(app, Wire::Json);
+                app.pane_mut(2).unwrap().isolation = editor.clone();
+                app.spaces[0].isolation_new = Some(tab.clone());
+                app.select_text(Path::new("/d/a.txt"));
+                assert_eq!((shows(app), requests(&mut peer)), ((false, None), vec![call("/d/a.txt", 0, true, 1)]), "{editor:?} under {tab:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_file_goes_to_a_block_editor_no_wider_than_the_tab_before_the_focused_or_the_holding_one() {
+        with_app("wider-pick", "vim", |app| {
+            let null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+            let (pty, _out) = Pty::fake(3, null);
+            app.spaces[0].files.editors.add(Pane::new(3, Term::new(80, 24, 100), pty, "/private/tmp".into(), editor_argv(&user_shell(), "vim", None, "/y", true)));
+            app.spaces[0].files.editors.shown.insert(3, PathBuf::from("/d/a.txt"));
+            app.pane_mut(2).unwrap().isolation.files = crate::policy::Files::Folder;
+            assert_eq!(app.block_target(Path::new("/d/a.txt")), Some(3), "all open: the one that holds it");
+            app.spaces[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+            assert_eq!(app.block_target(Path::new("/d/a.txt")), Some(2), "neither the holding nor the focused one is too wide");
+            app.pane_mut(2).unwrap().isolation = Default::default();
+            assert_eq!(app.block_target(Path::new("/d/a.txt")), Some(3), "none fits: the focused one, which says why");
+            assert_eq!(app.unreachable(3).as_deref(), Some(WIDER));
         });
     }
 
@@ -1611,6 +1709,9 @@ mod tests {
             e.add(stray);
             e.layout.as_mut().unwrap().focus(2);
             e.opened.insert(2, [PathBuf::from("/x"), PathBuf::from("/y")].into());
+            e.shown.insert(2, PathBuf::from("/y"));
+            e.selected.insert(2, PathBuf::from("/y"));
+            e.shown.insert(3, PathBuf::from("/z"));
             let (ours, _editor) = UnixStream::pair().unwrap();
             old.editors.channels.insert(2, Channel::open(ours, Wire::Json, 5, 2, old.editors.tx.clone(), old.bell.clone()).unwrap());
             let panes = old.handover_panes().unwrap();
@@ -1640,6 +1741,8 @@ mod tests {
             assert_eq!(e.panes.keys().copied().collect::<Vec<_>>(), [2], "the editor came back, the shell did not");
             assert_eq!(e.layout.as_ref().map(|l| (l.pane_ids(), l.focused())), Some((vec![2], 2)));
             assert_eq!(e.opened.get(&2).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec![PathBuf::from("/x"), PathBuf::from("/y")]), "what it opened came along");
+            let one = HashMap::from([(2, PathBuf::from("/y"))]);
+            assert_eq!((&e.shown, &e.selected), (&one, &one), "what it shows and the selection's file, for no pane left behind");
             assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(5), "its channel and next id came with it");
             assert!(new.pane(1).is_some() && new.pane(3).is_none());
             assert!(new.all_panes().filter(|p| new.locate(p.id) == Some(Place::Files(0))).all(|p| started_editor(&p.argv)), "no shell in the block");

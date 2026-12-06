@@ -855,6 +855,8 @@ fn files_snapshot(f: &Files) -> crate::session::FilesSnapshot {
         focused: e.layout.as_ref().map_or(0, Layout::focused),
         panes: e.panes.values().map(pane_snapshot).collect(),
         opened: e.opened.iter().map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect(),
+        shown: e.shown.iter().map(|(id, p)| (*id, p.clone())).collect(),
+        selected: e.selected.iter().map(|(id, p)| (*id, p.clone())).collect(),
     }
 }
 

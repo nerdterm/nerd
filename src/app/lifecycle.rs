@@ -202,6 +202,8 @@ impl App {
             if !e.panes.is_empty() {
                 e.layout = Some(rebuilt_layout(ss.files.layout.as_ref(), &e.panes, ss.files.focused));
                 e.opened = ss.files.opened.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect();
+                e.shown = ss.files.shown.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, p)| (*id, p.clone())).collect();
+                e.selected = ss.files.selected.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, p)| (*id, p.clone())).collect();
                 crate::log::info(&format!("block editor carried over: {}", e.panes.len()));
             }
             let active_tab = ss.active_tab.min(tabs.len() - 1);
