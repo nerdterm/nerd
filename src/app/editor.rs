@@ -308,6 +308,23 @@ impl Editors {
         self.mtimes.retain(|p, _| live.contains(p));
     }
 
+    /// Editor `id`'s files as the time-of-change check last saw them, for the next build.
+    pub(super) fn looks(&self, id: PaneId) -> Vec<crate::session::Look> {
+        let hooked = |f: &PathBuf| self.hooked.get(f).map(|at| at.elapsed()).filter(|e| *e < HOOKED).map(|e| e.as_millis() as u64);
+        let seen = self.mtimes.get(&id).into_iter().flatten();
+        seen.map(|(f, s)| crate::session::Look { file: f.clone(), changed: s.changed, looked: s.looked, due: s.due.clone(), hooked_ms: hooked(f) }).collect()
+    }
+
+    /// What the build before saw of editor `id`'s files: a change it saw, and a hook's word on it, still count.
+    pub(super) fn adopt_looks(&mut self, id: PaneId, looks: &[crate::session::Look]) {
+        for l in looks {
+            if let Some(at) = l.hooked_ms.and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms))) {
+                self.hooked.insert(l.file.clone(), at);
+            }
+            self.mtimes.entry(id).or_default().insert(l.file.clone(), Seen { changed: l.changed, looked: l.looked, due: l.due.clone() });
+        }
+    }
+
     /// The pane's channel for the next build: a descriptor that survives exec, and the id its next request takes.
     pub(super) fn handover(&mut self, id: PaneId) -> std::io::Result<(Option<RawFd>, u32)> {
         match self.channels.get_mut(&id) {
@@ -819,7 +836,13 @@ impl App {
             if self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some())
                 && let Some(t) = self.tree_mut()
             {
-                t.reveal(&abs.canonicalize().unwrap_or(abs));
+                // Under the root as written, through a linked folder too, it keeps that row; else its real place.
+                let written = abs.components().fold(PathBuf::new(), |mut p, c| {
+                    if c == std::path::Component::ParentDir { p.pop(); } else { p.push(c) }
+                    p
+                });
+                let file = if written.starts_with(t.root()) { written } else { abs.canonicalize().unwrap_or(written) };
+                t.reveal(&file);
             }
             self.open_in_editor(path, line, false);
             return;
@@ -882,7 +905,12 @@ impl App {
         let seen = all.entry(id).or_default();
         seen.retain(|f, _| mtimes.iter().any(|(m, ..)| m == f));
         let mut said = None;
+        // One file the editor holds under two spellings comes back twice, under its one whole path.
+        let mut done = std::collections::HashSet::new();
         for (file, m, looked) in mtimes {
+            if !done.insert(file.clone()) {
+                continue;
+            }
             let Some(m) = m else {
                 seen.remove(&file);
                 continue;
@@ -2100,6 +2128,103 @@ mod tests {
             let three = SystemTime::now();
             assert_eq!(look(app, &file, three, None), None);
             assert_eq!(look(app, &file, three, None), codex, "a change no hook names, past the hook's time, is the working agent's");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_key_just_before_the_look_before_still_counts_as_the_person_s_save() {
+        with_app("d9-save", "vim", |app| {
+            let (dir, file) = held_file(app, "save");
+            work(app, 1, "codex", AgentState::Working);
+            let old = SystemTime::now() - Duration::from_secs(3600);
+            assert_eq!(look(app, &file, old, None), None);
+            app.pane_mut(2).unwrap().pty.write(b":w\r");
+            assert_eq!(look(app, &file, old, None), None, "the look comes a moment after the key, before the save reached the disk");
+            let saved = SystemTime::now();
+            assert_eq!((look(app, &file, saved, None), look(app, &file, saved, None)), (None, None), "the save that landed after that look is the person's");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn a_file_held_under_two_spellings_is_one_file_to_the_time_of_change_check() {
+        with_app("d9-twice", "vim", |app| {
+            let (dir, file) = held_file(app, "twice");
+            work(app, 1, "codex", AgentState::Working);
+            let twice = |app: &mut App, m: SystemTime| {
+                let now = SystemTime::now();
+                app.notice = None;
+                app.apply_foregrounds(vec![Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: vec![(file.clone(), Some(m), now), (file.clone(), Some(m), now)] }]);
+                app.notice.take()
+            };
+            assert_eq!(twice(app, SystemTime::now() - Duration::from_secs(3600)), None);
+            let changed = SystemTime::now();
+            assert_eq!(twice(app, changed), None, "the second spelling does not tell at once what the first saw");
+            assert_eq!(twice(app, changed), Some(BY_CODEX.to_string()), "told at the next look");
+            assert_eq!(twice(app, changed), None, "once");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// An App with shell pane 1 (agent `agent`, in the temp folder) and block editor 2 holding `src/x.rs` of a new folder.
+    fn with_held(tag: &str, agent: &str) -> (App, PathBuf, PathBuf, UnixStream, UnixStream) {
+        let mut app = App::new(Config::default());
+        let (shell, t1) = socket_pane(1, shell_argv());
+        let (ed, t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
+        let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None };
+        app.spaces.push(Space { name: None, cwd: "/private/tmp".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
+        app.spaces[0].files.editors.add(ed);
+        let (dir, file) = held_file(&mut app, tag);
+        app.pane_mut(1).unwrap().agent = Some(agent.into());
+        (app, dir, file, t1, t2)
+    }
+
+    /// `old`'s panes handed over to a new build, as an Update does.
+    fn updated(mut old: App) -> App {
+        let panes = old.handover_panes().unwrap();
+        let h = crate::session::Handover {
+            snapshot: serde_json::from_slice(&serde_json::to_vec(&old.snapshot()).unwrap()).unwrap(),
+            panes: serde_json::from_slice(&serde_json::to_vec(&panes).unwrap()).unwrap(),
+            broker_fd: -1,
+            broker_pid: 0,
+            broker_protocol: 0,
+            listener_fd: -1,
+            client: None,
+            caps: Default::default(),
+            clients: Vec::new(),
+            next_id: 3,
+            from: String::new(),
+            hooks_since: old.hooks_since(),
+        };
+        std::mem::forget(old);
+        let mut new = App::new(Config::default());
+        assert!(new.adopt(&h));
+        new
+    }
+
+    #[test]
+    fn a_change_seen_just_before_an_update_is_told_after_it_and_a_hook_s_word_still_counts() {
+        crate::session::tests::with_temp_state_dir("d9-update-looks", || {
+            let (mut old, dir, file, _t1, _t2) = with_held("update-looks", "codex");
+            work(&mut old, 1, "codex", AgentState::Working);
+            assert_eq!(look(&mut old, &file, SystemTime::now() - Duration::from_secs(3600), None), None);
+            let changed = SystemTime::now();
+            assert_eq!(look(&mut old, &file, changed, None), None, "seen in the last look before the Update");
+            let mut new = updated(old);
+            assert_eq!(look(&mut new, &file, changed, None), Some(BY_CODEX.to_string()), "told by the build after it");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let (mut old, dir, file, _t1, _t2) = with_held("update-hooked", "claude");
+            old.pane_mut(1).unwrap().cwd = dir.clone();
+            let now = crate::hook::now();
+            assert_eq!(look(&mut old, &file, SystemTime::now() - Duration::from_secs(3600), None), None);
+            let edit = format!("{now}\t-\tstart\tt1\tEdit\tsrc/x.rs\t\n{now}\t-\tok\tt1\tdone\n");
+            assert!(hook_said(&mut old, &edit, 1).is_some(), "the hook named the file before the Update");
+            let mut new = updated(old);
+            work(&mut new, 1, "codex", AgentState::Working);
+            let changed = SystemTime::now();
+            assert_eq!((look(&mut new, &file, changed, None), look(&mut new, &file, changed, None)), (None, None), "its change stays the hook's after it");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

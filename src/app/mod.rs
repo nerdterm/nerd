@@ -7082,6 +7082,14 @@ mod tests {
         until(&mut app, "the clicked file in the preview", |a| screen(a).contains("the clicked file"));
         let s = screen(&mut app);
         assert!(s.contains("/.hid/b.txt · 17B · text") && s.contains("Editing here is off") && !s.contains("the tree's own file"), "its path on top, the why-line, its text, not the tree's file:\n{s}");
+        let shared = dir.with_extension("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("x.md"), "a linked file\n").unwrap();
+        std::os::unix::fs::symlink(&shared, dir.join("docs")).unwrap();
+        ctrl_click(&mut app, &dir, "docs/x.md", 1);
+        assert_eq!(app.tree().map(|t| (t.root().to_path_buf(), t.selected_file().map(std::path::Path::to_path_buf))), Some((dir.clone(), Some(dir.join("docs/x.md")))), "a folder linked inside the tree keeps the file inside it");
+        until(&mut app, "the linked file in the preview", |a| screen(a).contains("a linked file"));
+        let _ = std::fs::remove_dir_all(&shared);
         ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
         assert_eq!(app.tree().map(|t| (t.root().to_path_buf(), t.selected_file().map(std::path::Path::to_path_buf))), Some((away.canonicalize().unwrap(), Some(away.canonicalize().unwrap().join("c.txt")))), "outside the tree, its folder becomes the root");
         until(&mut app, "the file outside the tree in the preview", |a| screen(a).contains("a file outside the tree"));

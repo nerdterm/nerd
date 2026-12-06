@@ -138,6 +138,23 @@ pub struct PaneHandover {
     /// The calls of its agent's hook whose file changes the build that handed it over already read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrote: Vec<String>,
+    /// A block editor's files as the time-of-change check last saw them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<Look>,
+}
+
+/// A file a block editor holds, as the time-of-change check last saw it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Look {
+    pub file: PathBuf,
+    pub changed: std::time::SystemTime,
+    pub looked: std::time::SystemTime,
+    /// The agent a change seen at that look is to be told of at the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Milliseconds since an agent's hook named the file, while that still leaves its changes to the hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooked_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1061,7 +1078,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new() };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new() };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),

@@ -416,6 +416,11 @@ impl Settings {
                     None => SettingsOutcome::None,
                 }
             }
+            // As a context menu's: the wheel walks the open list's highlight.
+            ScrollUp | ScrollDown if self.list.is_some() => {
+                use crossterm::event::KeyCode;
+                self.list_key(if ev.kind == ScrollUp { KeyCode::Up } else { KeyCode::Down }, cfg)
+            }
             // A list longer than its room scrolls three lines a notch; one that fits walks the selection.
             ScrollUp | ScrollDown if !self.scroll.hides() => {
                 self.list = None;
@@ -1510,6 +1515,21 @@ mod tests {
             assert!(changed_keys(&before, &cfg).is_empty(), "{what}: the clicked row kept its value, config.json is not written");
             assert_eq!(ROWS[s.selected].2, Item::Editor, "{what}: the selection stayed on Editor");
         }
+    }
+
+    #[test]
+    fn the_wheel_walks_the_open_list_and_leaves_the_window_as_it_was() {
+        let mut cfg = Config::default();
+        let mut s = at(Item::Editor, &cfg);
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        let (_, rows) = drawn(&s);
+        let wheel = |s: &mut Settings, cfg: &mut Config, kind| s.mouse(mouse(kind, 1, 1), Rect::new(0, 0, 80, 70), cfg, &rows);
+        assert_eq!(wheel(&mut s, &mut cfg, MouseEventKind::ScrollDown), SettingsOutcome::None);
+        assert_eq!(s.list.as_ref().map(|l| l.at), Some(1), "down a line, the list still open");
+        wheel(&mut s, &mut cfg, MouseEventKind::ScrollDown);
+        wheel(&mut s, &mut cfg, MouseEventKind::ScrollUp);
+        assert_eq!(s.list.as_ref().map(|l| l.at), Some(1));
+        assert_eq!((ROWS[s.selected].2, cfg.editor.as_str()), (Item::Editor, ""), "the selection stays and nothing is chosen");
     }
 
     #[test]

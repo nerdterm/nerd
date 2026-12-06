@@ -128,6 +128,7 @@ impl App {
                 channel,
                 channel_next,
                 wrote: p.activity.wrote.iter().map(|w| w.call.clone()).collect(),
+                looks: self.editors.looks(p.id),
             });
         }
         Ok(out)
@@ -161,6 +162,7 @@ impl App {
             self.editors.since = self.editors.since.min(h.hooks_since);
         }
         for ph in &h.panes {
+            self.editors.adopt_looks(ph.id, &ph.looks);
             if let Some(fd) = ph.channel {
                 self.adopt_channel(ph.id, fd, ph.channel_next);
             }

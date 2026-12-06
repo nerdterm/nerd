@@ -531,6 +531,40 @@ mod tests {
     }
 
     #[test]
+    fn reveal_selects_a_file_past_a_huge_folder_s_cut_in_it_or_below_it() {
+        let d = tmp("reveal-huge");
+        let big = d.join("big");
+        fs::create_dir_all(big.join("zz")).unwrap();
+        for i in 0..HUGE_ROWS + 50 {
+            fs::write(big.join(format!("f{i:04}.txt")), "x").unwrap();
+            fs::write(d.join(format!("g{i:04}.txt")), "x").unwrap();
+        }
+        fs::write(big.join("zz/deep.txt"), "x").unwrap();
+        for file in [big.join("f0240.txt"), big.join("zz/deep.txt"), d.join("g0240.txt")] {
+            let mut t = at(&d);
+            t.reveal(&file);
+            assert_eq!(t.selected_file(), Some(file.as_path()), "past the cut of 200 rows");
+        }
+        rm(&d);
+    }
+
+    #[test]
+    fn reveal_leaves_the_changes_view_and_a_filter_for_the_files_view() {
+        let d = tmp("reveal-view");
+        fs::create_dir(d.join("src")).unwrap();
+        fs::write(d.join("src/x.rs"), "x").unwrap();
+        fs::write(d.join("other.txt"), "x").unwrap();
+        let mut t = at(&d);
+        t.set_view(View::Changes);
+        t.reveal(&d.join("src/x.rs"));
+        assert_eq!((t.view(), t.selected_file()), (View::Files, Some(d.join("src/x.rs").as_path())), "from the changes view");
+        t.start_filter("other");
+        t.reveal(&d.join("src/x.rs"));
+        assert_eq!((t.view(), t.query(), t.selected_file()), (View::Files, "", Some(d.join("src/x.rs").as_path())), "from a filter");
+        rm(&d);
+    }
+
+    #[test]
     fn a_huge_dir_opens_by_hand_one_level_and_is_never_crawled() {
         let d = tmp("skip");
         fs::create_dir_all(d.join("target/debug")).unwrap();
