@@ -850,13 +850,14 @@ impl App {
             if self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some())
                 && let Some(t) = self.tree_mut()
             {
-                // Under the root as written, through a linked folder too, it keeps that row.
+                // Under the root as written, through a linked folder too, it keeps that row, if it names the same file.
                 let written = abs.components().fold(PathBuf::new(), |mut p, c| {
                     if c == std::path::Component::ParentDir { p.pop(); } else { p.push(c) }
                     p
                 });
                 let real = abs.canonicalize().unwrap_or_else(|_| written.clone());
-                match [&written, &real].into_iter().find(|f| f.starts_with(t.root())) {
+                let same = written.canonicalize().is_ok_and(|w| w == real);
+                match [&written, &real].into_iter().filter(|f| same || *f == &real).find(|f| f.starts_with(t.root())) {
                     Some(file) => t.reveal(file),
                     None => aside = Some(real.clone()),
                 }

@@ -1213,7 +1213,7 @@ impl App {
             }
             // Over the preview, the menu is for what it shows: the file Ctrl+click set aside, else the selection's folder.
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y)
-                .or_else(|| tree.aside().map(|p| (p.to_path_buf(), false)))
+                .or_else(|| tree.aside().filter(|_| self.view.preview_rect.is_some_and(|r| inside(r, x, y))).map(|p| (p.to_path_buf(), false)))
                 .unwrap_or_else(|| (tree.selected_dir(), true));
             self.focus = Focus::Tree;
             self.overlay = self.tree_menu(path, is_dir, at);

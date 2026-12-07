@@ -207,8 +207,8 @@ pub struct Tree {
     expanded: HashSet<PathBuf>,
     /// Folders past `HUGE_ROWS` the user asked to see whole.
     shown_all: HashSet<PathBuf>,
-    /// A file outside the rows, and its size, that the preview shows in place of the selection's until the app clears it.
-    aside: Option<(PathBuf, u64)>,
+    /// A file outside the rows that the preview shows in place of the selection's, while the selection stays put.
+    aside: Option<Aside>,
     /// What an empty root says about itself, read when the rows were.
     empty: String,
     selected: usize,
@@ -270,6 +270,13 @@ pub struct Wanted {
     pub path: PathBuf,
     pub diff: bool,
     reloads: u64,
+}
+
+/// A file Ctrl+click set aside for the preview: its size, and the selection it came over, whose change ends it.
+struct Aside {
+    path: PathBuf,
+    size: u64,
+    over: Option<Wanted>,
 }
 
 /// What the last frame drew where and still owes the terminal: the draw writes it, keys and mouse read it.

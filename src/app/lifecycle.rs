@@ -967,6 +967,10 @@ impl App {
     pub(super) fn ask_view(&mut self, w: crate::tree::Wanted) {
         let Some(ext) = crate::previews::extension(&w.path) else { return };
         let Some(by) = crate::plugins::preview_owner(&ext, self.builtins, &crate::agents::all()) else { return };
+        // A plugin hears of the selected file only (docs/plugins.md), never of one Ctrl+click set aside.
+        if by.0 && self.tree().and_then(crate::tree::Tree::aside) == Some(w.path.as_path()) {
+            return;
+        }
         self.preview_req += 1;
         let req = self.preview_req;
         let (cols, rows) = self.view.tree.preview_size();

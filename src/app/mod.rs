@@ -7138,6 +7138,126 @@ mod tests {
         let _ = std::fs::remove_dir_all(&away);
     }
 
+    /// A block whose only editor is wider than the tab, its tree on `a.txt`, and a folder beside the tree's holding `c.txt`
+    /// (101 lines, "a file outside the tree" first), Ctrl+clicked so the preview shows it set aside.
+    fn aside_shown(tag: &str) -> (App, PathBuf, PathBuf, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+        let (mut app, dir, w, e) = block_with_an_editor(tag);
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "the second file\n").unwrap();
+        let away = dir.with_extension("away");
+        std::fs::create_dir_all(&away).unwrap();
+        let body: String = std::iter::once("a file outside the tree\n".to_string()).chain((2..=101).map(|i| format!("line {i}\n"))).collect();
+        std::fs::write(away.join("c.txt"), body).unwrap();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        until(&mut app, "the file set aside in the preview", |a| screen(a).contains("a file outside the tree"));
+        (app, dir, away.canonicalize().unwrap(), w, e)
+    }
+
+    #[test]
+    fn a_file_set_aside_gives_way_to_a_search_result_and_to_show_changes() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-moves");
+        let hit = crate::find::Outcome::Act(crate::find::Target::File(dir.join("b.txt")), "b.txt".into());
+        app.overlay = app.find_outcome(crate::find::Find::new(), hit);
+        until(&mut app, "the search result in the preview", |a| screen(a).contains("the second file"));
+        assert!(app.tree().unwrap().aside().is_none(), "Search's File result selected b.txt: the preview follows it");
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        until(&mut app, "the file set aside again", |a| screen(a).contains("a file outside the tree"));
+        app.run_action(Action::TreeView, &MenuCtx::Tree(dir.join("a.txt")));
+        assert_eq!(app.tree().map(|t| (t.view(), t.aside().is_none())), Some((crate::tree::View::Changes, true)), "Show changes moves the tree: the preview follows it");
+        until(&mut app, "the file set aside gone", |a| !screen(a).contains("a file outside the tree"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn a_file_set_aside_scrolls_and_its_menu_is_only_over_the_preview() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-scroll");
+        assert!(screen(&mut app).contains("line 1 of 102"));
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_preview();
+        press(&mut app, KeyCode::Down);
+        assert!(screen(&mut app).contains("line 2 of 102"), "Down moves it a line");
+        press(&mut app, KeyCode::PageDown);
+        let s = screen(&mut app);
+        assert!(!s.contains("line 2 of 102") && s.contains(" of 102"), "Page Down moves it a page:\n{s}");
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        let before = screen(&mut app);
+        app.mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::ScrollDown, column: p.x + 2, row: p.y + 3, modifiers: KeyModifiers::NONE }, app.screen);
+        let after = screen(&mut app);
+        let foot = |s: &str| s.lines().find(|l| l.contains(" of 102")).map(str::to_string);
+        assert_ne!(foot(&before), foot(&after), "the wheel moves it");
+        let rows_at = app.view.tree_rect.expect("the tree is drawn");
+        app.open_context_menu(rows_at.x + 2, rows_at.bottom() - 1);
+        let Overlay::Menu(_, MenuCtx::Tree(p_for)) = std::mem::replace(&mut app.overlay, Overlay::None) else { panic!("a menu") };
+        assert_ne!(p_for, away.join("c.txt"), "below the rows the menu is the folder's, not the file set aside");
+        assert_eq!(app.tree().unwrap().aside(), Some(away.join("c.txt").as_path()), "and the preview keeps it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn control_click_through_a_linked_folder_and_back_up_takes_the_file_it_really_names() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("aside-dotdot");
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        let shared = dir.with_extension("shared");
+        std::fs::create_dir_all(shared.join("inner")).unwrap();
+        std::fs::write(shared.join("a.txt"), "the shared file\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("inner"), dir.join("docs")).unwrap();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().reload();
+        app.tree_mut().unwrap().select_path(&dir.join("docs"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "docs/../a.txt", 1);
+        until(&mut app, "the file docs/.. really names", |a| screen(a).contains("the shared file"));
+        assert_eq!(app.tree().map(|t| (t.selection().map(|w| w.path), t.aside().map(std::path::Path::to_path_buf))), Some((Some(dir.join("docs")), Some(shared.canonicalize().unwrap().join("a.txt")))), "not the tree's a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&shared);
+    }
+
+    #[test]
+    fn a_file_set_aside_gets_its_built_in_view_but_no_plugin_hears_of_it_nor_lists_items_for_it() {
+        crate::session::tests::with_temp_state_dir("aside-plugins", || {
+            let pdir = crate::paths::state_root().join("plugins/viewer");
+            std::fs::create_dir_all(&pdir).unwrap();
+            let m = serde_json::json!({
+                "name": "viewer", "title": "V", "exec": { "command": "sh", "args": ["x.sh"] },
+                "events": ["preview_request", "command"], "previews": [{ "extensions": ["xyz"] }],
+                "commands": [{ "id": "f", "title": "File thing", "where": "file" }]
+            });
+            std::fs::write(pdir.join("plugin.json"), m.to_string()).unwrap();
+            crate::agents::reload();
+            let (mut app, dir) = tree_on("aside-plugins", &[("a.txt", "x")]);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            let away = dir.with_extension("away");
+            std::fs::create_dir_all(&away).unwrap();
+            std::fs::write(away.join("o.xyz"), "plain xyz").unwrap();
+            std::fs::write(away.join("o.md"), "# a heading\n").unwrap();
+            app.builtins = true;
+            app.toggle_tree();
+            app.tree_mut().unwrap().reload();
+            app.tree_mut().unwrap().select_path(&dir.join("sub"));
+            screen(&mut app);
+            let asked = |app: &mut App, file: &std::path::Path| {
+                app.tree_mut().unwrap().set_aside(Some(file.to_path_buf()));
+                screen(app);
+                app.files().and_then(|f| f.asked.as_ref()).map(|a| a.by.clone())
+            };
+            assert_eq!(asked(&mut app, &away.join("o.xyz")), None, "no preview_request for a file set aside");
+            assert_eq!(asked(&mut app, &away.join("o.md")), Some((false, "previews".to_string())), "its built-in view still shows");
+            let things = |o: Overlay| rows(o).into_iter().filter(|l| l.ends_with("thing")).collect::<Vec<_>>();
+            assert_eq!(things(app.tree_menu(away.join("o.md"), false, (1, 1))), Vec::<String>::new(), "no plugin items for the file set aside");
+            assert_eq!(things(app.tree_menu(dir.join("a.txt"), false, (1, 1))), ["File thing"], "a row of the tree keeps them");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&away);
+            crate::agents::reload();
+        });
+    }
+
     #[test]
     fn control_click_in_a_tab_set_to_another_account_with_no_editor_leaves_the_closed_block_closed_and_says_why() {
         let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-account");
