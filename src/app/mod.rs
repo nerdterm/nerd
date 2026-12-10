@@ -7151,6 +7151,7 @@ mod tests {
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
         app.focus = Focus::Panes;
         ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        assert_eq!((app.focus, app.tree().map(crate::tree::Tree::in_preview)), (Focus::Tree, Some(true)), "the Ctrl+click gave the keys to the preview");
         until(&mut app, "the file set aside in the preview", |a| screen(a).contains("a file outside the tree"));
         (app, dir, away.canonicalize().unwrap(), w, e)
     }
@@ -7199,6 +7200,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&away);
     }
 
+    /// Where `name` is drawn in the tree's rows.
+    fn row_of(app: &mut App, name: &str) -> (u16, u16) {
+        let s = screen(app);
+        let r = app.view.tree_rect.expect("the tree is drawn");
+        let y = (r.y..r.bottom()).find(|&y| s.lines().nth(y as usize).is_some_and(|l| l.chars().skip(r.x as usize).take(r.width as usize).collect::<String>().contains(name))).expect("the row");
+        (r.x + 4, y)
+    }
+
+    #[test]
+    fn a_file_set_aside_ends_when_the_keys_go_to_the_rows_and_never_comes_back() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-ends");
+        let outside = format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy());
+        let shows_the_tree_s = |a: &mut App| {
+            let s = screen(a);
+            s.contains("the tree's own file") && !s.contains("a file outside the tree")
+        };
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the tree's file after Tab and Tab back", shows_the_tree_s);
+        assert!(app.tree().unwrap().in_preview());
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside again", |a| screen(a).contains("a file outside the tree"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the tree's file after Enter on it", shows_the_tree_s);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside once more", |a| screen(a).contains("a file outside the tree"));
+        let row = row_of(&mut app, "a.txt");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row);
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), row);
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        until(&mut app, "the tree's file after a click on its row and one in the preview", shows_the_tree_s);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
     #[test]
     fn control_click_on_path_and_line_scrolls_the_preview_to_that_line_inside_the_tree_or_outside_it() {
         let (mut app, dir, away, _w, _e) = aside_shown("aside-line");
@@ -7212,6 +7254,12 @@ mod tests {
         ctrl_click(&mut app, &dir, "./long.txt:70", 1);
         assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join("long.txt").as_path()));
         until(&mut app, "the tree's file at its line", |a| { let s = screen(a); s.contains("row 70") && !s.contains("line 1 of 101") });
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_rows();
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join("long.txt").as_path()));
+        until(&mut app, "the tree's file from its top once the selection left it", |a| screen(a).contains("line 1 of 101"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&away);
     }

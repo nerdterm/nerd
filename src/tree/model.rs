@@ -175,6 +175,12 @@ impl Tree {
         });
     }
 
+    /// The person moved the selection: what a Ctrl+click showed in its place, and the line it named, are over.
+    pub fn left(&mut self) {
+        self.aside = None;
+        self.goto = None;
+    }
+
     /// The selected row's file: None on a folder, on `../` and on a row standing for more.
     pub fn selected_file(&self) -> Option<&Path> {
         self.rows.get(self.selected).filter(|r| !r.is_dir && !r.up && r.more == 0).map(|r| r.path.as_path())
@@ -270,7 +276,14 @@ impl Tree {
     /// Before a frame: scrolls to keep the selection in the last frame's room, which the draw cannot write.
     pub fn follow(&mut self, v: &TreeView) {
         if !self.preview_on {
-            self.focus = Focus::Tree;
+            self.show_rows();
+        }
+        // Whatever moved the selection or the keys, an aside or a line it no longer stands for is gone for good.
+        if self.live_aside().is_none() {
+            self.aside = None;
+        }
+        if self.goto.as_ref().is_some_and(|(w, _)| Some(w) != self.selection().as_ref()) {
+            self.goto = None;
         }
         if !self.rows.is_empty() {
             self.top = view::follow_top(self.top, self.selected, self.rows.len(), v.list_h);

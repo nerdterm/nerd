@@ -562,6 +562,28 @@ mod tests {
     }
 
     #[test]
+    fn the_next_frame_drops_a_file_set_aside_or_a_line_that_no_longer_stands() {
+        let d = tmp("aside-frame");
+        fs::write(d.join("a.txt"), "x").unwrap();
+        fs::write(d.join("b.txt"), "x").unwrap();
+        let mut t = at(&d);
+        t.preview_on = true;
+        t.t.set_aside(Some(d.join("elsewhere.txt")), None);
+        t.focus = Focus::Tree;
+        t.t.follow(&t.v);
+        t.focus = Focus::Preview;
+        assert_eq!(t.aside(), None, "keys that left the preview by any way end it");
+        t.reveal(&d.join("a.txt"), Some(3));
+        assert_eq!(t.target().and_then(|w| w.1), Some(3));
+        let at_a = t.selected;
+        t.selected = at_a + 1;
+        t.t.follow(&t.v);
+        t.selected = at_a;
+        assert_eq!(t.target().and_then(|w| w.1), None, "the line ends once the selection left its file");
+        rm(&d);
+    }
+
+    #[test]
     fn reveal_leaves_the_changes_view_and_a_filter_for_the_files_view() {
         let d = tmp("reveal-view");
         fs::create_dir(d.join("src")).unwrap();

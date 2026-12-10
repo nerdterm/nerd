@@ -119,9 +119,9 @@ pub const PREVIEW: &[Key] = &[
     Key { code: Char('w'), alt: false, label: "w", word: "wrap", what: "wrap long lines, again to scroll them sideways", group: Group::Do,
           act: |_, _, _| Outcome::Wrap },
     Key { code: Tab, alt: false, label: "Tab", word: "tree", what: "back to the tree", group: Group::Go,
-          act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
+          act: |t, _, _| { t.show_rows(); Outcome::None } },
     Key { code: BackTab, alt: false, label: "", word: "tree", what: "back to the tree", group: Group::Go,
-          act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
+          act: |t, _, _| { t.show_rows(); Outcome::None } },
     Key { code: Esc, alt: false, label: "esc", word: "shell", what: "hand the keys back to the pane, or to the editor under the preview", group: Group::Go,
           act: |_, _, _| Outcome::Close },
     Key { code: Char('z'), alt: false, label: "z", word: "full screen", what: "the whole screen, again to leave", group: Group::Do,
@@ -153,8 +153,10 @@ impl Tree {
         }
     }
 
+    /// The keys go to the rows; a file set aside ends with that, since keys there act on the selection.
     pub fn show_rows(&mut self) {
         self.focus = Focus::Tree;
+        self.aside = None;
     }
 }
 
@@ -171,7 +173,7 @@ impl Tree {
         let at = (x, y).into();
         if let Some(&(_, k)) = v.hits.iter().find(|(r, _)| r.contains(at)) {
             self.selected = k;
-            self.focus = Focus::Tree;
+            self.show_rows();
         }
     }
 
@@ -296,7 +298,7 @@ impl Tree {
                     return Outcome::Unfold;
                 }
                 if let Some(&(_, k)) = v.hits.iter().find(|(r, _)| r.contains(at)) {
-                    self.focus = Focus::Tree;
+                    self.show_rows();
                     self.selected = k;
                     // Double click on a file opens it; a directory toggles on every click.
                     let again = self

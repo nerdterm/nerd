@@ -407,9 +407,9 @@ impl App {
         if self.tree().and_then(tree_at) == before {
             return;
         }
-        // A file Ctrl+click showed from outside the tree gives the preview back to the selection.
+        // A file Ctrl+click showed from outside the tree, or the line it named, gives way to the selection.
         if let Some(t) = self.tree_mut() {
-            t.set_aside(None, None);
+            t.left();
         }
         if opens {
             self.selection_moved();

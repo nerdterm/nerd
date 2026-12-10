@@ -1306,7 +1306,7 @@ impl App {
                 Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
             ]
         } else {
-            // Greyed while the block's editor cannot take the file set aside: opening it would only cover it with the selection.
+            // Greyed while the block's editor cannot take it: opening would do nothing.
             let refused = aside && self.block_target(&path).is_some_and(|id| self.unreachable(id).is_some());
             let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(fk(Char('e'), true)).enabled(!refused)];
             if self.files().is_some_and(|f| f.editors.layout.is_some()) {
