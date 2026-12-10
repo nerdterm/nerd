@@ -7237,6 +7237,16 @@ mod tests {
         mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
         mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
         until(&mut app, "the tree's file after a click on its row and one in the preview", shows_the_tree_s);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside for the right click", |a| screen(a).contains("a file outside the tree"));
+        // No frame between the acts, so the frame's backstop cannot stand in for the right click's own.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right), row);
+        app.overlay = Overlay::None;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        assert!(app.tree().unwrap().aside().is_none(), "a right click on the selected row ends the file set aside");
+        until(&mut app, "the tree's file after a right click on its row and a click in the preview", shows_the_tree_s);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&away);
     }
