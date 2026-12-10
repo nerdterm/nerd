@@ -209,6 +209,8 @@ pub struct Tree {
     shown_all: HashSet<PathBuf>,
     /// A file outside the rows that the preview shows in place of the selection's, while the selection stays put.
     aside: Option<Aside>,
+    /// The line a Ctrl+click named for the selection it revealed, while that selection stands.
+    goto: Option<(Wanted, u32)>,
     /// What an empty root says about itself, read when the rows were.
     empty: String,
     selected: usize,
@@ -276,6 +278,8 @@ pub struct Wanted {
 struct Aside {
     path: PathBuf,
     size: u64,
+    /// The line it was Ctrl+clicked at.
+    line: Option<u32>,
     over: Option<Wanted>,
 }
 
@@ -551,7 +555,7 @@ mod tests {
         fs::write(big.join("zz/deep.txt"), "x").unwrap();
         for file in [big.join("f0240.txt"), big.join("zz/deep.txt"), d.join("g0240.txt")] {
             let mut t = at(&d);
-            t.reveal(&file);
+            t.reveal(&file, None);
             assert_eq!(t.selected_file(), Some(file.as_path()), "past the cut of 200 rows");
         }
         rm(&d);
@@ -565,10 +569,10 @@ mod tests {
         fs::write(d.join("other.txt"), "x").unwrap();
         let mut t = at(&d);
         t.set_view(View::Changes);
-        t.reveal(&d.join("src/x.rs"));
+        t.reveal(&d.join("src/x.rs"), None);
         assert_eq!((t.view(), t.selected_file()), (View::Files, Some(d.join("src/x.rs").as_path())), "from the changes view");
         t.start_filter("other");
-        t.reveal(&d.join("src/x.rs"));
+        t.reveal(&d.join("src/x.rs"), None);
         assert_eq!((t.view(), t.query(), t.selected_file()), (View::Files, "", Some(d.join("src/x.rs").as_path())), "from a filter");
         rm(&d);
     }

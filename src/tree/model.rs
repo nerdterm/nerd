@@ -19,6 +19,7 @@ impl Tree {
             expanded: HashSet::new(),
             shown_all: HashSet::new(),
             aside: None,
+            goto: None,
             empty: String::new(),
             selected: 0,
             top: 0,
@@ -135,10 +136,10 @@ impl Tree {
         }
     }
 
-    /// The file set aside while the selection, the view and the rows are as they were when it was set: any move of
-    /// theirs, by whatever caller, gives the preview back to the selection.
+    /// The file set aside while the selection, the view and the rows are as they were when it was set and the keys are
+    /// still on the preview: any move of theirs, by whatever caller, gives the preview back to the selection.
     fn live_aside(&self) -> Option<&super::Aside> {
-        self.aside.as_ref().filter(|a| a.over == self.selection())
+        self.aside.as_ref().filter(|a| a.over == self.selection() && self.focus == Focus::Preview)
     }
 
     /// The selected row, as the preview would show it.
@@ -152,17 +153,25 @@ impl Tree {
         self.live_aside().map(|a| a.path.as_path())
     }
 
-    /// Its size, for the preview's header.
-    pub(super) fn aside_size(&self) -> Option<(&Path, u64)> {
-        self.live_aside().map(|a| (a.path.as_path(), a.size))
+    /// The file the preview shows, the line it goes to and its size: the file set aside, else the selected row, whose
+    /// line is a search hit's or the one a Ctrl+click named.
+    pub(super) fn target(&self) -> Option<(PathBuf, Option<u32>, u64)> {
+        if let Some(a) = self.live_aside() {
+            return Some((a.path.clone(), a.line, a.size));
+        }
+        let r = self.rows.get(self.selected)?;
+        let named = self.goto.as_ref().filter(|(w, _)| Some(w) == self.selection().as_ref()).map(|(_, l)| *l);
+        Some((r.path.clone(), r.line.or(named), r.size))
     }
 
-    /// The preview shows `file`, which the rows do not hold, in place of the selection until that moves; None gives it back.
-    pub fn set_aside(&mut self, file: Option<PathBuf>) {
+    /// The preview shows `file`, which the rows do not hold, at `line`, in place of the selection until that moves, with
+    /// the keys on it; None gives it back.
+    pub fn set_aside(&mut self, file: Option<PathBuf>, line: Option<u32>) {
         let over = self.selection();
         self.aside = file.map(|path| {
             let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-            super::Aside { path, size, over }
+            self.focus = Focus::Preview;
+            super::Aside { path, size, line, over }
         });
     }
 
@@ -203,7 +212,7 @@ impl Tree {
         v.psel = None;
         let mut p = p;
         p.view = self.image_view;
-        if !aside && let Some(l) = self.rows.get(self.selected).and_then(|r| r.line) {
+        if let Some(l) = self.target().and_then(|t| t.1) {
             p.goto(l);
         }
         self.preview = Some(p);
@@ -266,10 +275,7 @@ impl Tree {
         if !self.rows.is_empty() {
             self.top = view::follow_top(self.top, self.selected, self.rows.len(), v.list_h);
         }
-        let row = match self.live_aside() {
-            Some(a) => Some((a.path.clone(), None)),
-            None => self.rows.get(self.selected).map(|r| (r.path.clone(), r.line)),
-        };
+        let row = self.target().map(|(path, line, _)| (path, line));
         let Some(p) = self.preview.as_mut() else { return };
         let content = view::preview_content(v.prev_area);
         // A search hit steers to its own line; two hits in the same file differ
@@ -340,8 +346,8 @@ impl Tree {
     }
 
     /// Selects `file`, a whole path under the root, in the files view: a filter is left, and a hidden file or folder on
-    /// the way, or one past a folder's cut, is listed.
-    pub fn reveal(&mut self, file: &Path) {
+    /// the way, or one past a folder's cut, is listed; the preview goes to `line`.
+    pub fn reveal(&mut self, file: &Path, line: Option<u32>) {
         self.set_view(View::Files);
         if self.mode != Mode::Tree {
             self.leave_query();
@@ -350,6 +356,7 @@ impl Tree {
         self.on_path.extend(file.ancestors().take_while(|d| *d != root && d.starts_with(&root)).map(Path::to_path_buf));
         self.shown_all.extend(file.ancestors().skip(1).take_while(|d| d.starts_with(&root)).map(Path::to_path_buf));
         self.select_path(file);
+        self.goto = line.zip(self.selection()).map(|(l, w)| (w, l));
     }
 
     pub fn svg_source(&self) -> bool {

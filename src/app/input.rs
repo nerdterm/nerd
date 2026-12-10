@@ -1206,11 +1206,7 @@ impl App {
         let on_tree = self.on_block_frame(x, y) || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
         if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
             // The row is selected for its menu, and nothing opens.
-            let before = super::editor::tree_at(tree);
             tree.select_at(&self.view.tree, x, y);
-            if super::editor::tree_at(tree) != before {
-                tree.set_aside(None);
-            }
             // Over the preview, the menu is for what it shows: the file Ctrl+click set aside, else the selection's folder.
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y)
                 .or_else(|| tree.aside().filter(|_| self.view.preview_rect.is_some_and(|r| inside(r, x, y))).map(|p| (p.to_path_buf(), false)))

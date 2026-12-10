@@ -7105,14 +7105,19 @@ mod tests {
         let Overlay::Menu(_, MenuCtx::Tree(for_file)) = &menu else { panic!("a menu over the preview") };
         assert_eq!(for_file, &c, "the menu is for the file the preview shows");
         let items = rows(menu);
-        for want in ["Back to editor", "Open in editor", "Open in new editor pane", "Open in its app", "Insert path into pane", "Copy path"] {
-            assert!(items.iter().any(|i| i == want), "{want} in {items:?}");
+        for want in ["Back to editor [esc]", "~Open in editor", "Open in new editor pane", "Open in its app", "Insert path into pane", "Copy path"] {
+            assert!(items.iter().any(|i| i == want), "{want} in {items:?}: Open in editor greyed while the editor cannot take it");
         }
         assert!(!items.iter().any(|i| i.starts_with("Rename") || i.starts_with("Delete")), "nothing that changes a row of the tree: {items:?}");
         app.run_action(Action::TreeCopy, &MenuCtx::Tree(c.clone()));
         assert_eq!(app.toast, Some(format!("copied: {}", c.display())), "Copy path copies the file shown, not the selection");
         assert_eq!(kept(&app), tree_before, "the menu moved nothing in the tree");
-        app.focus = Focus::Tree;
+        assert_eq!((app.focus, app.tree().map(crate::tree::Tree::in_preview)), (Focus::Tree, Some(true)), "the keys are on the preview");
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((kept(&app), vim_calls(&mut vim), app.tree().unwrap().aside() == Some(c.as_path())), (tree_before.clone(), Vec::new(), true), "no key acts on the tree's selected row");
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the selection back after Tab to the rows", |a| !screen(a).contains("a file outside the tree"));
         press(&mut app, KeyCode::Down);
         until(&mut app, "the tree's file after a move", |a| screen(a).contains("the tree's own file"));
         ctrl_click(&mut app, &dir, &outside, 1);
@@ -7120,12 +7125,6 @@ mod tests {
         let rows = app.view.tree_rect.expect("the tree is drawn");
         app.mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::ScrollUp, column: rows.x + 2, row: rows.y + 2, modifiers: KeyModifiers::NONE }, app.screen);
         until(&mut app, "the tree's file after the wheel moved the selection", |a| !screen(a).contains("a file outside the tree"));
-        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
-        ctrl_click(&mut app, &dir, &outside, 1);
-        until(&mut app, "the file outside the tree once more", |a| screen(a).contains("a file outside the tree"));
-        app.focus = Focus::Tree;
-        press(&mut app, KeyCode::Enter);
-        until(&mut app, "the tree's file Enter opened", |a| screen(a).contains("the tree's own file"));
         ctrl_click(&mut app, &dir, &outside, 1);
         app.back_to_editor();
         assert_eq!(app.tree().map(|t| t.wanted() == t.selection()), Some(true), "Back to editor gives the preview back to the selection");
@@ -7201,6 +7200,23 @@ mod tests {
     }
 
     #[test]
+    fn control_click_on_path_and_line_scrolls_the_preview_to_that_line_inside_the_tree_or_outside_it() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-line");
+        let rows: String = (1..=100).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(dir.join("long.txt"), rows).unwrap();
+        app.tree_mut().unwrap().reload();
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt:60", away.file_name().unwrap().to_string_lossy()), 1);
+        until(&mut app, "the file set aside at its line", |a| { let s = screen(a); s.contains("line 60") && !s.contains("line 1 of 102") });
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./long.txt:70", 1);
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join("long.txt").as_path()));
+        until(&mut app, "the tree's file at its line", |a| { let s = screen(a); s.contains("row 70") && !s.contains("line 1 of 101") });
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
     fn control_click_through_a_linked_folder_and_back_up_takes_the_file_it_really_names() {
         let (mut app, dir, _w, _e) = block_with_an_editor("aside-dotdot");
         std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
@@ -7243,7 +7259,7 @@ mod tests {
             app.tree_mut().unwrap().select_path(&dir.join("sub"));
             screen(&mut app);
             let asked = |app: &mut App, file: &std::path::Path| {
-                app.tree_mut().unwrap().set_aside(Some(file.to_path_buf()));
+                app.tree_mut().unwrap().set_aside(Some(file.to_path_buf()), None);
                 screen(app);
                 app.files().and_then(|f| f.asked.as_ref()).map(|a| a.by.clone())
             };

@@ -409,7 +409,7 @@ impl App {
         }
         // A file Ctrl+click showed from outside the tree gives the preview back to the selection.
         if let Some(t) = self.tree_mut() {
-            t.set_aside(None);
+            t.set_aside(None, None);
         }
         if opens {
             self.selection_moved();
@@ -518,9 +518,6 @@ impl App {
             f.over = true;
             f.unreachable = why;
         }
-        if let Some(t) = self.tree_mut() {
-            t.set_aside(None);
-        }
         self.dirty = true;
     }
 
@@ -529,9 +526,6 @@ impl App {
         if let Some(f) = self.files_mut() {
             f.over = false;
             f.unreachable = None;
-        }
-        if let Some(t) = self.tree_mut() {
-            t.set_aside(None);
         }
     }
 
@@ -858,7 +852,7 @@ impl App {
                 let real = abs.canonicalize().unwrap_or_else(|_| written.clone());
                 let same = written.canonicalize().is_ok_and(|w| w == real);
                 match [&written, &real].into_iter().filter(|f| same || *f == &real).find(|f| f.starts_with(t.root())) {
-                    Some(file) => t.reveal(file),
+                    Some(file) => t.reveal(file, line),
                     None => aside = Some(real.clone()),
                 }
             }
@@ -866,7 +860,9 @@ impl App {
             if let Some(file) = aside
                 && let Some(t) = self.tree_mut()
             {
-                t.set_aside(Some(file));
+                t.set_aside(Some(file), line);
+                // The keys go with it, so none acts on the tree's selected row while the preview shows another file.
+                self.focus = Focus::Tree;
             }
             return;
         }
