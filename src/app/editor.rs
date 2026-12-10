@@ -1517,13 +1517,13 @@ mod tests {
         }
     }
 
-    /// A real editor on a terminal of its own, its output drained; keys go in through `keys`.
+    /// A real editor on a terminal of its own, its output read into `output`; keys go in through `keys`.
     struct Ed {
         keys: Box<dyn Write + Send>,
         pid: i32,
         master: Box<dyn portable_pty::MasterPty + Send>,
         child: Box<dyn portable_pty::Child + Send + Sync>,
-        _out: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+        output: Option<Receiver<Vec<u8>>>,
         /// The other end of the tab's shell pane beside a block editor.
         _tab: Option<UnixStream>,
     }
@@ -1568,12 +1568,15 @@ mod tests {
         leaves.1.push(pid);
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
+        let (tx, output) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut b = [0u8; 4096];
-            while let Ok(1..) = reader.read(&mut b) {}
+            while let Ok(n @ 1..) = reader.read(&mut b) {
+                let _ = tx.send(b[..n].to_vec());
+            }
         });
         let keys = pair.master.take_writer().unwrap();
-        Ed { keys, pid, master: pair.master, child, _out: None, _tab: None }
+        Ed { keys, pid, master: pair.master, child, output: Some(output), _tab: None }
     }
 
     /// Pane 2 of `app`, in the file block of a space whose tab holds a shell: `name` started as nerd starts it, on `file` in `dir`.
@@ -1586,7 +1589,9 @@ mod tests {
         let master = unsafe { std::fs::File::from_raw_fd(nix::libc::dup(ed.master.as_raw_fd().unwrap())) };
         let (mut pty, out) = Pty::fake(2, master);
         pty.child_pid = Some(ed.pid as u32);
-        ed._out = Some(out);
+        // The editor's output reaches its pane as nerd's reader brings it, so a pump answers what the editor asks.
+        let output = ed.output.take().unwrap();
+        std::thread::spawn(move || output.iter().try_for_each(|b| out.send(b)));
         let pane = Pane::new(2, Term::new(120, 30, 100), pty, dir.to_path_buf(), argv);
         let (shell, peer) = socket_pane(1, shell_argv());
         ed._tab = Some(peer);
@@ -1988,6 +1993,35 @@ mod tests {
     #[test]
     fn a_real_nvim_keeps_its_channel_across_an_update() {
         across_an_update("nvim");
+    }
+
+    /// A real nvim started as a block editor asks its terminal for the ground and a status report as it starts, and
+    /// says E1568 when the report is not back within 100 ms: nerd's pump answers both, so it starts without it.
+    #[test]
+    fn a_real_nvim_block_editor_hears_its_terminal_answer_as_it_starts() {
+        let Some(exe) = program("nvim") else { return };
+        crate::session::tests::with_temp_state_dir("editor-dsr", || {
+            let dir = short_dir();
+            let mut leaves = Leaves(dir.clone(), Vec::new());
+            std::fs::write(dir.join("notes.txt"), "the notes\n").unwrap();
+            let mut app = App::new(Config::default());
+            app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
+            let mut ed = real_pane(&mut app, "nvim", &exe, &dir, "notes.txt", true, &mut leaves);
+            let screen = |app: &App| app.pane(2).map(|p| p.term.screen().contents()).unwrap_or_default();
+            let until = Instant::now() + Duration::from_secs(15);
+            let mut drawn: Option<Instant> = None;
+            while drawn.is_none_or(|d| d.elapsed() < Duration::from_millis(500)) {
+                assert!(Instant::now() < until, "nvim did not draw its file and connect: {}\n{}", screen(&app), log());
+                app.pump_pty(crate::app::PUMP_BUDGET);
+                app.tick_editor();
+                if drawn.is_none() && screen(&app).contains("the notes") && app.editors.channels.contains_key(&2) {
+                    drawn = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!screen(&app).contains("E1568"), "{}", screen(&app));
+            ed.keys(b"\x1b:qa!\r");
+        });
     }
 
     #[test]

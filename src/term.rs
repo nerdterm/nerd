@@ -976,7 +976,7 @@ impl Term {
         self.seen = true;
     }
 
-    /// Answers DA/CPR queries, and OSC 10/11 with the theme's text and ground: without them programs
+    /// Answers DA/DSR/CPR queries, and OSC 10/11 with the theme's text and ground: without them programs
     /// wait out timeouts (Claude Code sends `ESC[?6n` every frame) or guess the background dark.
     /// ceiling: a query split across a chunk boundary goes unseen, rare with 64K reads.
     pub fn answers(&self, bytes: &[u8], fg: (u8, u8, u8), bg: (u8, u8, u8)) -> Vec<u8> {
@@ -1000,6 +1000,10 @@ impl Term {
             let n = if rest.starts_with(b"c") || rest.starts_with(b"0c") {
                 out.extend_from_slice(b"\x1b[?1;2c"); // VT100 with color, like Terminal.app
                 1
+            } else if rest.starts_with(b"5n") {
+                // "terminal OK": nvim sends it behind OSC 11 and waits 100 ms for it, else says E1568
+                out.extend_from_slice(b"\x1b[0n");
+                2
             } else if rest.starts_with(b"6n") {
                 out.extend(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
                 2
@@ -1495,6 +1499,14 @@ mod tests {
         let (fg, bg) = ((0x1e, 0x20, 0x24), (0xfa, 0xfa, 0xfb));
         assert_eq!(t.answers(b"x\x1b[c\x1b[6n\x1b[?6n\x1b[?25l", fg, bg), b"\x1b[?1;2c\x1b[1;3R\x1b[?1;3R".to_vec());
         assert!(t.answers(b"plain \x1b[31m text", fg, bg).is_empty());
+    }
+
+    #[test]
+    fn answers_a_status_report_after_the_ground_as_nvim_asks_them() {
+        let t = super::Term::new(20, 5, 0);
+        let (fg, bg) = ((0x1e, 0x20, 0x24), (0x13, 0x14, 0x17));
+        assert_eq!(t.answers(b"\x1b]11;?\x07\x1b[5n", fg, bg), b"\x1b]11;rgb:1313/1414/1717\x07\x1b[0n".to_vec());
+        assert!(t.answers(b"\x1b[?5n\x1b[15n", fg, bg).is_empty(), "only the plain status report");
     }
 
     #[test]
