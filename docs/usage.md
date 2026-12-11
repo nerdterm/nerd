@@ -105,9 +105,10 @@ No editor starts on its own then; **Open in new editor pane** still starts one.
 
 - Only nvim, vim and vi. A vim built without channels (`+channel` in `vim --version`) does not connect.
 - An `editor` setting that runs nvim or vim through a wrapper script that does not `exec` it does not connect.
-- While the editor is busy (`:!command` running), the file opens once it is free; a request it has not answered within 2 seconds is given up, and the next file goes. A file you open never waits behind the question about unsaved changes.
-- `✎` is only as fresh as the editor's last answer, about a second old; once the connection to an editor ends, its files keep the marks it last gave. Only the first 256 files nerd sent an editor are asked about.
-- A file you close inside the editor is still watched for agents' changes and still gives the notice, until that editor quits.- Not in a tab set to another account: a notice says so and nothing starts.
+- While the editor is busy (`:!command` running), the file opens once it is free; a request it has not answered within 2 seconds is given up, and the next file goes. A file you open never waits behind the question about unsaved changes. Once that question goes unanswered for 2 seconds, nerd asks it no more until the editor answers again, so `✎` does not change while the editor is busy.
+- `✎` is only as fresh as the editor's last answer, about a second old; once the connection to an editor ends, its files keep the marks it last gave. Of the files nerd sent an editor, 256 at most are asked about: the one it sent last, then the others in order of their paths.
+- A file you close inside the editor is still watched for agents' changes and still gives the notice, until that editor quits.
+- Not in a tab set to another account: a notice says so and nothing starts.
 - In a This folder only tab the editor cannot save outside the folder.
 - An Update keeps the block's editors with their unsaved text; after a restart they do not come back.
 

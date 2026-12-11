@@ -6921,6 +6921,43 @@ mod tests {
     }
 
     #[test]
+    fn a_key_right_after_a_selection_that_covers_the_editor_goes_to_the_tree_not_the_hidden_editor() {
+        let (mut app, dir, _w, mut editor) = block_with_an_editor("select-then-key");
+        std::fs::write(dir.join("b.txt"), "y").unwrap();
+        std::fs::write(dir.join("c.txt"), "z").unwrap();
+        app.tree_mut().unwrap().reload();
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        screen(&mut app);
+        let rows = app.view.tree_rect.expect("the rows are drawn");
+        app.focus = Focus::Content;
+        // The wheel and the key in one batch: no frame between them.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::ScrollDown, (rows.x + 2, rows.y + 1));
+        let at = app.tree().unwrap().selection();
+        assert_eq!(app.focus, Focus::Tree, "the keys leave the covered editor at once");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(written(&mut editor), Vec::<u8>::new(), "the hidden editor got no key");
+        assert_ne!(app.tree().unwrap().selection(), at, "the tree took it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_result_only_shows_its_file_over_the_block_s_editor() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-search");
+        std::fs::write(dir.join("b.txt"), "the found file").unwrap();
+        let mut vim = app.fake_vim(5);
+        screen(&mut app);
+        app.focus = Focus::Content;
+        let hit = crate::find::Outcome::Act(crate::find::Target::File(dir.join("b.txt")), "b.txt".into());
+        app.overlay = app.find_outcome(crate::find::Find::new(), hit);
+        app.tick_editor();
+        assert_eq!(vim_calls(&mut vim), Vec::<serde_json::Value>::new(), "the editor is sent nothing");
+        assert_eq!((app.next_id, app.focus), (10, Focus::Tree), "nothing starts; the keys are the tree's");
+        assert!(app.preview_covers_editor(), "the preview covers the editor");
+        until(&mut app, "the found file in the preview", |a| screen(a).contains("the found file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_selection_with_no_editor_in_the_block_starts_none_and_shows_the_file_and_enter_starts_one() {
         let (mut app, dir) = tree_on("select-alone", &[("a.txt", "x")]);
         let (shell, _w) = socket_pane(&app, 1);

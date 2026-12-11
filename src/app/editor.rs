@@ -253,6 +253,8 @@ pub(super) struct Editors {
     inflight: HashMap<PaneId, Flight>,
     /// When each editor was last asked which of its files are modified.
     asked: HashMap<PaneId, Instant>,
+    /// Editors that left that question unanswered: asked it no more until they answer anything, so at most one waits.
+    quiet: std::collections::HashSet<PaneId>,
     /// Editors that can take no file: their channel ended, or never came.
     lost: HashMap<PaneId, Lost>,
     /// Connections that came before their pane's pid was known.
@@ -291,6 +293,7 @@ impl Editors {
             wanted: HashMap::new(),
             inflight: HashMap::new(),
             asked: HashMap::new(),
+            quiet: Default::default(),
             lost: HashMap::new(),
             held: Vec::new(),
             tx,
@@ -317,6 +320,7 @@ impl Editors {
         self.wanted.retain(|p, _| live.contains(p));
         self.inflight.retain(|p, _| live.contains(p));
         self.asked.retain(|p, _| live.contains(p));
+        self.quiet.retain(|p| live.contains(p));
         self.lost.retain(|p, _| live.contains(p));
         self.mtimes.retain(|p, _| live.contains(p));
     }
@@ -482,6 +486,10 @@ impl App {
             f.over = true;
             f.unreachable = why;
         }
+        // At once, not at the next frame: a key in the same batch must not reach the editor no one sees.
+        if self.focus == Focus::Content && self.preview_covers_editor() {
+            self.focus = Focus::Tree;
+        }
         self.dirty = true;
     }
 
@@ -616,7 +624,7 @@ impl App {
         let mut files = self.spaces[si].files.editors.files_of(id);
         files.truncate(crate::esock::ASKED);
         let Some(c) = self.editors.channels.get_mut(&id).filter(|c| c.sent.is_none()) else { return };
-        if files.is_empty() || self.editors.wanted.contains_key(&id) {
+        if files.is_empty() || self.editors.wanted.contains_key(&id) || self.editors.quiet.contains(&id) {
             return;
         }
         c.ask_modified(&files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>());
@@ -660,7 +668,10 @@ impl App {
                 c.sent = None;
             }
             match self.editors.inflight.remove(&id) {
-                Some(Flight::Status(_)) => crate::log::warn_every("editor status late", Duration::from_secs(60), &format!("pane {id}: its editor did not say which files are modified within {} s", ANSWER.as_secs())),
+                Some(Flight::Status(_)) => {
+                    self.editors.quiet.insert(id);
+                    crate::log::warn_every("editor status late", Duration::from_secs(60), &format!("pane {id}: its editor did not say which files are modified within {} s", ANSWER.as_secs()));
+                }
                 _ => crate::log::warn(&format!("pane {id}: its editor did not answer an open within {} s", ANSWER.as_secs())),
             }
             self.editor_send(id);
@@ -729,6 +740,8 @@ impl App {
     /// The answer to the request in flight; any other id, an abandoned one included, is passed over.
     fn editor_reply(&mut self, pane: PaneId, conn: u64, id: u32, result: Answer) -> bool {
         let Some(c) = self.editors.channels.get_mut(&pane).filter(|c| c.conn() == conn) else { return false };
+        // Any answer, a late one too, says the editor reads again.
+        self.editors.quiet.remove(&pane);
         if c.sent.map(|(sent, _)| sent) != Some(id) {
             return false;
         }
@@ -1513,11 +1526,12 @@ mod tests {
             answer(app, &mut peer, r#"[-3,"done"]"#);
             assert_eq!(requests(&mut peer), [call("/d/c.txt", 0, 4)], "the next open before any question");
             answer(app, &mut peer, r#"[-4,"done"]"#);
-            assert_eq!(requests(&mut peer), [status(&["/d/a.txt", "/d/b.txt", "/d/c.txt"], 5)], "then the question, about every file sent, in order");
+            assert_eq!(requests(&mut peer), [status(&["/d/c.txt", "/d/a.txt", "/d/b.txt"], 5)], "then the question, about every file sent: the one sent last first, then by path");
             app.editors.channels.get_mut(&2).unwrap().sent.as_mut().unwrap().1 = ago(ANSWER);
             app.tick_editor();
             assert!(app.editors.channels[&2].sent.is_none(), "a question unanswered for 2 s is given up");
-            assert!(log().contains("pane 2: its editor did not say which files are modified within 2 s"), "{}", log());
+            // Its log line is written once a minute at most, for the whole server: another test may have taken it.
+            assert!(app.editors.quiet.contains(&2), "asked no more until it answers");
             answer(app, &mut peer, "[-5,[true,true,true]]");
             assert!(pencils(app).is_empty(), "and its late answer passed over");
         });
@@ -1548,12 +1562,55 @@ mod tests {
             answer(app, &mut peer, &format!("[-{id},[true]]"));
             assert!(log().contains("pane 2: its editor could not open the file"), "booleans are no answer to an open: {}", log());
             id += 2;
-            assert_eq!(requests(&mut peer), [status(&["/d/a.txt", "/d/b.txt"], id - 1)]);
+            assert_eq!(requests(&mut peer), [status(&["/d/b.txt", "/d/a.txt"], id - 1)]);
             let long = format!("[-{},[{}true]]", id - 1, "true,".repeat(1000));
             answer(app, &mut peer, &long);
             assert!(!app.editors.channels.contains_key(&2), "over the frame limit: the channel closes, as for any message");
             assert!(log().contains("pane 2: its editor's channel closed: a message over 4096 bytes"), "{}", log());
             assert_eq!(pencils(app), ["/d/a.txt"], "no change");
+        });
+    }
+
+    #[test]
+    fn an_editor_that_leaves_the_question_unanswered_is_asked_no_more_until_it_answers_anything() {
+        with_app("status-quiet", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            answer(app, &mut peer, r#"[-1,"done"]"#);
+            // From here the editor reads nothing, as one busy in `:!cargo build` for ten minutes.
+            let next = |app: &App| app.editors.channels[&2].next();
+            assert_eq!(next(app), 3, "the question after the open went");
+            for _ in 0..20 {
+                if let Some(c) = app.editors.channels.get_mut(&2)
+                    && let Some(s) = c.sent.as_mut()
+                {
+                    s.1 = ago(ANSWER);
+                }
+                app.editors.asked.insert(2, ago(STATUS));
+                app.tick_editor();
+            }
+            assert_eq!(next(app), 3, "given up once, and nothing asked after it");
+            app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
+            assert_eq!(next(app), 4, "a file you open still goes");
+            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, 1), status(&["/d/a.txt"], 2), call("/d/b.txt", 0, 3)]);
+            answer(app, &mut peer, "[-2,[true]]");
+            assert!(pencils(app).is_empty(), "a late answer is passed over");
+            answer(app, &mut peer, r#"[-3,"done"]"#);
+            assert_eq!(requests(&mut peer), [status(&["/d/b.txt", "/d/a.txt"], 4)], "it answered: it is asked again");
+        });
+    }
+
+    #[test]
+    fn of_more_files_than_one_question_holds_the_one_sent_last_is_asked_about_first() {
+        with_app("status-many", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            let e = &mut app.spaces[0].files.editors;
+            e.opened.insert(2, (0..300).map(|i| PathBuf::from(format!("/d/{i:03}.txt"))).collect());
+            e.shown.insert(2, PathBuf::from("/d/zz.txt"));
+            app.tick_editor();
+            let asked = requests(&mut peer);
+            let paths = asked[0][2][0].as_array().unwrap();
+            assert_eq!((paths.len(), paths[0].as_str(), paths[1].as_str()), (crate::esock::ASKED, Some("/d/zz.txt"), Some("/d/000.txt")), "256 at most, the file shown first");
         });
     }
 
@@ -1839,6 +1896,21 @@ mod tests {
             ask_until(&mut app, "the change typed into b.txt", &["b.txt"]);
             ed.keys(b":bwipeout!\r");
             ask_until(&mut app, "b.txt no longer loaded", &[]);
+            // Through /tmp, a link to /private/tmp, a linked folder and a linked file: the editor may name each by its target.
+            let via = Path::new("/tmp").join(dir.strip_prefix("/private/tmp").unwrap());
+            std::fs::create_dir(dir.join("real")).unwrap();
+            std::fs::write(dir.join("real/c.txt"), "c\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+            std::fs::write(dir.join("t.txt"), "t\n").unwrap();
+            std::os::unix::fs::symlink(dir.join("t.txt"), dir.join("s.txt")).unwrap();
+            open_and_wait(&mut app, &via.join("link/c.txt"));
+            ed.keys(b"ix\x1b");
+            ask_until(&mut app, "the change typed into a file through linked folders", &["c.txt"]);
+            ed.keys(b":w\r");
+            ask_until(&mut app, "saved through linked folders", &[]);
+            open_and_wait(&mut app, &via.join("s.txt"));
+            ed.keys(b"ix\x1b");
+            ask_until(&mut app, "the change typed into a linked file", &["s.txt"]);
             assert!(!log().contains("its editor's answer about modified files"), "{name}: {}", log());
             ed.keys(b":qa!\r");
         });

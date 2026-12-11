@@ -23,8 +23,8 @@ pub const SUN_PATH: usize = 104;
 /// nvim: connects back for msgpack-RPC; a missing variable or socket leaves the editor as it was.
 pub const NVIM_BOOT: &str = "lua local p = os.getenv('NERD_ESOCK'); if p and p ~= '' then pcall(vim.fn.sockconnect, 'pipe', p, {rpc = true}) end";
 /// vim and vi: one line each, `.` and `execute` only, so `compatible` reads them too. `NerdOpen` passes over the third
-/// argument an editor an older build started still takes; `NerdModified` says which of the files named are modified.
-pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l, ...)\nlet g:nerd_ro = 0\naugroup nerd_open_once\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\ntry\nlet nb = bufadd(a:p)\nlet nw = win_findbuf(nb)\nif empty(nw) | execute 'silent hide buffer ' . nb | else | call win_gotoid(nw[0]) | endif\ncall setbufvar(nb, '&buflisted', 1)\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd_open_once\nendtry\nif r ==# 'error' | return r | endif\nreturn g:nerd_ro ? 'readonly' : 'done'\nendfunction\nfunction! NerdModified(ps)\nlet m = {}\nfor i in getbufinfo()\nif i.loaded && i.name !=# '' | let m[i.name] = i.changed | endif\nendfor\nreturn map(copy(a:ps), {_, p -> get(m, fnamemodify(p, ':p'), 0) ? v:true : v:false})\nendfunction""#;
+/// argument an editor an older build started still takes; `NerdModified` says which of the files named are modified, both sides' links resolved.
+pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l, ...)\nlet g:nerd_ro = 0\naugroup nerd_open_once\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\ntry\nlet nb = bufadd(a:p)\nlet nw = win_findbuf(nb)\nif empty(nw) | execute 'silent hide buffer ' . nb | else | call win_gotoid(nw[0]) | endif\ncall setbufvar(nb, '&buflisted', 1)\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd_open_once\nendtry\nif r ==# 'error' | return r | endif\nreturn g:nerd_ro ? 'readonly' : 'done'\nendfunction\nfunction! NerdModified(ps)\nlet m = {}\nfor i in getbufinfo()\nif i.loaded && i.name !=# '' | let m[resolve(i.name)] = i.changed | endif\nendfor\nreturn map(copy(a:ps), {_, p -> get(m, resolve(fnamemodify(p, ':p')), 0) ? v:true : v:false})\nendfunction""#;
 pub const VIM_BOOT: &str = "if has('channel') && !empty($NERD_ESOCK) | silent! let g:nerd_ch = ch_open('unix:' . $NERD_ESOCK, {'mode': 'json'}) | endif";
 /// What nvim runs for each open: the file in the window showing it, else in the current one, listed as `:edit` lists
 /// it, read-only when a swap file would ask; `bufadd` and `:buffer` leave 'wildignore' and the argument list alone.
@@ -52,14 +52,15 @@ if not ro and sw ~= '' and not vim.endswith(sw, '.swp') and not vim.o.shortmess:
 end
 if l then pcall(vim.api.nvim_win_set_cursor, 0, {l, 0}) end
 return ro and 'readonly' or 'done'";
-/// What nvim runs to say which of the files named are loaded and modified, in their order.
+/// What nvim runs to say which of the files named are loaded and modified, in their order; the editor may name a
+/// buffer by its links resolved, so both sides are.
 const MODIFIED: &str = "local ps = ...
 local m = {}
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
-  if vim.api.nvim_buf_is_loaded(b) then m[vim.api.nvim_buf_get_name(b)] = vim.bo[b].modified end
+  if vim.api.nvim_buf_is_loaded(b) then m[vim.fn.resolve(vim.api.nvim_buf_get_name(b))] = vim.bo[b].modified end
 end
 local r = {}
-for i, p in ipairs(ps) do r[i] = m[vim.fn.fnamemodify(p, ':p')] == true end
+for i, p in ipairs(ps) do r[i] = m[vim.fn.resolve(vim.fn.fnamemodify(p, ':p'))] == true end
 return r";
 /// The most files one question about modified files names: the longest answer, `false,` for each, stays under `FRAME`.
 pub const ASKED: usize = 256;

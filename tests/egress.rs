@@ -456,7 +456,7 @@ fn the_pane_paragraph_names_the_editor_socket_and_no_typing_into_editors() {
     let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
     assert!(row.contains("editor socket") && row.contains("requests to open a file"), "the editor's channel is a door into a pane: {row}");
     assert!(row.contains("types nothing into it") && !row.contains("`:tabedit`"), "nerd no longer types into editors: {row}");
-    assert!(row.contains("A text file you open in the file tree") && row.contains("selecting a file only shows it in nerd's preview and never reaches an editor"), "only an open reaches an editor, never a selection: {row}");
+    assert!(row.contains("A text file you open in the file tree") && row.contains("Selecting a file in the tree only shows it in nerd's preview: it never starts an editor and never reaches one."), "only an open reaches an editor, never a selection: {row}");
     assert!(row.contains("which of those files (by path, at most 256) have unsaved changes"), "the question about unsaved changes is a request into the editor too: {row}");
     assert!(row.contains("a text file's path you Ctrl+click in a pane") && row.contains("each Ctrl+click on a text file's path"), "Ctrl+click on a path opens an editor and sends it the file: {row}");
     let link = doc.lines().find(|l| l.contains("<!-- egress:link -->")).expect("the egress:link row");
