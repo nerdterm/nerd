@@ -182,6 +182,7 @@ impl Tree {
     }
 
     /// The selected row's file: None on a folder, on `../` and on a row standing for more.
+    #[cfg(test)]
     pub fn selected_file(&self) -> Option<&Path> {
         self.rows.get(self.selected).filter(|r| !r.is_dir && !r.up && r.more == 0).map(|r| r.path.as_path())
     }

@@ -229,6 +229,7 @@ impl App {
                 if let Some(t) = self.tree_mut() {
                     t.select_path(&p);
                 }
+                self.selection_moved();
                 Overlay::None
             }
             Target::Help(_) => Overlay::Find(f),

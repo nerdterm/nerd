@@ -91,9 +91,6 @@ pub struct FilesSnapshot {
     /// The file nerd last sent each editor, by pane.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub shown: std::collections::BTreeMap<PaneId, PathBuf>,
-    /// The file a selection opened in each editor, by pane.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub selected: std::collections::BTreeMap<PaneId, PathBuf>,
 }
 
 /// An open tree: the folder it shows and the row the keys are on.

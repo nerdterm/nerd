@@ -212,7 +212,6 @@ impl App {
                 e.layout = Some(rebuilt_layout(ss.files.layout.as_ref(), &e.panes, ss.files.focused));
                 e.opened = ss.files.opened.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect();
                 e.shown = ss.files.shown.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, p)| (*id, p.clone())).collect();
-                e.selected = ss.files.selected.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, p)| (*id, p.clone())).collect();
                 crate::log::info(&format!("block editor carried over: {}", e.panes.len()));
             }
             let active_tab = ss.active_tab.min(tabs.len() - 1);
@@ -932,7 +931,7 @@ impl App {
         tree.set_root(cwd);
         tree.preview_on = on;
         tree.banner = unreachable.clone();
-        tree.editing = editors.opened.values().flatten().cloned().collect();
+        tree.editing = editors.modified.values().flatten().cloned().collect();
         if folded && active {
             tree.show_preview();
         }
@@ -1006,8 +1005,8 @@ impl App {
         let mut changed = false;
         let mut found: Vec<PreviewFound> = self.preview.take().collect();
         for f in found.extract_if(.., |f| matches!(f, PreviewFound::Sorted(..))) {
-            if let PreviewFound::Sorted(path, open, text) = f {
-                changed |= self.sorted(path, open, text);
+            if let PreviewFound::Sorted(path, text) = f {
+                changed |= self.sorted(path, text);
             }
         }
         // Only the shown space's tree takes them: one hidden asks again once it shows.
@@ -1208,8 +1207,8 @@ pub enum PreviewAsk {
     Make(crate::preview::Need),
     /// A public built-in's view of this file, for request `req`, `cols` wide.
     View(u64, PathBuf, u16),
-    /// Whether a file is text, for the block's editor; `open`: an explicit open waits on it, not only a selection.
-    Sort(PathBuf, bool),
+    /// Whether a file an explicit open waits on is text, for the block's editor.
+    Sort(PathBuf),
 }
 
 /// A preview asked of a plugin or a public built-in: its number, its source, the selection, and whether its answer shows.
@@ -1225,8 +1224,8 @@ pub enum PreviewFound {
     View(crate::proto::PluginMsg),
     Png(PathBuf, Option<std::sync::Arc<Vec<u8>>>),
     Pixels(PathBuf, Option<std::sync::Arc<crate::preview::Pixels>>),
-    /// The file, whether an explicit open asked, and whether it is text.
-    Sorted(PathBuf, bool, bool),
+    /// The file an explicit open waits on, and whether it is text.
+    Sorted(PathBuf, bool),
 }
 
 /// What `sips` made, by path and mtime; a full-size PNG runs to tens of MB, so only the last `PREVIEW_KEEP` stay.
@@ -1257,21 +1256,19 @@ pub(super) fn preview_work() -> impl FnMut(Vec<PreviewAsk>) -> Vec<PreviewFound>
     let mut pngs: Made<Option<std::sync::Arc<Vec<u8>>>> = Made(Vec::new());
     let mut pixels: Made<Option<std::sync::Arc<crate::preview::Pixels>>> = Made(Vec::new());
     move |jobs| {
-        let (mut load, mut png, mut px, mut view, mut sort) = (None, None, None, None, None);
+        let (mut load, mut png, mut px, mut view) = (None, None, None, None);
         let mut opens = Vec::new();
         for j in jobs {
             match j {
                 PreviewAsk::View(req, p, cols) => view = Some((req, p, cols)),
-                // Only the newest selection counts; every explicit open is answered.
-                PreviewAsk::Sort(p, false) => sort = Some(p),
-                PreviewAsk::Sort(p, true) => opens.push(p),
+                // Every explicit open is answered.
+                PreviewAsk::Sort(p) => opens.push(p),
                 PreviewAsk::Load(w, hidden, source) => load = Some((w, hidden, source)),
                 PreviewAsk::Make(Need::Png(p)) => png = Some(p),
                 PreviewAsk::Make(Need::Pixels(p, dims)) => px = Some((p, dims)),
             }
         }
-        let sorts = sort.into_iter().map(|p| (p, false)).chain(opens.into_iter().map(|p| (p, true)));
-        let mut out: Vec<PreviewFound> = sorts.map(|(p, open)| PreviewFound::Sorted(p.clone(), open, crate::preview::file_is_text(&p))).collect();
+        let mut out: Vec<PreviewFound> = opens.into_iter().map(|p| { let text = crate::preview::file_is_text(&p); PreviewFound::Sorted(p, text) }).collect();
         if let Some((w, hidden, source)) = load {
             let p = crate::tree::load(&w.path, hidden, source);
             out.push(PreviewFound::Loaded(w, p));
@@ -1304,7 +1301,7 @@ pub(super) fn preview_failed(j: &PreviewAsk) -> Option<PreviewFound> {
     use crate::preview::Need;
     Some(match j {
         PreviewAsk::View(..) => return None,
-        PreviewAsk::Sort(p, open) => PreviewFound::Sorted(p.clone(), *open, false),
+        PreviewAsk::Sort(p) => PreviewFound::Sorted(p.clone(), false),
         PreviewAsk::Load(w, ..) => PreviewFound::Loaded(w.clone(), crate::preview::Preview::note(&w.path, "the preview failed; the log says why")),
         PreviewAsk::Make(Need::Png(p)) => PreviewFound::Png(p.clone(), None),
         PreviewAsk::Make(Need::Pixels(p, _)) => PreviewFound::Pixels(p.clone(), None),

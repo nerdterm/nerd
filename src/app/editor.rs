@@ -1,5 +1,6 @@
-//! The file block's editors: a text file selected or opened in the tree goes to an editor nerd started beside the tree,
-//! as a request on that editor's channel, or into a new editor there. nerd never types into an editor.
+//! The file block's editors: a text file opened in the tree goes to an editor nerd started beside the tree, as a
+//! request on that editor's channel, or into a new editor there; a selection only shows it in the preview. nerd never
+//! types into an editor, and asks each one which of its files have unsaved changes, for `✎`.
 
 use std::os::fd::RawFd;
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use super::*;
 use super::commands::CONTROL_NAME;
-use crate::esock::{Channel, Hello, Opened, Said, Wire};
+use crate::esock::{Answer, Channel, Hello, Said, Wire};
 
 /// Marks a pane nerd started as an editor; `editor_kind` reads it back from the pane's argv, which outlives an Update.
 const MARKER: &str = "nerd-editor";
@@ -19,6 +20,8 @@ const FISH: &str = "exec $argv[2..-1]";
 pub(super) const START: Duration = Duration::from_secs(2);
 /// A request unanswered this long is given up, so the next one may go.
 const ANSWER: Duration = Duration::from_secs(2);
+/// How often an editor that holds files is asked which of them have unsaved changes.
+const STATUS: Duration = Duration::from_secs(1);
 /// Connections waiting for their pane's pid at once.
 const HELD: usize = 8;
 const ACCOUNT: &str = "Open in editor: not in a tab set to another account";
@@ -223,12 +226,18 @@ fn no_wider(iso: &crate::policy::Isolation, tab: &crate::policy::Isolation) -> b
     files && network
 }
 
-/// A file an editor should open: `selected` when a selection in the tree, not an explicit open, asked for it.
+/// A file an editor should open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Want {
     path: String,
     line: Option<u32>,
-    selected: bool,
+}
+
+/// The request in flight to an editor: an open of this file, or the question which of these files are modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Flight {
+    Open(PathBuf),
+    Status(Vec<PathBuf>),
 }
 
 /// The editors nerd started, their channels, and the file each one should open next.
@@ -240,8 +249,10 @@ pub(super) struct Editors {
     channels: HashMap<PaneId, Channel>,
     /// The latest file an editor should open, waiting behind the request in flight or for the editor to connect.
     wanted: HashMap<PaneId, Want>,
-    /// The request in flight to each editor: its file, and whether a selection asked for it.
-    inflight: HashMap<PaneId, (PathBuf, bool)>,
+    /// The request in flight to each editor.
+    inflight: HashMap<PaneId, Flight>,
+    /// When each editor was last asked which of its files are modified.
+    asked: HashMap<PaneId, Instant>,
     /// Editors that can take no file: their channel ended, or never came.
     lost: HashMap<PaneId, Lost>,
     /// Connections that came before their pane's pid was known.
@@ -279,6 +290,7 @@ impl Editors {
             channels: HashMap::new(),
             wanted: HashMap::new(),
             inflight: HashMap::new(),
+            asked: HashMap::new(),
             lost: HashMap::new(),
             held: Vec::new(),
             tx,
@@ -304,6 +316,7 @@ impl Editors {
         self.channels.retain(|p, _| live.contains(p));
         self.wanted.retain(|p, _| live.contains(p));
         self.inflight.retain(|p, _| live.contains(p));
+        self.asked.retain(|p, _| live.contains(p));
         self.lost.retain(|p, _| live.contains(p));
         self.mtimes.retain(|p, _| live.contains(p));
     }
@@ -369,7 +382,7 @@ impl App {
                     self.cover(Some(why));
                     return;
                 }
-                self.send_open(id, &path, line, false);
+                self.send_open(id, &path, line);
                 id
             }
             None => match self.block_editor(&path, line) {
@@ -400,10 +413,9 @@ impl App {
         self.plugins.emit(crate::plugins::Event::FileChosen { path });
     }
 
-    /// After an act of the person's in the tree: a selection it moved goes where it belongs when the act `opens` (a key
-    /// that moves the selection, a plain left click on a row); the wheel, a right click, typing and a paste only move it.
-    /// Reloads and git's marks never come here.
-    pub(super) fn after_tree_act(&mut self, before: Option<(PathBuf, bool)>, opens: bool) {
+    /// After an act of the person's in the tree (a key, a click, the wheel, typing or a paste in the filter): a selection
+    /// it moved shows in the preview. Reloads and git's marks never come here.
+    pub(super) fn after_tree_act(&mut self, before: Option<(PathBuf, bool)>) {
         if self.tree().and_then(tree_at) == before {
             return;
         }
@@ -411,9 +423,7 @@ impl App {
         if let Some(t) = self.tree_mut() {
             t.left();
         }
-        if opens {
-            self.selection_moved();
-        }
+        self.selection_moved();
     }
 
     /// Enter, a double click, Open in editor or ⌥+E on a file: once the preview worker says what it is, a text file
@@ -421,78 +431,32 @@ impl App {
     pub(super) fn open_chosen(&mut self, path: PathBuf, line: Option<u32>) {
         let Some(f) = self.files_mut() else { return };
         f.opening = Some((path.clone(), line));
-        self.preview.ask(super::lifecycle::PreviewAsk::Sort(path, true));
+        self.preview.ask(super::lifecycle::PreviewAsk::Sort(path));
     }
 
-    /// The person moved the tree's selection: a text file goes to the block's editor, anything else to the preview
-    /// over it. With File preview off nothing shows.
+    /// The person moved the tree's selection: it shows in the preview, over the block's editors, which it never touches.
+    /// With File preview off nothing shows.
     pub(super) fn selection_moved(&mut self) {
-        let (preview, view) = (self.cfg.preview, self.tree().map(crate::tree::Tree::view));
-        let file = self.tree().and_then(|t| t.selected_file()).map(Path::to_path_buf);
-        let Some(f) = self.files_mut() else { return };
-        f.picked = None;
-        if !preview {
+        if self.cfg.preview {
+            self.cover(None);
+        } else if let Some(f) = self.files_mut() {
             f.over = false;
             f.unreachable = None;
-            return;
-        }
-        match file.filter(|_| view == Some(crate::tree::View::Files)) {
-            Some(path) => {
-                f.picked = Some(path.clone());
-                self.preview.ask(super::lifecycle::PreviewAsk::Sort(path, false));
-            }
-            None => self.cover(None),
         }
     }
 
-    /// The preview worker's word on a file: the selection or the explicit open waiting for it goes where it belongs.
-    pub(super) fn sorted(&mut self, path: PathBuf, open: bool, text: bool) -> bool {
+    /// The preview worker's word on the file an explicit open waits for: text goes to the editor, anything else to the preview.
+    pub(super) fn sorted(&mut self, path: PathBuf, text: bool) -> bool {
         let Some(f) = self.files_mut() else { return false };
-        if open {
-            let Some((path, line)) = f.opening.take_if(|(p, _)| *p == path) else { return false };
-            if text {
-                self.open_in_editor(path, line, false);
-            } else {
-                self.cover(None);
-                self.file_chosen(path);
-            }
+        let Some((path, line)) = f.opening.take_if(|(p, _)| *p == path) else { return false };
+        if text {
+            self.open_in_editor(path, line, false);
         } else {
-            if f.picked.as_ref() != Some(&path) {
-                return false;
-            }
-            f.picked = None;
-            if text { self.select_text(&path) } else { self.cover(None) }
+            self.cover(None);
+            self.file_chosen(path);
         }
         self.dirty = true;
         true
-    }
-
-    /// A selected text file: into the block's editor, which starts when the block has none; never a second one, never
-    /// the keys. An editor that cannot take it leaves the file in the preview, with why on top.
-    fn select_text(&mut self, path: &Path) {
-        let path = path.to_string_lossy();
-        if path.chars().any(char::is_control) {
-            self.cover(None);
-            return;
-        }
-        match self.block_target(Path::new(&*path)) {
-            Some(id) => match self.unreachable(id) {
-                Some(why) => self.cover(Some(why)),
-                None => {
-                    self.uncover();
-                    self.send_open(id, &path, None, true);
-                }
-            },
-            None if !self.editors.on => {
-                let why = self.off_reason();
-                self.cover(Some(why));
-            }
-            None => {
-                if self.block_editor(&path, None).is_some() {
-                    self.uncover();
-                }
-            }
-        }
     }
 
     /// The preview shows over an editor of the active space's block.
@@ -621,8 +585,8 @@ impl App {
     }
 
     /// Editor `id` should open `path`: now, or behind the request in flight, or once it connects; a newer file replaces it.
-    fn send_open(&mut self, id: PaneId, path: &str, line: Option<u32>, selected: bool) {
-        self.editors.wanted.insert(id, Want { path: path.to_string(), line, selected });
+    fn send_open(&mut self, id: PaneId, path: &str, line: Option<u32>) {
+        self.editors.wanted.insert(id, Want { path: path.to_string(), line });
         if let Some(Place::Files(si)) = self.locate(id) {
             self.spaces[si].files.editors.shown.insert(id, PathBuf::from(path));
         }
@@ -630,32 +594,44 @@ impl App {
         self.dirty = true;
     }
 
-    /// Sends the file the editor should open, unless a request is in flight or it has not connected.
+    /// Sends the file the editor should open, unless an open is in flight or it has not connected. An open never waits
+    /// behind a question about modified files: that question is given up, and its answer passed over when it comes.
     fn editor_send(&mut self, id: PaneId) {
         let Some(c) = self.editors.channels.get_mut(&id) else { return };
-        if c.sent.is_some() {
+        let status = matches!(self.editors.inflight.get(&id), Some(Flight::Status(_)));
+        if c.sent.is_some() && !status {
             return;
         }
         let Some(w) = self.editors.wanted.remove(&id) else { return };
-        c.open_file(&w.path, w.line, w.selected);
-        self.editors.inflight.insert(id, (PathBuf::from(w.path), w.selected));
+        c.open_file(&w.path, w.line);
+        self.editors.inflight.insert(id, Flight::Open(PathBuf::from(w.path)));
         crate::log::info("file sent to the editor pane");
     }
 
-    /// What block editor `pane` holds once it opened `path`: a selection's file it wiped goes, and `path` stays; it is
-    /// the selection's file while a selection opened it fresh, as the editor itself counts.
-    fn opened_in(&mut self, pane: PaneId, path: PathBuf, selected: bool, wiped: bool) {
-        let Some(Place::Files(si)) = self.locate(pane) else { return };
-        let BlockEditors { opened, selected: by_selection, .. } = &mut self.spaces[si].files.editors;
-        let before = by_selection.remove(&pane);
-        let held = opened.entry(pane).or_default();
-        if wiped && let Some(p) = before.as_ref().filter(|p| **p != path) {
-            held.remove(p);
+    /// Asks editor `id`, while nothing is in flight to it or waits for it, which of the files nerd sent it are modified.
+    // ceiling: only the first `ASKED` files an editor holds are asked about, so an answer fits a frame; the way past is asking in turns.
+    fn ask_status(&mut self, id: PaneId) {
+        self.editors.asked.insert(id, Instant::now());
+        let Some(Place::Files(si)) = self.locate(id) else { return };
+        let mut files = self.spaces[si].files.editors.files_of(id);
+        files.truncate(crate::esock::ASKED);
+        let Some(c) = self.editors.channels.get_mut(&id).filter(|c| c.sent.is_none()) else { return };
+        if files.is_empty() || self.editors.wanted.contains_key(&id) {
+            return;
         }
-        if selected && (!held.contains(&path) || before.as_ref() == Some(&path)) {
-            by_selection.insert(pane, path.clone());
+        c.ask_modified(&files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        self.editors.inflight.insert(id, Flight::Status(files));
+    }
+
+    /// The files block editor `pane` has unsaved changes in, as it last said: `✎` in the tree. True when that changed.
+    fn set_modified(&mut self, pane: PaneId, files: std::collections::BTreeSet<PathBuf>) -> bool {
+        let Some(Place::Files(si)) = self.locate(pane) else { return false };
+        let modified = &mut self.spaces[si].files.editors.modified;
+        if modified.get(&pane).map_or(files.is_empty(), |m| *m == files) {
+            return false;
         }
-        held.insert(path);
+        modified.insert(pane, files);
+        true
     }
 
     /// Connections, answers and ends from the editor socket; requests given up; editors that did not connect.
@@ -683,9 +659,15 @@ impl App {
             if let Some(c) = self.editors.channels.get_mut(&id) {
                 c.sent = None;
             }
-            self.editors.inflight.remove(&id);
-            crate::log::warn(&format!("pane {id}: its editor did not answer an open within {} s", ANSWER.as_secs()));
+            match self.editors.inflight.remove(&id) {
+                Some(Flight::Status(_)) => crate::log::warn_every("editor status late", Duration::from_secs(60), &format!("pane {id}: its editor did not say which files are modified within {} s", ANSWER.as_secs())),
+                _ => crate::log::warn(&format!("pane {id}: its editor did not answer an open within {} s", ANSWER.as_secs())),
+            }
             self.editor_send(id);
+        }
+        let due: Vec<PaneId> = self.editors.channels.keys().filter(|id| self.editors.asked.get(id).is_none_or(|at| at.elapsed() >= STATUS)).copied().collect();
+        for id in due {
+            self.ask_status(id);
         }
         let late: Vec<PaneId> = self.editors.waiting.iter().filter(|(_, at)| at.elapsed() >= START).map(|(id, _)| *id).collect();
         for id in late {
@@ -745,37 +727,54 @@ impl App {
     }
 
     /// The answer to the request in flight; any other id, an abandoned one included, is passed over.
-    fn editor_reply(&mut self, pane: PaneId, conn: u64, id: u32, result: Opened) -> bool {
+    fn editor_reply(&mut self, pane: PaneId, conn: u64, id: u32, result: Answer) -> bool {
         let Some(c) = self.editors.channels.get_mut(&pane).filter(|c| c.conn() == conn) else { return false };
         if c.sent.map(|(sent, _)| sent) != Some(id) {
             return false;
         }
         c.sent = None;
-        let sent = self.editors.inflight.remove(&pane);
-        let by = if sent.as_ref().is_some_and(|(_, selected)| *selected) { " (selection)" } else { "" };
-        let changed = match result {
-            Opened::Done(wiped) | Opened::ReadOnly(wiped) => {
-                if let Some((path, selected)) = sent {
-                    self.opened_in(pane, path, selected, wiped);
-                }
-                if matches!(result, Opened::ReadOnly(_)) {
-                    crate::log::info(&format!("file opened read-only in the editor pane{by}: it has a swap file"));
-                    self.notice = Some(READ_ONLY.into());
-                } else {
-                    crate::log::info(&format!("file opened in the editor pane{by}"));
-                }
-                true
+        match (self.editors.inflight.remove(&pane), result) {
+            (Some(Flight::Status(files)), Answer::Modified(flags)) if flags.len() == files.len() => {
+                let modified = files.into_iter().zip(flags).filter(|(_, m)| *m).map(|(f, _)| f).collect();
+                self.set_modified(pane, modified)
             }
-            Opened::Error => {
-                crate::log::warn(&format!("pane {pane}: its editor could not open the file"));
+            (Some(Flight::Status(_)), _) => {
+                crate::log::warn_every("editor status wrong", Duration::from_secs(60), &format!("pane {pane}: its editor's answer about modified files was not one boolean for each file asked about"));
                 false
             }
-        };
-        self.editor_send(pane);
-        changed
+            (sent, result @ (Answer::Done | Answer::ReadOnly)) => {
+                if let Some(Flight::Open(path)) = sent
+                    && let Some(Place::Files(si)) = self.locate(pane)
+                {
+                    self.spaces[si].files.editors.opened.entry(pane).or_default().insert(path);
+                }
+                if result == Answer::ReadOnly {
+                    crate::log::info("file opened read-only in the editor pane: it has a swap file");
+                    self.notice = Some(READ_ONLY.into());
+                } else {
+                    crate::log::info("file opened in the editor pane");
+                }
+                self.after_open(pane);
+                true
+            }
+            (_, _) => {
+                crate::log::warn(&format!("pane {pane}: its editor could not open the file"));
+                self.after_open(pane);
+                false
+            }
+        }
     }
 
-    /// The channel ended: its editor takes no file from now on, and a text file selected for it shows in the preview.
+    /// An open was answered: the next file wanted goes first, else the question which files are modified.
+    fn after_open(&mut self, pane: PaneId) {
+        if self.editors.wanted.contains_key(&pane) {
+            self.editor_send(pane);
+        } else {
+            self.ask_status(pane);
+        }
+    }
+
+    /// The channel ended: its editor takes no file from now on; `✎` keeps what it last said it has unsaved.
     fn editor_gone(&mut self, pane: PaneId, conn: u64, why: Option<String>) -> bool {
         if !self.editors.channels.get(&pane).is_some_and(|c| c.conn() == conn) {
             return false;
@@ -1078,8 +1077,13 @@ mod tests {
     }
 
     /// The JSON request a fake vim is sent for `path`.
-    fn call(path: &str, line: u32, selected: bool, id: i64) -> serde_json::Value {
-        serde_json::json!(["call", "NerdOpen", [path, line, u8::from(selected)], -id])
+    fn call(path: &str, line: u32, id: i64) -> serde_json::Value {
+        serde_json::json!(["call", "NerdOpen", [path, line, 0], -id])
+    }
+
+    /// The JSON question a fake vim is asked about `paths`.
+    fn status(paths: &[&str], id: i64) -> serde_json::Value {
+        serde_json::json!(["call", "NerdModified", [paths], -id])
     }
 
     /// The notice of a new editor pane tried for `path`: no broker in a unit test.
@@ -1124,10 +1128,10 @@ mod tests {
                 app.open_in_editor(PathBuf::from(format!("/d/{i}.txt")), None, false);
             }
             assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(2)), "the block's editor has the keys");
-            assert_eq!(requests(&mut peer), [call("/d/0.txt", 0, false, 1)], "the first alone");
+            assert_eq!(requests(&mut peer), [call("/d/0.txt", 0, 1)], "the first alone");
             peer.write_all(br#"[-1,"done"]"#).unwrap();
             tick_for(app, Duration::from_millis(100));
-            assert_eq!(requests(&mut peer), [call("/d/49.txt", 0, false, 2)], "then the latest, and nothing between");
+            assert_eq!(requests(&mut peer), [call("/d/49.txt", 0, 2)], "then the latest, and nothing between");
             assert!(log().contains("file opened in the editor pane"), "{}", log());
             assert!(!log().contains("/d/"), "no path in the log");
         });
@@ -1142,7 +1146,7 @@ mod tests {
             assert_eq!(requests(&mut peer).len(), 1);
             app.editors.channels.get_mut(&2).unwrap().sent.as_mut().unwrap().1 = ago(ANSWER);
             app.tick_editor();
-            assert_eq!(requests(&mut peer), [call("/d/b.txt", 3, false, 2)], "the next one goes");
+            assert_eq!(requests(&mut peer), [call("/d/b.txt", 3, 2)], "the next one goes");
             assert!(log().contains("pane 2: its editor did not answer an open within 2 s"), "{}", log());
             peer.write_all(br#"[-1,"readonly"][-9,"readonly"]"#).unwrap();
             tick_for(app, Duration::from_millis(100));
@@ -1176,7 +1180,7 @@ mod tests {
             let ended = "Editing is off: the connection to nvim ended. Close this editor and open the file again.";
             assert_eq!(shows(app), (true, Some(ended.to_string())), "the preview, with why on top");
             assert_eq!((app.next_id, app.editors.wanted.len()), (next, 0), "no pane opens on its own, and nothing waits");
-            app.select_text(Path::new("/d/b.txt"));
+            app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
             assert_eq!(shows(app), (true, Some(ended.to_string())), "every time");
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, true);
             assert!(tried(app, "vim", Path::new("/d/a.txt"), true), "Open in new editor pane still opens one: {:?}", app.notice);
@@ -1190,12 +1194,12 @@ mod tests {
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
             assert_eq!(requests(&mut peer).len(), 1);
             let conn = app.editors.channels[&2].conn();
-            app.editors.tx.send(Said::Reply { pane: 2, conn: conn + 1000, id: 1, result: Opened::ReadOnly(false) }).unwrap();
+            app.editors.tx.send(Said::Reply { pane: 2, conn: conn + 1000, id: 1, result: Answer::ReadOnly }).unwrap();
             app.editors.tx.send(Said::Gone { pane: 2, conn: conn + 1000, why: Some("x".into()) }).unwrap();
             app.tick_editor();
             assert_eq!(app.notice, None);
             assert!(app.editors.channels.get(&2).is_some_and(|c| c.sent.is_some()), "still connected, the request still in flight");
-            app.editors.tx.send(Said::Reply { pane: 2, conn, id: 1, result: Opened::ReadOnly(false) }).unwrap();
+            app.editors.tx.send(Said::Reply { pane: 2, conn, id: 1, result: Answer::ReadOnly }).unwrap();
             app.tick_editor();
             assert_eq!(app.notice.as_deref(), Some(READ_ONLY), "the same answer on its own connection");
         });
@@ -1231,12 +1235,12 @@ mod tests {
             app.tick_editor();
             assert_eq!(app.notice, None, "no notice: the preview says it");
             assert!(log().contains("pane 2: its editor did not connect within 2 s"), "{}", log());
-            app.select_text(Path::new("/d/b.txt"));
+            app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
             assert_eq!(shows(app), (true, Some("vim did not connect to nerd: close this editor and open the file again.".into())));
             let mut peer = fake_channel(app, Wire::Json);
             app.editors.lost.remove(&2);
             app.editor_send(2);
-            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, false, 1)], "the file waited for it");
+            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, 1)], "the file waited for it");
         });
     }
 
@@ -1254,17 +1258,17 @@ mod tests {
                 let mut peer = fake_channel(app, Wire::Json);
                 app.pane_mut(2).unwrap().isolation = editor.clone();
                 app.spaces[0].tabs[0].isolation_new = Some(tab.clone());
-                app.select_text(Path::new("/d/a.txt"));
-                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "{editor:?} under {tab:?}: the preview, with why on top");
+                app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "{editor:?} under {tab:?}: an explicit open shows the preview, with why on top");
                 app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
-                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "an explicit open too");
+                assert_eq!(shows(app), (true, Some(WIDER.to_string())), "every time");
                 assert_eq!((requests(&mut peer), app.next_id, app.editors.wanted.len()), (Vec::new(), 3, 0), "nothing sent, no pane opens on its own");
             });
         }
         with_app("account", "vim", |app| {
             let mut peer = fake_channel(app, Wire::Json);
             app.spaces[0].tabs[0].isolation_new = Some(iso(Files::Account("scout".into()), Network::Open));
-            app.select_text(Path::new("/d/a.txt"));
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
             assert_eq!(shows(app), (true, Some(ACCOUNT.to_string())), "a tab set to another account says so");
             assert!(requests(&mut peer).is_empty(), "nothing sent");
         });
@@ -1278,8 +1282,8 @@ mod tests {
                 let mut peer = fake_channel(app, Wire::Json);
                 app.pane_mut(2).unwrap().isolation = editor.clone();
                 app.spaces[0].isolation_new = Some(tab.clone());
-                app.select_text(Path::new("/d/a.txt"));
-                assert_eq!((shows(app), requests(&mut peer)), ((false, None), vec![call("/d/a.txt", 0, true, 1)]), "{editor:?} under {tab:?}");
+                app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+                assert_eq!((shows(app), requests(&mut peer)), ((false, None), vec![call("/d/a.txt", 0, 1)]), "{editor:?} under {tab:?}");
             });
         }
     }
@@ -1302,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn with_the_socket_off_a_selection_shows_why_in_the_preview_and_only_an_explicit_open_starts_an_editor() {
+    fn with_the_socket_off_an_open_shows_why_in_the_preview_and_only_an_explicit_open_starts_an_editor() {
         let long = PathBuf::from(format!("/private/tmp/{}.esock", "n".repeat(100)));
         let e = crate::esock::bind(&long).unwrap_err();
         assert_eq!(off_line(long.as_os_str().len(), &e.to_string()), "Editing is off: nerd's editor socket path is 119 bytes, macOS allows 103. Use a shorter NERD_STATE_DIR, then restart nerd.");
@@ -1316,8 +1320,8 @@ mod tests {
             assert!(app.editors.wanted.is_empty(), "nothing waits for an editor that cannot connect");
             app.spaces[0].files.editors.remove(2);
             let next = app.next_id;
-            app.select_text(Path::new("/d/b.txt"));
-            assert_eq!((app.next_id, shows(app)), (next, (true, Some(why))), "no editor starts on a selection");
+            app.selection_moved();
+            assert_eq!((app.next_id, shows(app)), (next, (true, None)), "a selection only shows the file");
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
             assert!(tried(app, "vim", Path::new("/d/a.txt"), false), "an explicit open starts one: {:?}", app.notice);
             assert!(!app.notice.as_deref().unwrap_or_default().contains("--cmd"), "no bootstrap");
@@ -1457,28 +1461,99 @@ mod tests {
         });
     }
 
+    /// The files block editor 2 has unsaved changes in, as nerd last heard: what `✎` marks.
+    fn pencils(app: &App) -> Vec<String> {
+        app.spaces[0].files.editors.modified.get(&2).into_iter().flatten().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+
+    /// The fake editor answers `answer` and nerd reads it.
+    fn answer(app: &mut App, peer: &mut UnixStream, answer: &str) {
+        peer.write_all(answer.as_bytes()).unwrap();
+        tick_for(app, Duration::from_millis(50));
+    }
+
     #[test]
-    fn what_an_editor_holds_follows_its_answers_as_the_editor_wipes_a_selections_file() {
-        with_app("held-files", "vim", |app| {
-            let held = |app: &App| {
-                let e = &app.spaces[0].files.editors;
-                (e.opened[&2].iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(), e.selected.get(&2).map(|p| p.to_string_lossy().into_owned()))
-            };
-            let p = PathBuf::from;
-            app.opened_in(2, p("/x"), false, false);
-            assert_eq!(held(app), (vec!["/x".into()], None), "an explicit open");
-            app.opened_in(2, p("/a"), true, false);
-            assert_eq!(held(app), (vec!["/a".into(), "/x".into()], Some("/a".into())), "a selection's file, fresh");
-            app.opened_in(2, p("/b"), true, true);
-            assert_eq!(held(app), (vec!["/b".into(), "/x".into()], Some("/b".into())), "the editor wiped /a");
-            app.opened_in(2, p("/c"), true, false);
-            assert_eq!(held(app), (vec!["/b".into(), "/c".into(), "/x".into()], Some("/c".into())), "/b kept: changed, or shown elsewhere");
-            app.opened_in(2, p("/c"), true, false);
-            assert_eq!(held(app).1.as_deref(), Some("/c"), "selected again, still the selection's");
-            app.opened_in(2, p("/c"), false, false);
-            assert_eq!(held(app).1, None, "an explicit open keeps it for good");
-            app.opened_in(2, p("/x"), true, true);
-            assert_eq!(held(app), (vec!["/b".into(), "/c".into(), "/x".into()], None), "a file it held before is no selection's");
+    fn the_editor_is_asked_which_files_are_modified_after_each_open_and_once_a_second_and_the_pencil_follows_its_answer() {
+        with_app("status", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            tick_for(app, Duration::from_millis(50));
+            assert_eq!(requests(&mut peer), Vec::<serde_json::Value>::new(), "an editor that holds no file nerd sent is asked nothing");
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, 1)]);
+            answer(app, &mut peer, r#"[-1,"done"]"#);
+            assert_eq!(requests(&mut peer), [status(&["/d/a.txt"], 2)], "asked right after the open's answer");
+            assert!(pencils(app).is_empty(), "an open alone is no change");
+            answer(app, &mut peer, "[-2,[true]]");
+            assert_eq!(pencils(app), ["/d/a.txt"], "the editor says it has unsaved changes");
+            tick_for(app, Duration::from_millis(300));
+            assert_eq!(requests(&mut peer), Vec::<serde_json::Value>::new(), "not again within a second");
+            app.editors.asked.insert(2, ago(STATUS));
+            app.tick_editor();
+            assert_eq!(requests(&mut peer), [status(&["/d/a.txt"], 3)], "about once a second");
+            answer(app, &mut peer, "[-3,[false]]");
+            assert!(pencils(app).is_empty(), "saved: the mark goes");
+            assert!(log().contains("file opened in the editor pane") && !log().contains("/d/"), "no path in the log: {}", log());
+        });
+    }
+
+    #[test]
+    fn an_open_never_waits_behind_the_question_about_modified_files_whose_late_answer_is_passed_over() {
+        with_app("status-order", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            answer(app, &mut peer, r#"[-1,"done"]"#);
+            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, 1), status(&["/d/a.txt"], 2)]);
+            app.open_in_editor(PathBuf::from("/d/b.txt"), Some(4), false);
+            assert_eq!(requests(&mut peer), [call("/d/b.txt", 4, 3)], "the open goes at once, the question unanswered");
+            answer(app, &mut peer, "[-2,[true]]");
+            assert!(pencils(app).is_empty(), "the answer to the question given up is passed over");
+            assert!(app.editors.channels[&2].sent.is_some_and(|(id, _)| id == 3), "the open is still in flight");
+            app.open_in_editor(PathBuf::from("/d/c.txt"), None, false);
+            assert_eq!(requests(&mut peer), Vec::<serde_json::Value>::new(), "an open waits behind an open");
+            answer(app, &mut peer, r#"[-3,"done"]"#);
+            assert_eq!(requests(&mut peer), [call("/d/c.txt", 0, 4)], "the next open before any question");
+            answer(app, &mut peer, r#"[-4,"done"]"#);
+            assert_eq!(requests(&mut peer), [status(&["/d/a.txt", "/d/b.txt", "/d/c.txt"], 5)], "then the question, about every file sent, in order");
+            app.editors.channels.get_mut(&2).unwrap().sent.as_mut().unwrap().1 = ago(ANSWER);
+            app.tick_editor();
+            assert!(app.editors.channels[&2].sent.is_none(), "a question unanswered for 2 s is given up");
+            assert!(log().contains("pane 2: its editor did not say which files are modified within 2 s"), "{}", log());
+            answer(app, &mut peer, "[-5,[true,true,true]]");
+            assert!(pencils(app).is_empty(), "and its late answer passed over");
+        });
+    }
+
+    #[test]
+    fn an_answer_about_modified_files_that_is_not_a_list_of_booleans_of_its_length_changes_no_pencil() {
+        with_app("status-bad", "vim", |app| {
+            let mut peer = fake_channel(app, Wire::Json);
+            app.open_in_editor(PathBuf::from("/d/a.txt"), None, false);
+            answer(app, &mut peer, r#"[-1,"done"]"#);
+            assert_eq!(requests(&mut peer), [call("/d/a.txt", 0, 1), status(&["/d/a.txt"], 2)]);
+            answer(app, &mut peer, "[-2,[true]]");
+            assert_eq!(pencils(app), ["/d/a.txt"]);
+            let mut id = 3;
+            for bad in ["[true,false]", "[false,true]", "[]", "[1]", r#"["true"]"#, "[null]", "[[true]]", "true", r#""done""#, r#"{"a":true}"#, r#""ERROR""#] {
+                app.editors.asked.insert(2, ago(STATUS));
+                app.tick_editor();
+                assert_eq!(requests(&mut peer), [status(&["/d/a.txt"], id)], "{bad}");
+                answer(app, &mut peer, &format!("[-{id},{bad}]"));
+                assert_eq!(pencils(app), ["/d/a.txt"], "{bad}: no change");
+                assert!(app.editors.channels.get(&2).is_some_and(|c| c.sent.is_none()), "{bad}: the channel stays, nothing in flight");
+                id += 1;
+            }
+            assert!(log().contains("pane 2: its editor's answer about modified files was not one boolean for each file asked about"), "{}", log());
+            app.open_in_editor(PathBuf::from("/d/b.txt"), None, false);
+            assert_eq!(requests(&mut peer), [call("/d/b.txt", 0, id)]);
+            answer(app, &mut peer, &format!("[-{id},[true]]"));
+            assert!(log().contains("pane 2: its editor could not open the file"), "booleans are no answer to an open: {}", log());
+            id += 2;
+            assert_eq!(requests(&mut peer), [status(&["/d/a.txt", "/d/b.txt"], id - 1)]);
+            let long = format!("[-{},[{}true]]", id - 1, "true,".repeat(1000));
+            answer(app, &mut peer, &long);
+            assert!(!app.editors.channels.contains_key(&2), "over the frame limit: the channel closes, as for any message");
+            assert!(log().contains("pane 2: its editor's channel closed: a message over 4096 bytes"), "{}", log());
+            assert_eq!(pencils(app), ["/d/a.txt"], "no change");
         });
     }
 
@@ -1731,69 +1806,57 @@ mod tests {
         });
     }
 
-    /// A real editor started as nerd starts it, browsed by selection: the file a selection opened is wiped when the
-    /// next one shows, unless it was changed (even when undone), is shown in another window, or was opened explicitly;
-    /// what nerd marks as held follows.
-    fn by_selection(name: &str) {
+    /// A real editor started as nerd starts it says which of the files nerd sent it have unsaved changes: a file
+    /// changed through its terminal, kept hidden when another opens, saved, and one no longer loaded.
+    fn by_status(name: &str) {
         let Some(exe) = program(name) else { return };
-        crate::session::tests::with_temp_state_dir(&format!("editor-select-{name}"), || {
+        crate::session::tests::with_temp_state_dir(&format!("editor-status-{name}"), || {
             let dir = short_dir();
             let mut leaves = Leaves(dir.clone(), Vec::new());
-            for f in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            for f in ["a", "b"] {
                 std::fs::write(dir.join(format!("{f}.txt")), format!("{f}\n")).unwrap();
             }
             let mut app = App::new(Config::default());
             app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", true, &mut leaves);
-            let select = |app: &mut App, f: &str| {
-                app.select_text(&dir.join(f));
-                wait(app, "the editor answered", answered);
+            app.spaces[0].files.editors.opened.insert(2, [dir.join("notes.txt")].into());
+            let marked = |app: &App| -> Vec<String> {
+                app.spaces[0].files.editors.modified.get(&2).into_iter().flatten().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
             };
-            let buffers = "join(sort(map(getbufinfo({'buflisted': 1}), 'fnamemodify(v:val.name, \":t\")')), ',')";
-            select(&mut app, "a.txt");
-            assert_eq!(ed.probe(&dir, buffers), "a.txt,notes.txt", "{name}");
-            select(&mut app, "b.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,notes.txt", "{name}: the selection's untouched file is wiped");
+            let ask_until = |app: &mut App, what: &str, want: &[&str]| {
+                app.editors.asked.insert(2, ago(STATUS));
+                wait(app, what, |a| marked(a) == want);
+            };
+            open_and_wait(&mut app, &dir.join("a.txt"));
+            assert!(marked(&app).is_empty(), "{name}: opened, not changed");
             ed.keys(b"ihello\x1b");
-            select(&mut app, "c.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,c.txt,notes.txt", "{name}: a modified one is kept");
-            assert_eq!(ed.probe(&dir, "getbufvar(bufnr('b.txt'), '&modified')"), "1", "{name}: with its text");
-            select(&mut app, "d.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,d.txt,notes.txt", "{name}");
-            open_and_wait(&mut app, &dir.join("e.txt"));
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,e.txt,notes.txt", "{name}: an explicit open replaces a selection's file too");
-            select(&mut app, "f.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,e.txt,f.txt,notes.txt", "{name}: an explicit open is never wiped");
-            ed.keys(b"ix\x1bu");
-            assert_eq!(ed.probe(&dir, "&modified"), "0", "{name}: undone");
-            select(&mut app, "g.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,e.txt,f.txt,g.txt,notes.txt", "{name}: changed since it opened, though undone");
-            ed.keys(b":split\r");
-            select(&mut app, "h.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,e.txt,f.txt,g.txt,h.txt,notes.txt", "{name}: shown in another window");
-            ed.keys(b":only\r");
-            select(&mut app, "i.txt");
-            assert_eq!(ed.probe(&dir, buffers), "b.txt,e.txt,f.txt,g.txt,i.txt,notes.txt", "{name}");
-            let held: Vec<String> = app.spaces[0].files.editors.opened[&2].iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-            assert_eq!(held, ["b.txt", "e.txt", "f.txt", "g.txt", "i.txt"], "{name}: nerd's ✎ follows what the editor holds");
-            assert!(log().contains("file opened in the editor pane (selection)"), "{}", log());
+            ask_until(&mut app, "the change typed into a.txt", &["a.txt"]);
+            open_and_wait(&mut app, &dir.join("b.txt"));
+            assert_eq!(marked(&app), ["a.txt"], "{name}: asked right after the open, a.txt kept hidden with its change");
+            ed.keys(b":wa\r");
+            ask_until(&mut app, "saved", &[]);
+            ed.keys(b"ix\x1b");
+            ask_until(&mut app, "the change typed into b.txt", &["b.txt"]);
+            ed.keys(b":bwipeout!\r");
+            ask_until(&mut app, "b.txt no longer loaded", &[]);
+            assert!(!log().contains("its editor's answer about modified files"), "{name}: {}", log());
             ed.keys(b":qa!\r");
         });
     }
 
     #[test]
-    fn a_real_vim_wipes_only_untouched_files_a_selection_opened() {
-        by_selection("vim");
+    fn a_real_vim_says_which_files_it_has_unsaved() {
+        by_status("vim");
     }
 
     #[test]
-    fn a_real_vi_wipes_only_untouched_files_a_selection_opened() {
-        by_selection("vi");
+    fn a_real_vi_says_which_files_it_has_unsaved() {
+        by_status("vi");
     }
 
     #[test]
-    fn a_real_nvim_wipes_only_untouched_files_a_selection_opened() {
-        by_selection("nvim");
+    fn a_real_nvim_says_which_files_it_has_unsaved() {
+        by_status("nvim");
     }
 
     #[test]
@@ -1856,7 +1919,7 @@ mod tests {
             open_and_wait(&mut old, &dir.join("before.txt"));
             let panes = old.handover_panes().unwrap();
             let ph = panes.iter().find(|p| p.id == 2).unwrap().clone();
-            assert!(ph.channel.is_some() && ph.channel_next == 2, "{name}: {ph:?}");
+            assert!(ph.channel.is_some() && ph.channel_next == 3, "{name}: an open and the question after it: {ph:?}");
             let snapshot = old.snapshot();
             // What exec does to this build: its threads stop and nothing of it closes the descriptors handed over.
             old.editors.channels.clear();
@@ -1878,7 +1941,7 @@ mod tests {
             };
             let mut new = App::new(Config::default());
             assert!(new.adopt(&h));
-            assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(2), "{name}: ids go on");
+            assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(3), "{name}: ids go on");
             let after = dir.join("after.txt");
             open_and_wait(&mut new, &after);
             assert_eq!(new.notice, None, "{name}");
@@ -1941,7 +2004,6 @@ mod tests {
             e.layout.as_mut().unwrap().focus(2);
             e.opened.insert(2, [PathBuf::from("/x"), PathBuf::from("/y")].into());
             e.shown.insert(2, PathBuf::from("/y"));
-            e.selected.insert(2, PathBuf::from("/y"));
             e.shown.insert(3, PathBuf::from("/z"));
             let (ours, _editor) = UnixStream::pair().unwrap();
             old.editors.channels.insert(2, Channel::open(ours, Wire::Json, 5, 2, old.editors.tx.clone(), old.bell.clone()).unwrap());
@@ -1954,7 +2016,12 @@ mod tests {
             old.editors.channels.clear();
             std::mem::forget(old);
             let h = crate::session::Handover {
-                snapshot: serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap(),
+                snapshot: {
+                    // An older build also handed over the file a selection opened in each editor: still read.
+                    let mut v = serde_json::to_value(&snapshot).unwrap();
+                    v["spaces"][0]["files"]["selected"] = serde_json::json!({"2": "/y"});
+                    serde_json::from_value(v).unwrap()
+                },
                 panes,
                 broker_fd: -1,
                 broker_pid: 0,
@@ -1974,7 +2041,7 @@ mod tests {
             assert_eq!(e.layout.as_ref().map(|l| (l.pane_ids(), l.focused())), Some((vec![2], 2)));
             assert_eq!(e.opened.get(&2).map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec![PathBuf::from("/x"), PathBuf::from("/y")]), "what it opened came along");
             let one = HashMap::from([(2, PathBuf::from("/y"))]);
-            assert_eq!((&e.shown, &e.selected), (&one, &one), "what it shows and the selection's file, for no pane left behind");
+            assert_eq!(e.shown, one, "what it shows, for no pane left behind");
             assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(5), "its channel and next id came with it");
             assert!(new.pane(1).is_some() && new.pane(3).is_none());
             assert!(new.all_panes().filter(|p| new.locate(p.id) == Some(Place::Files(0))).all(|p| started_editor(&p.argv)), "no shell in the block");
@@ -2091,7 +2158,7 @@ mod tests {
             events += &format!("{now}\ta1\tstart\tt5\tMultiEdit\t{}/src/x.rs\t\n{now}\ta1\tok\tt5\tdone\n", dir.display());
             assert_eq!(hook_said(app, &events, 7).as_deref(), Some(said), "a subagent's");
             tick_for(app, Duration::from_millis(50));
-            assert_eq!(requests(&mut peer), Vec::<serde_json::Value>::new(), "nothing is sent to the editor");
+            assert!(requests(&mut peer).iter().all(|r| r[1] == "NerdModified"), "no file is sent to the editor: it is only asked which files are modified");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

@@ -131,9 +131,7 @@ impl App {
         {
             let before = super::editor::tree_at(tree);
             let outcome = tree.key(&self.view.tree, k);
-            let moves = matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End)
-                && !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SUPER);
-            self.after_tree_act(before, moves);
+            self.after_tree_act(before);
             self.tree_outcome(outcome);
             self.dirty = true;
             return;
@@ -810,9 +808,8 @@ impl App {
                     self.focus = Focus::Tree;
                 }
                 let before = super::editor::tree_at(tree);
-                let click = ev.kind == MouseEventKind::Down(MouseButton::Left) && ev.modifiers.is_empty() && tree.row_at(&self.view.tree, ev.column, ev.row).is_some();
                 let outcome = tree.mouse(&mut self.view.tree, ev, r, self.view.preview_rect);
-                self.after_tree_act(before, click);
+                self.after_tree_act(before);
                 self.tree_outcome(outcome);
                 self.dirty = true;
                 return;
@@ -1205,12 +1202,14 @@ impl App {
         // The file tree first: it sits on top of the pane area's right edge.
         let on_tree = self.on_block_frame(x, y) || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
         if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
-            // The row is selected for its menu, and nothing opens.
+            // The row is selected for its menu and shows in the preview; nothing opens.
+            let before = super::editor::tree_at(tree);
             tree.select_at(&self.view.tree, x, y);
             // Over the preview, the menu is for what it shows: the file Ctrl+click set aside, else the selection's folder.
             let (path, is_dir) = tree.row_at(&self.view.tree, x, y)
                 .or_else(|| tree.aside().filter(|_| self.view.preview_rect.is_some_and(|r| inside(r, x, y))).map(|p| (p.to_path_buf(), false)))
                 .unwrap_or_else(|| (tree.selected_dir(), true));
+            self.after_tree_act(before);
             self.focus = Focus::Tree;
             self.overlay = self.tree_menu(path, is_dir, at);
             self.dirty = true;
@@ -1280,7 +1279,9 @@ impl App {
             && self.tree_drawn()
             && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut)
         {
+            let before = super::editor::tree_at(tree);
             tree.paste(&line);
+            self.after_tree_act(before);
             self.dirty = true;
             return;
         }

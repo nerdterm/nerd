@@ -246,7 +246,7 @@ menu's. `agent_state` fires when a pane's agent
 or its state changes; the states are `working`, `idle`, `blocked`, `done`, `failed`, `unknown`. `pane_cwd` fires when a pane's shell has moved to another folder, as nerd reads it once a second; a plugin that
 started later hears the folder a pane is in now in its `pane_opened`. `file_chosen` fires when
 a file is opened from the tree, in the editor, the preview or with the system: `return`, a double click, Open in editor,
-Open in new editor pane, Open in its app. A file a selection shows in the tree's editor or preview fires nothing. Whenever a plugin connects, every pane
+Open in new editor pane, Open in its app. A file a selection shows in the preview fires nothing. Whenever a plugin connects, every pane
 already open is a `pane_opened` with the folder it is in now, and every agent's state an `agent_state`. `preview_request`, `panel_opened` and `panel_item` are below.
 
 Messages, plugin to server:

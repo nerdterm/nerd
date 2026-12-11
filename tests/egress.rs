@@ -59,7 +59,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/app/input.rs", "mouse", "pty-write", "", "pane", "your mouse, to a program that asked for it"),
     ("src/app/input.rs", "paste_into", "pty-write", "", "pane", "what you paste, and a message nerd types into an agent's pane at its idle prompt, its frame first"),
     ("src/app/deliver.rs", "submit_typed", "pty-write", "", "pane", "the carriage return 150 ms after a typed message"),
-    ("src/app/editor.rs", "block_editor", "pane-open", "argv", "pane", "an editor pane in the file block for a text file you select or open in the file tree, or whose path you Ctrl+click in a pane, told to connect to nerd's editor socket"),
+    ("src/app/editor.rs", "block_editor", "pane-open", "argv", "pane", "an editor pane in the file block for a text file you open in the file tree, or whose path you Ctrl+click in a pane, told to connect to nerd's editor socket"),
     ("src/hook.rs", "relay_cmd", "spawn", "\"/bin/sh\"", "pane", "the hook's answer for an isolated pane: a waiting message or nerd's note, handed to the agent"),
     // local: these never leave the Mac.
     ("src/app/remote.rs", "open_outside_tmux", "pty-spawn", "", "local", "opens a terminal window for a nerd on this Mac"),
@@ -456,7 +456,8 @@ fn the_pane_paragraph_names_the_editor_socket_and_no_typing_into_editors() {
     let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
     assert!(row.contains("editor socket") && row.contains("requests to open a file"), "the editor's channel is a door into a pane: {row}");
     assert!(row.contains("types nothing into it") && !row.contains("`:tabedit`"), "nerd no longer types into editors: {row}");
-    assert!(row.contains("A text file you select in the file tree") && row.contains("on each selection of a text file"), "a selection, not only a click, opens an editor and sends it files: {row}");
+    assert!(row.contains("A text file you open in the file tree") && row.contains("selecting a file only shows it in nerd's preview and never reaches an editor"), "only an open reaches an editor, never a selection: {row}");
+    assert!(row.contains("which of those files (by path, at most 256) have unsaved changes"), "the question about unsaved changes is a request into the editor too: {row}");
     assert!(row.contains("a text file's path you Ctrl+click in a pane") && row.contains("each Ctrl+click on a text file's path"), "Ctrl+click on a path opens an editor and sends it the file: {row}");
     let link = doc.lines().find(|l| l.contains("<!-- egress:link -->")).expect("the egress:link row");
     assert!(link.contains("A text file's path you Ctrl+click in a pane is not this row"), "such a click no longer opens the file in its app: {link}");

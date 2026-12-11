@@ -245,9 +245,7 @@ pub struct Files {
     pub(super) over: bool,
     /// On top of the preview while it shows a text file because the block's editor cannot take it: why, and the fix.
     pub(super) unreachable: Option<String>,
-    /// The person's latest selection, waiting for the preview worker to say whether it is text.
-    pub(super) picked: Option<PathBuf>,
-    /// An explicit open waiting for the same, with its line.
+    /// An explicit open waiting for the preview worker to say whether its file is text, with its line.
     pub(super) opening: Option<(PathBuf, Option<u32>)>,
 }
 
@@ -257,13 +255,13 @@ pub struct BlockEditors {
     /// None while the block holds no editor: a layout cannot be empty.
     pub layout: Option<Layout>,
     pub panes: HashMap<PaneId, Pane>,
-    /// The files each editor holds, as far as its answers tell: opened, and not wiped as a selection's.
+    /// The files each editor opened at nerd's request, as its answers tell.
     // ceiling: a file closed inside the editor by its own command stays here; the way past is the editor telling nerd.
     pub opened: HashMap<PaneId, std::collections::BTreeSet<PathBuf>>,
     /// The file nerd last sent each editor: Split opens it in a new editor.
     pub shown: HashMap<PaneId, PathBuf>,
-    /// The file a selection opened in each editor, which the editor wipes when the next one shows and it is untouched.
-    pub selected: HashMap<PaneId, PathBuf>,
+    /// The files each editor last said it has unsaved changes in: `✎` in the tree.
+    pub modified: HashMap<PaneId, std::collections::BTreeSet<PathBuf>>,
 }
 
 impl BlockEditors {
@@ -288,7 +286,7 @@ impl BlockEditors {
         let pane = self.panes.remove(&id)?;
         self.opened.remove(&id);
         self.shown.remove(&id);
-        self.selected.remove(&id);
+        self.modified.remove(&id);
         if let Some(l) = self.layout.as_mut().filter(|l| l.pane_count() > 1) {
             l.close(id);
         } else {
@@ -863,7 +861,6 @@ fn files_snapshot(f: &Files) -> crate::session::FilesSnapshot {
         panes: e.panes.values().map(pane_snapshot).collect(),
         opened: e.opened.iter().map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect(),
         shown: e.shown.iter().map(|(id, p)| (*id, p.clone())).collect(),
-        selected: e.selected.iter().map(|(id, p)| (*id, p.clone())).collect(),
     }
 }
 

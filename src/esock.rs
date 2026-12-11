@@ -22,23 +22,19 @@ pub const SUN_PATH: usize = 104;
 
 /// nvim: connects back for msgpack-RPC; a missing variable or socket leaves the editor as it was.
 pub const NVIM_BOOT: &str = "lua local p = os.getenv('NERD_ESOCK'); if p and p ~= '' then pcall(vim.fn.sockconnect, 'pipe', p, {rpc = true}) end";
-/// vim and vi: one line each, `.` and `execute` only, so `compatible` reads them too.
-/// `s`: a selection opened it. The file the previous selection opened is wiped once another shows, while it is
-/// unmodified, in no window and unchanged since (its `changedtick`); a file opened otherwise never is.
-pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l, s)\nlet g:nerd_ro = 0\naugroup nerd_open_once\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\nlet last = bufnr('$')\ntry\nlet nb = bufadd(a:p)\nlet nw = win_findbuf(nb)\nif empty(nw) | execute 'silent hide buffer ' . nb | else | call win_gotoid(nw[0]) | endif\ncall setbufvar(nb, '&buflisted', 1)\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd_open_once\nendtry\nif r ==# 'error' | return r | endif\nlet o = get(g:, 'nerd_sel', [0, 0])\nlet w = ''\nif o[0] > 0 && o[0] != nb && bufexists(o[0]) && !getbufvar(o[0], '&modified') && empty(win_findbuf(o[0])) && getbufvar(o[0], 'changedtick') == o[1]\nsilent! execute 'bwipeout ' . o[0]\nif !bufexists(o[0]) | let w = ' wiped' | endif\nendif\nlet g:nerd_sel = a:s && nb > last ? [nb, getbufvar(nb, 'changedtick')] : a:s && o[0] == nb ? o : [0, 0]\nreturn (g:nerd_ro ? 'readonly' : 'done') . w\nendfunction""#;
+/// vim and vi: one line each, `.` and `execute` only, so `compatible` reads them too. `NerdOpen` passes over the third
+/// argument an editor an older build started still takes; `NerdModified` says which of the files named are modified.
+pub const VIM_FN: &str = r#"execute "function! NerdOpen(p, l, ...)\nlet g:nerd_ro = 0\naugroup nerd_open_once\nautocmd!\nautocmd SwapExists * ++once let v:swapchoice = 'o' | let g:nerd_ro = 1\naugroup END\nlet r = 'done'\ntry\nlet nb = bufadd(a:p)\nlet nw = win_findbuf(nb)\nif empty(nw) | execute 'silent hide buffer ' . nb | else | call win_gotoid(nw[0]) | endif\ncall setbufvar(nb, '&buflisted', 1)\nif a:l > 0 | call cursor(a:l, 1) | endif\ncatch\nlet r = 'error'\nfinally\nautocmd! nerd_open_once\nendtry\nif r ==# 'error' | return r | endif\nreturn g:nerd_ro ? 'readonly' : 'done'\nendfunction\nfunction! NerdModified(ps)\nlet m = {}\nfor i in getbufinfo()\nif i.loaded && i.name !=# '' | let m[i.name] = i.changed | endif\nendfor\nreturn map(copy(a:ps), {_, p -> get(m, fnamemodify(p, ':p'), 0) ? v:true : v:false})\nendfunction""#;
 pub const VIM_BOOT: &str = "if has('channel') && !empty($NERD_ESOCK) | silent! let g:nerd_ch = ch_open('unix:' . $NERD_ESOCK, {'mode': 'json'}) | endif";
 /// What nvim runs for each open: the file in the window showing it, else in the current one, listed as `:edit` lists
 /// it, read-only when a swap file would ask; `bufadd` and `:buffer` leave 'wildignore' and the argument list alone.
-/// The previous selection's file goes as in `VIM_FN`.
 // ceiling: nvim fires no SwapExists for an RPC open, so its own swap named other than `.swp`, with the `.swp` beside it naming this file, stands for "a swap file exists"; the way past is nvim firing SwapExists for RPC opens.
-const LUA: &str = "local p, l, s = ...
+const LUA: &str = "local p, l = ...
 local ro = false
-local last = vim.fn.bufnr('$')
-local b
 local g = vim.api.nvim_create_augroup('nerd_open_once', {clear = true})
 vim.api.nvim_create_autocmd('SwapExists', {group = g, once = true, callback = function() vim.v.swapchoice = 'o'; ro = true end})
 local ok = pcall(function()
-  b = vim.fn.bufadd(p)
+  local b = vim.fn.bufadd(p)
   local w = vim.fn.win_findbuf(b)
   if #w > 0 then vim.api.nvim_set_current_win(w[1]) else vim.cmd('silent hide buffer ' .. b) end
   vim.bo[b].buflisted = true
@@ -55,14 +51,18 @@ if not ro and sw ~= '' and not vim.endswith(sw, '.swp') and not vim.o.shortmess:
   if mine then vim.bo.readonly = true; ro = true end
 end
 if l then pcall(vim.api.nvim_win_set_cursor, 0, {l, 0}) end
-local o = vim.g.nerd_sel or {0, 0}
-local w = ''
-if o[1] > 0 and o[1] ~= b and vim.api.nvim_buf_is_valid(o[1]) and not vim.bo[o[1]].modified and #vim.fn.win_findbuf(o[1]) == 0 and vim.api.nvim_buf_get_changedtick(o[1]) == o[2] then
-  pcall(vim.api.nvim_buf_delete, o[1], {})
-  if not vim.api.nvim_buf_is_valid(o[1]) then w = ' wiped' end
+return ro and 'readonly' or 'done'";
+/// What nvim runs to say which of the files named are loaded and modified, in their order.
+const MODIFIED: &str = "local ps = ...
+local m = {}
+for _, b in ipairs(vim.api.nvim_list_bufs()) do
+  if vim.api.nvim_buf_is_loaded(b) then m[vim.api.nvim_buf_get_name(b)] = vim.bo[b].modified end
 end
-if s and b > last then vim.g.nerd_sel = {b, vim.api.nvim_buf_get_changedtick(b)} elseif not (s and o[1] == b) then vim.g.nerd_sel = {0, 0} end
-return (ro and 'readonly' or 'done') .. w";
+local r = {}
+for i, p in ipairs(ps) do r[i] = m[vim.fn.fnamemodify(p, ':p')] == true end
+return r";
+/// The most files one question about modified files names: the longest answer, `false,` for each, stays under `FRAME`.
+pub const ASKED: usize = 256;
 
 /// How an editor speaks on its channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,22 +73,22 @@ pub enum Wire {
     Json,
 }
 
-/// The answer to an open request: exactly one of the editor's fixed words, else an error. `true`: the file the
-/// previous selection opened was wiped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Opened {
-    Done(bool),
-    ReadOnly(bool),
+/// An editor's answer: an open's fixed word, or the list of booleans a question about modified files gets; anything
+/// else is an error. Whether it answers the request asked, and at its length, is the app's to check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Done,
+    ReadOnly,
+    Modified(Vec<bool>),
     Error,
 }
 
-fn opened(word: &[u8]) -> Opened {
+fn opened(word: &[u8]) -> Answer {
     match word {
-        b"done" => Opened::Done(false),
-        b"readonly" => Opened::ReadOnly(false),
-        b"done wiped" => Opened::Done(true),
-        b"readonly wiped" => Opened::ReadOnly(true),
-        _ => Opened::Error,
+        // An editor an older build started may still add ` wiped`.
+        b"done" | b"done wiped" => Answer::Done,
+        b"readonly" | b"readonly wiped" => Answer::ReadOnly,
+        _ => Answer::Error,
     }
 }
 
@@ -138,7 +138,7 @@ fn admitted(uid: Option<u32>, owner: u32) -> bool {
 pub enum Said {
     Hello(Hello),
     /// The answer to request `id` on connection `conn`.
-    Reply { pane: PaneId, conn: u64, id: u32, result: Opened },
+    Reply { pane: PaneId, conn: u64, id: u32, result: Answer },
     /// The connection ended; `why` when the editor broke a rule.
     Gone { pane: PaneId, conn: u64, why: Option<String> },
 }
@@ -261,14 +261,50 @@ impl Channel {
         self.next
     }
 
-    /// Asks the editor to open `path`, at `line` when given; `selected`: a selection in the tree opened it.
-    pub fn open_file(&mut self, path: &str, line: Option<u32>, selected: bool) {
+    /// Asks the editor to open `path`, at `line` when given.
+    pub fn open_file(&mut self, path: &str, line: Option<u32>) {
+        let id = self.take_id();
+        let bytes = match self.wire {
+            Wire::Msgpack => nvim_request(id, LUA, |b| {
+                b.push(0x92);
+                mp_str(b, path);
+                match line {
+                    Some(n) => {
+                        b.push(0xce);
+                        b.extend(n.to_be_bytes());
+                    }
+                    None => b.push(0xc0),
+                }
+            }),
+            Wire::Json => vim_call(id, "NerdOpen", serde_json::json!([path, line.unwrap_or(0), 0])),
+        };
+        self.send(id, bytes);
+    }
+
+    /// Asks the editor which of `paths`, at most `ASKED`, it has loaded and modified: a list of booleans in their order.
+    pub fn ask_modified(&mut self, paths: &[String]) {
+        let id = self.take_id();
+        let bytes = match self.wire {
+            Wire::Msgpack => nvim_request(id, MODIFIED, |b| {
+                b.push(0x91);
+                b.push(0xdd);
+                b.extend((paths.len() as u32).to_be_bytes());
+                for p in paths {
+                    mp_str(b, p);
+                }
+            }),
+            Wire::Json => vim_call(id, "NerdModified", serde_json::json!([paths])),
+        };
+        self.send(id, bytes);
+    }
+
+    fn take_id(&mut self) -> u32 {
         let id = self.next;
         self.next = self.next.checked_add(1).unwrap_or(1);
-        let bytes = match self.wire {
-            Wire::Msgpack => nvim_request(id, path, line, selected),
-            Wire::Json => vim_request(id, path, line, selected),
-        };
+        id
+    }
+
+    fn send(&mut self, id: u32, bytes: Vec<u8>) {
         let _ = self.tx.send(bytes);
         self.sent = Some((id, Instant::now()));
     }
@@ -301,28 +337,19 @@ impl Drop for Channel {
     }
 }
 
-/// `["call", "NerdOpen", [path, line or 0, selected as 0 or 1], -id]`: vim answers `[-id, result]`.
-fn vim_request(id: u32, path: &str, line: Option<u32>, selected: bool) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!(["call", "NerdOpen", [path, line.unwrap_or(0), u8::from(selected)], -i64::from(id)])).unwrap_or_default()
+/// `["call", function, args, -id]`: vim answers `[-id, result]`.
+fn vim_call(id: u32, function: &str, args: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!(["call", function, args, -i64::from(id)])).unwrap_or_default()
 }
 
-/// `[0, id, "nvim_exec_lua", [LUA, [path, line or nil, selected]]]` in msgpack, written by hand.
-fn nvim_request(id: u32, path: &str, line: Option<u32>, selected: bool) -> Vec<u8> {
+/// `[0, id, "nvim_exec_lua", [code, args]]` in msgpack, written by hand; `args` writes the list of arguments.
+fn nvim_request(id: u32, code: &str, args: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut b = vec![0x94, 0x00, 0xce];
     b.extend(id.to_be_bytes());
     mp_str(&mut b, "nvim_exec_lua");
     b.push(0x92);
-    mp_str(&mut b, LUA);
-    b.push(0x93);
-    mp_str(&mut b, path);
-    match line {
-        Some(n) => {
-            b.push(0xce);
-            b.extend(n.to_be_bytes());
-        }
-        None => b.push(0xc0),
-    }
-    b.push(if selected { 0xc3 } else { 0xc2 });
+    mp_str(&mut b, code);
+    args(&mut b);
     b
 }
 
@@ -347,14 +374,14 @@ fn mp_str(b: &mut Vec<u8>, s: &str) {
 #[derive(Debug, PartialEq)]
 enum Frame {
     /// A whole message of this many bytes, and the answer in it when it is one.
-    One(usize, Option<(u32, Opened)>),
+    One(usize, Option<(u32, Answer)>),
     More,
     Bad(String),
 }
 
 /// Reads messages until the connection ends (None) or the editor breaks a rule (Some): a message is taken off the
 /// socket only once whole, so one cut by an Update stays there for the next build.
-fn read(s: &UnixStream, wire: Wire, stop: &AtomicBool, mut answer: impl FnMut(u32, Opened) -> bool) -> Option<String> {
+fn read(s: &UnixStream, wire: Wire, stop: &AtomicBool, mut answer: impl FnMut(u32, Answer) -> bool) -> Option<String> {
     let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
     let mut buf = [0u8; FRAME];
     let mut cut: Option<Instant> = None;
@@ -424,20 +451,26 @@ fn depth(v: &serde_json::Value) -> usize {
 }
 
 /// `[-id, result]`, the answer to a `call`; vim says "ERROR" when the call failed.
-fn vim_answer(v: &serde_json::Value) -> Option<(u32, Opened)> {
+fn vim_answer(v: &serde_json::Value) -> Option<(u32, Answer)> {
     let [id, result] = v.as_array()?.as_slice() else { return None };
     let id = u32::try_from(id.as_i64()?.checked_neg()?).ok()?;
-    Some((id, result.as_str().map_or(Opened::Error, |s| opened(s.as_bytes()))))
+    let flags = || result.as_array()?.iter().map(serde_json::Value::as_bool).collect::<Option<Vec<bool>>>();
+    Some((id, match result.as_str() {
+        Some(s) => opened(s.as_bytes()),
+        None => flags().map_or(Answer::Error, Answer::Modified),
+    }))
 }
 
 /// `[1, id, error, result]`, the answer to a request.
-fn nvim_answer(v: &Mp) -> Option<(u32, Opened)> {
+fn nvim_answer(v: &Mp) -> Option<(u32, Answer)> {
     let Mp::Arr(a) = v else { return None };
     let [Mp::Int(1), Mp::Int(id), error, result] = a.as_slice() else { return None };
     let id = u32::try_from(*id).ok()?;
+    let flags = |a: &[Mp]| a.iter().map(|m| if let Mp::Bool(b) = m { Some(*b) } else { None }).collect::<Option<Vec<bool>>>();
     Some((id, match (error, result) {
         (Mp::Nil, Mp::Str(s)) => opened(s),
-        _ => Opened::Error,
+        (Mp::Nil, Mp::Arr(a)) => flags(a).map_or(Answer::Error, Answer::Modified),
+        _ => Answer::Error,
     }))
 }
 
@@ -445,6 +478,7 @@ fn nvim_answer(v: &Mp) -> Option<(u32, Opened)> {
 #[derive(Debug, PartialEq)]
 enum Mp<'a> {
     Nil,
+    Bool(bool),
     Int(i128),
     Str(&'a [u8]),
     Arr(Vec<Mp<'a>>),
@@ -476,7 +510,7 @@ fn mp(b: &[u8], depth: usize) -> Result<Option<(Mp<'_>, usize)>, String> {
         0x00..=0x7f => Ok(Some((Mp::Int(i128::from(t)), 1))),
         0xe0..=0xff => Ok(Some((Mp::Int(i128::from(t as i8)), 1))),
         0xc0 => Ok(Some((Mp::Nil, 1))),
-        0xc2 | 0xc3 => Ok(Some((Mp::Other, 1))),
+        0xc2 | 0xc3 => Ok(Some((Mp::Bool(t == 0xc3), 1))),
         0xcc => int(1, false),
         0xcd => int(2, false),
         0xce => int(4, false),
@@ -535,45 +569,66 @@ fn items(b: &[u8], head: usize, count: Option<u64>, per: u64, depth: usize) -> R
 mod tests {
     use super::*;
 
+    /// What a channel of `wire` writes for `ask`.
+    fn written(wire: Wire, ask: impl FnOnce(&mut Channel)) -> Vec<u8> {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut c = Channel::open(ours, wire, 7, 1, tx, crate::bell::new().0).unwrap();
+        ask(&mut c);
+        theirs.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut bytes = Vec::new();
+        let mut b = [0u8; 65536];
+        while let Ok(n @ 1..) = theirs.read(&mut b) {
+            bytes.extend_from_slice(&b[..n]);
+        }
+        bytes
+    }
+
     #[test]
-    fn an_nvim_request_is_msgpack_with_the_path_as_one_string() {
+    fn an_nvim_request_is_msgpack_with_each_path_as_one_string() {
         let path = format!("/d/{}", "x".repeat(300));
-        let b = nvim_request(7, &path, Some(12), true);
+        let b = written(Wire::Msgpack, |c| c.open_file(&path, Some(12)));
         let Ok(Some((Mp::Arr(a), used))) = mp(&b, 0) else { panic!("not one value: {b:?}") };
         assert_eq!(used, b.len());
         assert_eq!(a[..3], [Mp::Int(0), Mp::Int(7), Mp::Str(b"nvim_exec_lua")]);
-        let Mp::Arr(params) = &a[3] else { panic!("params") };
-        assert_eq!(params[0], Mp::Str(LUA.as_bytes()));
-        assert_eq!(params[1], Mp::Arr(vec![Mp::Str(path.as_bytes()), Mp::Int(12), Mp::Other]));
-        assert_eq!(b.last(), Some(&0xc3), "true: a selection opened it");
-        let b = nvim_request(1, "/a b", None, false);
-        assert_eq!(b.last(), Some(&0xc2));
+        assert_eq!(a[3], Mp::Arr(vec![Mp::Str(LUA.as_bytes()), Mp::Arr(vec![Mp::Str(path.as_bytes()), Mp::Int(12)])]));
+        let b = written(Wire::Msgpack, |c| c.open_file("/a b", None));
         let Ok(Some((Mp::Arr(a), _))) = mp(&b, 0) else { panic!("not one value") };
-        assert_eq!(a[3], Mp::Arr(vec![Mp::Str(LUA.as_bytes()), Mp::Arr(vec![Mp::Str(b"/a b"), Mp::Nil, Mp::Other])]));
+        assert_eq!(a[3], Mp::Arr(vec![Mp::Str(LUA.as_bytes()), Mp::Arr(vec![Mp::Str(b"/a b"), Mp::Nil])]));
+        let paths = ["/a b".to_string(), path.clone()];
+        let b = written(Wire::Msgpack, |c| c.ask_modified(&paths));
+        let Ok(Some((Mp::Arr(a), used))) = mp(&b, 0) else { panic!("not one value") };
+        assert_eq!(used, b.len());
+        assert_eq!(a[3], Mp::Arr(vec![Mp::Str(MODIFIED.as_bytes()), Mp::Arr(vec![Mp::Arr(vec![Mp::Str(b"/a b"), Mp::Str(path.as_bytes())])])]), "one argument: the list of paths");
     }
 
     #[test]
     fn a_vim_request_is_a_call_with_a_negative_id() {
-        let v: serde_json::Value = serde_json::from_slice(&vim_request(3, "/a \"b\"\\c", Some(4), false)).unwrap();
-        assert_eq!(v, serde_json::json!(["call", "NerdOpen", ["/a \"b\"\\c", 4, 0], -3]));
-        let v: serde_json::Value = serde_json::from_slice(&vim_request(3, "/a", None, true)).unwrap();
-        assert_eq!(v, serde_json::json!(["call", "NerdOpen", ["/a", 0, 1], -3]));
-        assert_eq!(vim_answer(&serde_json::json!([-3, "readonly"])), Some((3, Opened::ReadOnly(false))));
-        assert_eq!(vim_answer(&serde_json::json!([-3, "done wiped"])), Some((3, Opened::Done(true))));
-        assert_eq!(vim_answer(&serde_json::json!([-3, "ERROR"])), Some((3, Opened::Error)));
-        assert_eq!(vim_answer(&serde_json::json!([-3, ["done"]])), Some((3, Opened::Error)));
+        let v: serde_json::Value = serde_json::from_slice(&written(Wire::Json, |c| c.open_file("/a \"b\"\\c", Some(4)))).unwrap();
+        assert_eq!(v, serde_json::json!(["call", "NerdOpen", ["/a \"b\"\\c", 4, 0], -7]), "the third argument an editor an older build started takes");
+        let v: serde_json::Value = serde_json::from_slice(&written(Wire::Json, |c| c.ask_modified(&["/a".into(), "/b c".into()]))).unwrap();
+        assert_eq!(v, serde_json::json!(["call", "NerdModified", [["/a", "/b c"]], -7]));
+        assert_eq!(vim_answer(&serde_json::json!([-3, "readonly"])), Some((3, Answer::ReadOnly)));
+        assert_eq!(vim_answer(&serde_json::json!([-3, "done wiped"])), Some((3, Answer::Done)), "an editor an older build started");
+        assert_eq!(vim_answer(&serde_json::json!([-3, "ERROR"])), Some((3, Answer::Error)));
+        assert_eq!(vim_answer(&serde_json::json!([-3, ["done"]])), Some((3, Answer::Error)));
+        assert_eq!(vim_answer(&serde_json::json!([-3, [true, false]])), Some((3, Answer::Modified(vec![true, false]))));
+        assert_eq!(vim_answer(&serde_json::json!([-3, []])), Some((3, Answer::Modified(vec![]))));
+        for bad in [serde_json::json!([true, 1]), serde_json::json!([true, "false"]), serde_json::json!([true, null]), serde_json::json!([[true]]), serde_json::json!(true), serde_json::json!({"a": true}), serde_json::json!(1)] {
+            assert_eq!(vim_answer(&serde_json::json!([-3, bad])), Some((3, Answer::Error)), "{bad}: only a list of booleans");
+        }
         assert_eq!(vim_answer(&serde_json::json!([3, "done"])), None, "not an id nerd uses");
         assert_eq!(vim_answer(&serde_json::json!(["done"])), None);
     }
 
     #[test]
     fn only_an_exact_word_is_an_answer() {
-        assert_eq!(opened(b"done"), Opened::Done(false));
-        assert_eq!(opened(b"readonly"), Opened::ReadOnly(false));
-        assert_eq!(opened(b"done wiped"), Opened::Done(true));
-        assert_eq!(opened(b"readonly wiped"), Opened::ReadOnly(true));
-        for w in [&b"Done"[..], b"done ", b"read-only", b"", b"error", b"wiped", b"done  wiped", b"done wiped ", b"error wiped"] {
-            assert_eq!(opened(w), Opened::Error, "{w:?}");
+        assert_eq!(opened(b"done"), Answer::Done);
+        assert_eq!(opened(b"readonly"), Answer::ReadOnly);
+        assert_eq!(opened(b"done wiped"), Answer::Done);
+        assert_eq!(opened(b"readonly wiped"), Answer::ReadOnly);
+        for w in [&b"Done"[..], b"done ", b"read-only", b"", b"error", b"wiped", b"done  wiped", b"done wiped ", b"error wiped", b"true"] {
+            assert_eq!(opened(w), Answer::Error, "{w:?}");
         }
     }
 
@@ -581,17 +636,30 @@ mod tests {
     fn nvim_answers_are_read_and_everything_else_is_passed_over() {
         // [1, 9, nil, "done"]
         let done = [0x94, 0x01, 0x09, 0xc0, 0xa4, b'd', b'o', b'n', b'e'];
-        assert_eq!(frame(Wire::Msgpack, &done), Frame::One(9, Some((9, Opened::Done(false)))));
+        assert_eq!(frame(Wire::Msgpack, &done), Frame::One(9, Some((9, Answer::Done))));
         assert_eq!(frame(Wire::Msgpack, &done[..5]), Frame::More, "cut short");
         // [1, 9, [0, "boom"], nil]
         let failed = [0x94, 0x01, 0x09, 0x92, 0x00, 0xa4, b'b', b'o', b'o', b'm', 0xc0];
-        assert_eq!(frame(Wire::Msgpack, &failed), Frame::One(11, Some((9, Opened::Error))));
+        assert_eq!(frame(Wire::Msgpack, &failed), Frame::One(11, Some((9, Answer::Error))));
+        // [1, 9, nil, [true, false, true]]
+        let flags = [0x94, 0x01, 0x09, 0xc0, 0x93, 0xc3, 0xc2, 0xc3];
+        assert_eq!(frame(Wire::Msgpack, &flags), Frame::One(8, Some((9, Answer::Modified(vec![true, false, true])))));
+        // [1, 9, nil, [true, 1]], [1, 9, nil, [true, "x"]], [1, 9, nil, [[true]]], [1, 9, nil, true]
+        for bad in [&[0x94, 0x01, 0x09, 0xc0, 0x92, 0xc3, 0x01][..], &[0x94, 0x01, 0x09, 0xc0, 0x92, 0xc3, 0xa1, b'x'], &[0x94, 0x01, 0x09, 0xc0, 0x91, 0x91, 0xc3], &[0x94, 0x01, 0x09, 0xc0, 0xc3]] {
+            assert_eq!(frame(Wire::Msgpack, bad), Frame::One(bad.len(), Some((9, Answer::Error))), "{bad:?}: only a list of booleans");
+        }
         // [2, "nvim_buf_lines_event", {}]: a notification
         let mut note = vec![0x93, 0x02, 0xb4];
         note.extend(b"nvim_buf_lines_event");
         note.push(0x80);
         assert_eq!(frame(Wire::Msgpack, &note), Frame::One(note.len(), None));
         assert!(matches!(frame(Wire::Msgpack, &[0xc1]), Frame::Bad(_)));
+    }
+
+    #[test]
+    fn the_longest_answer_to_a_question_about_modified_files_fits_a_frame() {
+        let answer = serde_json::to_vec(&serde_json::json!([-i64::from(u32::MAX), vec![false; ASKED]])).unwrap();
+        assert!(answer.len() < FRAME, "{}", answer.len());
     }
 
     #[test]
@@ -607,7 +675,7 @@ mod tests {
 
     #[test]
     fn json_messages_are_taken_one_at_a_time_within_their_limits() {
-        assert_eq!(frame(Wire::Json, b"[-2,\"done\"][-3,"), Frame::One(11, Some((2, Opened::Done(false)))));
+        assert_eq!(frame(Wire::Json, b"[-2,\"done\"][-3,"), Frame::One(11, Some((2, Answer::Done))));
         assert_eq!(frame(Wire::Json, b"[-3,"), Frame::More);
         assert_eq!(frame(Wire::Json, b"  \n"), Frame::One(3, None));
         assert_eq!(frame(Wire::Json, b""), Frame::More);
@@ -621,7 +689,7 @@ mod tests {
     #[test]
     fn a_channel_closes_on_a_broken_rule_and_reads_answers_until_then() {
         let long: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'a', FRAME)).collect();
-        let done = vec![(1, Opened::Done(false))];
+        let done = vec![(1, Answer::Done)];
         for (wire, bytes, why, want) in [
             (Wire::Json, long, "over", vec![]),
             (Wire::Json, b"[-1,\"done\"] }".to_vec(), "not JSON", done.clone()),

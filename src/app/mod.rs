@@ -6809,8 +6809,8 @@ mod tests {
         serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>().map(Result::unwrap).collect()
     }
 
-    fn vim_call(path: &std::path::Path, line: u32, selected: bool, id: i64) -> serde_json::Value {
-        serde_json::json!(["call", "NerdOpen", [path.to_string_lossy(), line, u8::from(selected)], -id])
+    fn vim_call(path: &std::path::Path, line: u32, id: i64) -> serde_json::Value {
+        serde_json::json!(["call", "NerdOpen", [path.to_string_lossy(), line, 0], -id])
     }
 
     /// A PNG's signature and header, 640×480: enough to be a picture to the preview and to Kitty's bytes.
@@ -6822,135 +6822,126 @@ mod tests {
         png
     }
 
+    /// The explicit open waiting for the preview worker's word on its file has had it.
     fn sorted(app: &mut App) {
-        until(app, "the preview worker's word on the file", |a| a.files().is_some_and(|f| f.picked.is_none() && f.opening.is_none()));
+        until(app, "the preview worker's word on the file", |a| a.files().is_some_and(|f| f.opening.is_none()));
     }
 
-    #[test]
-    fn a_text_file_selected_starts_the_block_s_editor_once_and_moves_no_keys() {
-        let (mut app, dir) = tree_on("select-starts", &[("a.txt", "x"), ("b.txt", "y")]);
-        std::fs::write(dir.join("c.png"), png_head()).unwrap();
-        let (shell, _w) = socket_pane(&app, 1);
-        app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
-        app.next_id = 10;
-        app.editors_listen();
-        app.toggle_tree();
-        screen(&mut app);
-        press(&mut app, KeyCode::Down);
-        sorted(&mut app);
-        let notice = app.notice.take().unwrap_or_default();
-        // No broker in a unit test: the editor nerd tried to start says what it was.
-        assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("b.txt").to_string_lossy()), "{notice}");
-        assert_eq!(app.next_id, 11, "one editor tried, for the one selection");
-        assert_eq!((app.focus, app.tree_zoom()), (Focus::Tree, false), "the keys stay in the tree");
-        assert!(app.chosen().is_empty(), "a selection is no file chosen");
-        press(&mut app, KeyCode::Down);
-        sorted(&mut app);
-        assert_eq!((app.next_id, app.notice.take()), (11, None), "a picture starts nothing");
-        assert!(app.files().unwrap().over, "it shows in the preview");
-        app.cfg.preview = false;
-        press(&mut app, KeyCode::Up);
-        screen(&mut app);
-        assert_eq!((app.next_id, app.files().unwrap().over), (11, false), "File preview off: a selection shows nothing");
-        let _ = std::fs::remove_dir_all(&dir);
+    /// The selected file is the one the preview shows.
+    fn previewed(app: &mut App, what: &str) {
+        until(app, what, |a| {
+            a.sync_tree();
+            let t = a.tree().unwrap();
+            t.selected_file().is_some_and(|f| t.shown_preview().is_some_and(|p| p.path == f))
+        });
     }
 
-    #[test]
-    fn quick_selections_beside_the_block_s_editor_start_nothing_and_only_the_last_one_opens_there() {
-        let (mut app, dir, _w, _e) = block_with_an_editor("select-quick");
-        for f in ["b", "c", "d", "e", "f"] {
-            std::fs::write(dir.join(format!("{f}.txt")), f).unwrap();
-        }
-        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
-        let mut vim = app.fake_vim(5);
-        app.set_tree_zoom(true);
-        screen(&mut app);
-        for _ in 0..5 {
-            press(&mut app, KeyCode::Down);
-        }
-        sorted(&mut app);
-        app.tick_editor();
-        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("f.txt"), 0, true, 1)], "the latest wanted file alone, as a selection's");
-        assert_eq!((app.next_id, app.spaces[0].files.editors.panes.len()), (10, 1), "no editor started beside one");
-        assert_eq!((app.focus, app.tree_zoom()), (Focus::Tree, true), "neither the keys nor full screen moved");
-        assert!(app.chosen().is_empty() && !app.files().unwrap().over);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The acts that only move the tree's selection, each checked by `nothing` after it; the keys end on a.txt's row.
-    fn acts_that_only_move_the_selection(app: &mut App, dir: &std::path::Path, mut nothing: impl FnMut(&mut App, &str)) {
+    /// Every act of the person's that moves the tree's selection, each checked by `after`: a key, a left click, the
+    /// wheel with the keys in the content part and in the tree, a right click, a paste and typing in the filter.
+    fn acts_that_move_the_selection(app: &mut App, dir: &std::path::Path, mut after: impl FnMut(&mut App, &str)) {
         for f in ["b", "c", "d", "e", "f", "g", "h"] {
             std::fs::write(dir.join(format!("{f}.txt")), f).unwrap();
         }
+        app.tree_mut().unwrap().reload();
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
         screen(app);
         let rows = app.view.tree_rect.expect("the rows are drawn");
         let selected = |app: &App| app.tree().and_then(|t| t.selected_file()).map(std::path::Path::to_path_buf);
+        let moved = |app: &App, at: &Option<PathBuf>, what: &str| assert!(selected(app).is_some() && selected(app) != *at, "{what} moved the selection");
+        app.focus = Focus::Tree;
+        press(app, KeyCode::Down);
+        assert_eq!(selected(app), Some(dir.join("b.txt")));
+        after(app, "a key");
+        let at = selected(app);
+        let row = row_of(app, "e.txt");
+        mouse_at(app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row);
+        mouse_at(app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), row);
+        moved(app, &at, "a left click");
+        after(app, "a left click on a row");
+        screen(app);
         app.focus = Focus::Content;
+        let at = selected(app);
         mouse_at(app, crossterm::event::MouseEventKind::ScrollDown, (rows.x + 2, rows.y + 1));
-        assert_ne!(selected(app), Some(dir.join("a.txt")), "the wheel moved the selection");
-        nothing(app, "the wheel, with the keys in the editor");
+        moved(app, &at, "the wheel");
+        after(app, "the wheel, with the keys in the content part");
+        screen(app);
         app.focus = Focus::Tree;
         let at = selected(app);
-        mouse_at(app, crossterm::event::MouseEventKind::ScrollDown, (rows.x + 2, rows.y + 1));
-        assert_ne!(selected(app), at);
-        nothing(app, "the wheel, with the keys in the tree");
+        mouse_at(app, crossterm::event::MouseEventKind::ScrollUp, (rows.x + 2, rows.y + 1));
+        moved(app, &at, "the wheel");
+        after(app, "the wheel, with the keys in the tree");
+        screen(app);
         let at = selected(app);
-        mouse_at(app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right), (rows.x + 2, rows.y + 2));
-        assert!(matches!(app.overlay, Overlay::Menu(..)) && selected(app) != at, "the row is selected for its menu");
+        let row = row_of(app, "c.txt");
+        mouse_at(app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right), row);
+        assert!(matches!(app.overlay, Overlay::Menu(..)), "the row's menu");
         app.overlay = Overlay::None;
-        nothing(app, "a right click");
-        let at = selected(app);
+        moved(app, &at, "a right click");
+        after(app, "a right click");
+        screen(app);
+        app.focus = Focus::Tree;
         app.paste("g");
-        assert!(selected(app) == Some(dir.join("g.txt")) && at != selected(app), "the paste moved the selection to its first match");
-        nothing(app, "a paste into the filter");
+        assert_eq!(selected(app), Some(dir.join("g.txt")), "the paste moved the selection to its first match");
+        after(app, "a paste into the filter");
+        screen(app);
+        app.focus = Focus::Tree;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert_eq!(selected(app), Some(dir.join("e.txt")), "the filter's first match");
-        nothing(app, "typing in the filter");
+        after(app, "typing in the filter");
+        app.focus = Focus::Tree;
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        screen(app);
     }
 
     #[test]
-    fn only_a_key_that_moves_the_selection_or_a_left_click_opens_the_selected_file_beside_an_editor() {
-        let (mut app, dir, _w, _e) = block_with_an_editor("select-acts");
+    fn a_selection_beside_the_block_s_editor_shows_the_file_over_it_and_sends_it_nothing_and_enter_opens_it_there() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-beside");
         let mut vim = app.fake_vim(5);
-        let vim2 = vim.try_clone().unwrap();
-        acts_that_only_move_the_selection(&mut app, &dir, |app, what| {
-            sorted(app);
+        let peer = vim.try_clone().unwrap();
+        acts_that_move_the_selection(&mut app, &dir, |app, what| {
             app.tick_editor();
-            let mut v = vim2.try_clone().unwrap();
-            assert_eq!(vim_calls(&mut v), Vec::<serde_json::Value>::new(), "{what}: the editor is sent nothing");
-            assert_eq!(app.next_id, 10, "{what}: nothing starts");
+            assert_eq!(vim_calls(&mut peer.try_clone().unwrap()), Vec::<serde_json::Value>::new(), "{what}: the editor is sent nothing");
+            assert_eq!((app.next_id, app.notice.as_deref()), (10, None), "{what}: nothing starts");
+            assert!(app.preview_covers_editor() && app.chosen().is_empty(), "{what}: the preview covers the editor, and no file is chosen");
+            previewed(app, what);
+            screen(app);
+            assert!(app.view.content_rect.is_none() && app.view.preview_rect.is_some() && !app.view.hits.panes.iter().any(|h| h.id == 5), "{what}: the preview in the editor's place");
+            app.back_to_editor();
+            screen(app);
+            assert!(app.view.content_rect.is_some() && !app.preview_covers_editor(), "{what}: Back to editor shows it again");
         });
-        screen(&mut app);
-        let rows = app.view.tree_rect.unwrap();
-        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (rows.x + 2, rows.y + 3));
+        app.focus = Focus::Tree;
+        press(&mut app, KeyCode::Enter);
         sorted(&mut app);
-        app.tick_editor();
-        let clicked = app.tree().and_then(|t| t.selected_file()).map(std::path::Path::to_path_buf).expect("a file");
-        assert_ne!(clicked, dir.join("a.txt"));
-        assert_eq!(vim_calls(&mut vim), [vim_call(&clicked, 0, true, 1)], "a left click on a row opens it there");
-        assert_eq!(app.focus, Focus::Tree, "and leaves the keys in the tree");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, 1)], "Enter on a text file: one open");
+        assert_eq!((app.focus, app.key_pane(), app.next_id), (Focus::Content, Some(5), 10), "the editor has the keys; nothing started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn only_a_key_that_moves_the_selection_starts_the_block_s_editor() {
-        let (mut app, dir) = tree_on("select-acts-start", &[("a.txt", "x")]);
+    fn a_selection_with_no_editor_in_the_block_starts_none_and_shows_the_file_and_enter_starts_one() {
+        let (mut app, dir) = tree_on("select-alone", &[("a.txt", "x")]);
         let (shell, _w) = socket_pane(&app, 1);
         app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
         app.next_id = 10;
         app.editors_listen();
         app.toggle_tree();
-        acts_that_only_move_the_selection(&mut app, &dir, |app, what| {
-            sorted(app);
+        acts_that_move_the_selection(&mut app, &dir, |app, what| {
             assert_eq!((app.next_id, app.notice.as_deref()), (10, None), "{what}: no editor starts");
+            previewed(app, what);
         });
-        press(&mut app, KeyCode::Down);
+        app.focus = Focus::Tree;
+        press(&mut app, KeyCode::Enter);
         sorted(&mut app);
-        assert_eq!(app.next_id, 11, "a key that moves it starts one");
+        let notice = app.notice.take().unwrap_or_default();
+        // No broker in a unit test: the editor nerd tried to start says what it was.
+        assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("a.txt").to_string_lossy()), "{notice}");
+        assert_eq!(app.next_id, 11, "Enter starts one editor");
+        app.cfg.preview = false;
+        press(&mut app, KeyCode::Down);
+        assert!(!app.files().unwrap().over, "File preview off: a selection shows nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7017,7 +7008,7 @@ mod tests {
         app.key(alt('e'));
         sorted(&mut app);
         app.tick_editor();
-        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("logo.svg"), 0, false, 1)], "an SVG is edited");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("logo.svg"), 0, 1)], "an SVG is edited");
         assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7042,7 +7033,7 @@ mod tests {
         let mut vim = app.fake_vim(5);
         app.focus = Focus::Panes;
         ctrl_click(&mut app, &dir, "error at src/x.rs:12: here", 12);
-        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("src/x.rs"), 12, false, 1)], "one open, at its line");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("src/x.rs"), 12, 1)], "one open, at its line");
         assert_eq!((app.focus, app.key_pane(), app.tab().map(|t| t.layout.focused())), (Focus::Content, Some(5), Some(1)), "the keys go to the editor, as an explicit open gives them; the tab's focus stays");
         assert_eq!((app.next_id, app.chosen()), (10, &[dir.join("src/x.rs")][..]), "nothing started; a file chosen, as an explicit open is");
         assert!(app.to_system().is_empty());
@@ -7358,7 +7349,7 @@ mod tests {
         sorted(&mut app);
         assert_eq!((app.focus, app.key_pane(), app.tree_zoom()), (Focus::Content, Some(5), false), "the keys, out of full screen");
         assert_eq!(app.next_id, 10, "nothing started");
-        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, false, 1)], "the editor only goes to its window: never a selection's, so never wiped");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, 1)], "the editor only goes to its window");
         assert_eq!(app.chosen(), [dir.join("a.txt")], "an explicit open is a file chosen");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7374,7 +7365,6 @@ mod tests {
         let slot = app.view.content_rect.expect("the editor shows");
         let size = app.pane(5).map(|p| (p.pty.cols, p.pty.rows));
         press(&mut app, KeyCode::Down);
-        sorted(&mut app);
         assert!(app.files().unwrap().over);
         app.focus = Focus::Content;
         app.sync_tree();
@@ -7394,20 +7384,25 @@ mod tests {
         app.focus = Focus::Tree;
         app.tree_mut().unwrap().show_rows();
         press(&mut app, KeyCode::Up);
-        sorted(&mut app);
+        previewed(&mut app, "the text file selected");
         let (_, out) = frame(&mut app);
-        assert_eq!(out, crate::preview::clear_image_bytes(1), "back to the editor: the picture is deleted");
+        assert_eq!(out, crate::preview::clear_image_bytes(1), "a text file in the preview: the picture is deleted");
+        assert_eq!(app.view.content_rect, None, "a text file selected shows in the preview too, over the editor");
+        app.back_to_editor();
+        frame(&mut app);
         assert_eq!(app.view.content_rect, Some(slot));
         assert!(app.view.hits.panes.iter().any(|h| h.id == 5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn files_open_in_the_block_s_editors_carry_a_pencil_in_the_tree() {
+    fn files_with_unsaved_changes_in_the_block_s_editors_carry_a_pencil_in_the_tree() {
         let (mut app, dir, _w, _e) = block_with_an_editor("pencil");
         std::fs::write(dir.join("b.txt"), "y").unwrap();
         app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
-        app.spaces[0].files.editors.opened.insert(5, [dir.join("a.txt")].into());
+        app.spaces[0].files.editors.opened.insert(5, [dir.join("a.txt"), dir.join("b.txt")].into());
+        assert!(!screen(&mut app).contains('✎'), "open alone is no mark");
+        app.spaces[0].files.editors.modified.insert(5, [dir.join("a.txt")].into());
         let shown = screen(&mut app);
         let row = |name: &str| shown.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
         assert!(row("a.txt").contains("a.txt ✎"), "{shown}");

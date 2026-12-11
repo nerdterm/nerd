@@ -240,7 +240,7 @@ pub struct Tree {
     pub preview_on: bool,
     /// Set by the app before drawing: a line on top of the preview, saying why the editor did not take the file.
     pub banner: Option<String>,
-    /// Set by the app before drawing: the files open in the block's editors, marked `✎`.
+    /// Set by the app before drawing: the files with unsaved changes in the block's editors, marked `✎`.
     pub editing: HashSet<PathBuf>,
     /// Set by the UI before drawing, from the settings and the client terminal.
     pub image_view: crate::preview::ImageView,
