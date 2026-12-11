@@ -1911,6 +1911,11 @@ mod tests {
             open_and_wait(&mut app, &via.join("s.txt"));
             ed.keys(b"ix\x1b");
             ask_until(&mut app, "the change typed into a linked file", &["s.txt"]);
+            // A loaded buffer named by a link to itself must not stop the answer: nvim's resolve() throws on it.
+            std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
+            ed.keys(format!(":hide edit {}\r", dir.join("loop").display()).as_bytes());
+            ed.keys(format!(":hide edit {}\r:w\r", dir.join("s.txt").display()).as_bytes());
+            ask_until(&mut app, "saved beside a buffer named by a link loop", &[]);
             assert!(!log().contains("its editor's answer about modified files"), "{name}: {}", log());
             ed.keys(b":qa!\r");
         });

@@ -55,12 +55,13 @@ return ro and 'readonly' or 'done'";
 /// What nvim runs to say which of the files named are loaded and modified, in their order; the editor may name a
 /// buffer by its links resolved, so both sides are.
 const MODIFIED: &str = "local ps = ...
+local function rs(n) local ok, v = pcall(vim.fn.resolve, n); return ok and v or n end
 local m = {}
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
-  if vim.api.nvim_buf_is_loaded(b) then m[vim.fn.resolve(vim.api.nvim_buf_get_name(b))] = vim.bo[b].modified end
+  if vim.api.nvim_buf_is_loaded(b) then m[rs(vim.api.nvim_buf_get_name(b))] = vim.bo[b].modified end
 end
 local r = {}
-for i, p in ipairs(ps) do r[i] = m[vim.fn.resolve(vim.fn.fnamemodify(p, ':p'))] == true end
+for i, p in ipairs(ps) do r[i] = m[rs(vim.fn.fnamemodify(p, ':p'))] == true end
 return r";
 /// The most files one question about modified files names: the longest answer, `false,` for each, stays under `FRAME`.
 pub const ASKED: usize = 256;
