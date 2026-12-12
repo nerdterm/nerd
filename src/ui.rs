@@ -142,7 +142,7 @@ pub fn areas(app: &App, full: Rect) -> Areas {
         }
         None => (None, right, false),
     };
-    let shape = crate::tree::Shape { side, folded, editor, editor_keys: app.focus == crate::app::Focus::Content };
+    let shape = crate::tree::Shape { side, folded, editor, editor_keys: matches!(app.focus, crate::app::Focus::Content | crate::app::Focus::Edit) };
     let content = pair.filter(|_| editor).and_then(crate::tree::frame_inner).and_then(|inner| crate::tree::slots(inner, tw, shape, true).content);
     Areas { top, body, zoom, sidebar, rail, tree_w: tw, pair, panes, main: right, shape, content }
 }
@@ -352,6 +352,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     let tw = a.tree_w;
     // Kitty bytes only reach a terminal that answered the graphics query; tmux/screen would mangle them.
     let kitty = app.graphics && !app.caps.mux;
+    let mut edit_cursor = None;
     match (app.tree(), a.pair) {
         (Some(tree), Some(pair_area)) => {
             view.tree.cover(if app.overlay.is_open() { Some(full) } else { card });
@@ -371,6 +372,15 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.tree_rect = pair.fold.is_none().then_some(pair.tree);
             view.preview_rect = pair.preview;
             view.content_rect = pair.editor;
+            view.edit_rect = None;
+            if let (Some(r), Some(key)) = (view.tree.text_area(), app.edit_shown())
+                && let Some(b) = app.edits.get(&key)
+            {
+                let caret = app.files().and_then(|f| f.carets.get(&key)).copied().unwrap_or_default();
+                let focused = app.focus == crate::app::Focus::Edit;
+                edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused), &theme);
+                view.edit_rect = Some(r);
+            }
             // The border facing the panes drags the tree's width (the content's while the tree is folded), the
             // seam the ratio between its halves. Full screen has no width of its own to give, so only the seam answers there.
             let edge = if a.shape.side == crate::tree::Side::Right { pair_area.x } else { pair_area.right() - 1 };
@@ -387,6 +397,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.tree_rect = None;
             view.preview_rect = None;
             view.content_rect = None;
+            view.edit_rect = None;
         }
     }
     let right = a.panes;
@@ -479,6 +490,9 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             }
             view.hits.panes.push(pane_hit(pane, g));
         }
+    }
+    if app.focus == crate::app::Focus::Edit {
+        cursor = edit_cursor;
     }
 
     // A subagent's run: the right part of its agent's pane, as wide as the file tree until its seam

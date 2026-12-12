@@ -21,6 +21,7 @@ pub const CFG_BROKEN: &str = "config.json does not parse; nerd keeps the last go
 mod commands;
 mod deliver;
 mod editor;
+mod editing;
 mod find;
 mod input;
 mod lifecycle;
@@ -51,6 +52,8 @@ pub enum Focus {
     Tree,
     /// The editor the file block shows: keys, paste and the pane's search reach it as they reach a pane.
     Content,
+    /// nerd's own editor, in the block's content part: keys and pastes go to its text and never to a pane.
+    Edit,
 }
 
 /// A row of the sidebar the keys can sit on. Spaces and panes are drawn in one list, so the
@@ -259,6 +262,15 @@ pub struct App {
     pub mail: MailState,
     /// A window attached from inside one of this server's panes.
     pub client_inside: bool,
+    /// The files nerd's own editor holds, by their resolved path: one per file, whatever shows it.
+    pub(crate) edits: HashMap<PathBuf, crate::edit::Buffer>,
+    /// Writes those files off the loop.
+    saves: crate::worker::Worker<crate::edit::Save, editing::Saved>,
+    /// What the editor's status line says of a file for now: a save's outcome, until when (None: until the next act).
+    edit_said: Option<(PathBuf, String, Option<Instant>)>,
+    /// The editor's last click, for a double and a triple one, and a drag it began.
+    edit_click: Option<(crate::edit::Pos, Instant, u8)>,
+    edit_drag: bool,
 }
 
 /// A space's folder as git sees it: the group key never changes for a folder, the branch does.
@@ -285,6 +297,8 @@ pub struct ViewState {
     pub preview_rect: Option<Rect>,
     /// The block's content part while it shows an editor: inside the frame, yet the editor's, not the tree's.
     pub content_rect: Option<Rect>,
+    /// nerd's own editor in the preview's place: its text rows and its status line.
+    pub edit_rect: Option<Rect>,
     pub tree: crate::tree::TreeView,
     /// The shown space as (index, number of spaces) when `tree` last synced: another one drops the preview's selection.
     pub tree_space: (usize, usize),
@@ -383,6 +397,7 @@ impl App {
             transcripts: crate::worker::Worker::spawn("transcript", bell.clone(), crate::transcript::work, |_| None),
             git: crate::worker::Worker::spawn("git", bell.clone(), git_work, git_failed),
             preview: crate::worker::Worker::spawn("preview", bell.clone(), preview_work(), preview_failed),
+            saves: crate::worker::Worker::spawn("save", bell.clone(), editing::save_work, editing::save_failed),
             plugins: crate::plugins::Plugins::default(),
             builtins: true,
             clock: String::new(),
@@ -432,6 +447,10 @@ impl App {
             remote_ask: None,
             mail: MailState::default(),
             client_inside: false,
+            edits: HashMap::new(),
+            edit_said: None,
+            edit_click: None,
+            edit_drag: false,
         }
     }
 
@@ -2454,6 +2473,7 @@ mod tests {
     fn a_selection_in_the_preview_stays_with_its_space() {
         use crossterm::event::{MouseButton, MouseEventKind};
         let (mut app, a) = tree_on("preview-selection-space", &[("one.txt", "first line of the file\nsecond line\n")]);
+        app.cfg.editor = "vim".into();
         app.spaces.push(Space { name: None, cwd: a.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.toggle_tree();
         until(&mut app, "the preview", |a| screen(a).contains("first line of the file"));
@@ -2938,7 +2958,11 @@ mod tests {
 
             let (x, y) = at(&mut app, "Editor", "nvim");
             mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
-            let (x, y) = at(&mut app, "automatic", "automatic");
+            // the list's first line, under the row: nerd's own editor
+            let shown = screen(&mut app);
+            let row = shown.lines().position(|l| l.contains("Editor")).expect("the row drawn") + 1;
+            let line = shown.lines().nth(row).unwrap();
+            let (x, y) = (line[..line.find("nerd").expect("nerd under the row")].chars().count() as u16 + 1, row as u16);
             assert_eq!(app.pointer_at(app.screen, x, y), crate::pointer::POINTER, "a row of the list shows the hand");
             mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
             assert_eq!(app.cfg.editor, "");
@@ -6672,6 +6696,7 @@ mod tests {
     /// A 160×40 window: one tab with pane 1, the tree open, and editor 5 in the block; their input comes out of the streams.
     fn block_with_an_editor(tag: &str) -> (App, PathBuf, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
         let (mut app, dir) = tree_on(tag, &[("a.txt", "x")]);
+        app.cfg.editor = "vim".into();
         app.screen = Rect::new(0, 0, 160, 40);
         let (shell, work) = socket_pane(&app, 1);
         app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
@@ -6960,6 +6985,7 @@ mod tests {
     #[test]
     fn a_selection_with_no_editor_in_the_block_starts_none_and_shows_the_file_and_enter_starts_one() {
         let (mut app, dir) = tree_on("select-alone", &[("a.txt", "x")]);
+        app.cfg.editor = "vim".into();
         let (shell, _w) = socket_pane(&app, 1);
         app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
         app.next_id = 10;

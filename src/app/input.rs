@@ -37,7 +37,9 @@ impl App {
 
     /// `option` and a letter naming an action: the menu's action, on the pane the keys reach.
     fn act(&mut self, a: KeyAction) {
-        let ctx = self.key_pane().map_or(MenuCtx::Global, MenuCtx::Pane);
+        // From nerd's editor a pane's action acts on the tab's focused pane, as from the tree.
+        let pane = if self.focus == Focus::Edit { self.tab().map(|t| t.layout.focused()) } else { self.key_pane() };
+        let ctx = pane.map_or(MenuCtx::Global, MenuCtx::Pane);
         self.overlay = self.run_action(a.into(), &ctx);
     }
 
@@ -106,6 +108,11 @@ impl App {
         if self.notice.take().is_some() | self.toast.take().is_some() {
             self.dirty = true;
         }
+        // nerd's own editor: its keys never fall through to a pane, drawn or not.
+        if self.focus == Focus::Edit && !self.overlay.is_open() {
+            self.edit_key(k);
+            return;
+        }
         // Search takes keys only while its pane is focused; clicking elsewhere types there instead.
         let focused = self.key_pane();
         if self.search.as_ref().is_some_and(|(id, _)| Some(*id) == focused) && !self.overlay.is_open() {
@@ -133,6 +140,10 @@ impl App {
             let outcome = tree.key(&self.view.tree, k);
             self.after_tree_act(before);
             self.tree_outcome(outcome);
+            // A file nerd's editor shows never takes the preview's keys: Tab into it is a caret there.
+            if self.focus == Focus::Tree && self.tree().is_some_and(crate::tree::Tree::in_preview) && self.edit_shown().is_some() {
+                self.focus = Focus::Edit;
+            }
             self.dirty = true;
             return;
         }
@@ -382,8 +393,8 @@ impl App {
             (Focus::Tabs, _) => Took,
             // Inside the block the modifier is only ever for leaving: a bare arrow is the tree's
             // own, and one held with option must never walk the rows or climb a directory.
-            (Focus::Tree | Focus::Content, KeyCode::Left | KeyCode::Right) => self.beside(code),
-            (Focus::Tree | Focus::Content, _) => Took,
+            (Focus::Tree | Focus::Content | Focus::Edit, KeyCode::Left | KeyCode::Right) => self.beside(code),
+            (Focus::Tree | Focus::Content | Focus::Edit, _) => Took,
             _ => Pass,
         };
         match step {
@@ -428,7 +439,7 @@ impl App {
             Focus::Sidebar => Spot::Sidebar,
             Focus::Tree if self.tree().is_some_and(crate::tree::Tree::in_preview) => Spot::Content,
             Focus::Tree => Spot::Rows,
-            Focus::Content => Spot::Content,
+            Focus::Content | Focus::Edit => Spot::Content,
             Focus::Panes | Focus::Tabs => Spot::Panes,
         };
         let spots = self.spots();
@@ -440,6 +451,7 @@ impl App {
             Spot::Sidebar => Step::Go(Focus::Sidebar),
             Spot::Panes => Step::Go(Focus::Panes),
             Spot::Content if self.view.content_rect.is_some() => Step::Go(Focus::Content),
+            Spot::Content if self.edit_shown().is_some() => Step::Go(Focus::Edit),
             Spot::Content => {
                 if let Some(t) = self.tree_mut() {
                     t.show_preview();
@@ -495,7 +507,7 @@ impl App {
                     _ => {}
                 }
             }
-            Focus::Panes | Focus::Tree | Focus::Content => {}
+            Focus::Panes | Focus::Tree | Focus::Content | Focus::Edit => {}
         }
     }
 
@@ -789,6 +801,9 @@ impl App {
                 self.run_keys = false;
                 run.clear_selection();
             }
+        }
+        if self.edit_mouse(ev) {
+            return;
         }
         // A click inside the tree focuses it, outside clears focus; the tree's edge and an active drag go to the router instead.
         let near_edge = |d: Option<Rect>| d.is_some_and(|d| ev.column + 1 >= d.x && ev.column <= d.x + 1);
@@ -1199,6 +1214,11 @@ impl App {
     /// else (a subagent row, a plain button, a divider, empty space, borders) opens nothing.
     pub(super) fn open_context_menu(&mut self, x: u16, y: u16) {
         let at = (x, y);
+        if self.view.edit_rect.is_some_and(|r| inside(r, x, y)) && self.edit_shown().is_some() {
+            self.overlay = self.edit_menu(at);
+            self.dirty = true;
+            return;
+        }
         // The file tree first: it sits on top of the pane area's right edge.
         let on_tree = self.on_block_frame(x, y) || self.view.preview_rect.is_some_and(|r| inside(r, x, y));
         if on_tree && let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) {
@@ -1259,6 +1279,11 @@ impl App {
         // As the first key does, it clears the notice.
         if self.notice.take().is_some() | self.toast.take().is_some() {
             self.dirty = true;
+        }
+        // nerd's own editor takes the text as it is; nothing pasted there reaches a pane.
+        if self.focus == Focus::Edit && !self.overlay.is_open() {
+            self.edit_paste(s);
+            return;
         }
         // Terminals paste a line break as CR as often as LF.
         let line = crate::render::unspoofed(s.split(['\n', '\r']).next().unwrap_or_default());

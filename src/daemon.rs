@@ -634,6 +634,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             redraw |= app.tick_opening();
             redraw |= app.tick_spawns();
             redraw |= app.tick_editor();
+            redraw |= app.tick_edit();
             redraw |= app.tick_remote();
             app.tick_cfg();
             app.plugins.tick();

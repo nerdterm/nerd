@@ -120,6 +120,7 @@ impl Tree {
         v.btn_zoom = Rect::ZERO;
         v.btn_fold = Rect::ZERO;
         v.list_h = 0;
+        v.text_area = None;
         let lit = self.active || shape.editor_keys;
         let Some(inner) = panel(buf, area, theme, "", lit) else {
             return Pair::default();
@@ -292,6 +293,12 @@ impl Tree {
                 buf.set_stringn(inner.x, content.y + i as u16, l, w, Style::default().fg(theme.warn));
             }
             content = Rect { y: content.y + n, height: content.height - n, ..content };
+        }
+        // nerd's own editor draws the text and its status line in the footer's row.
+        if self.edit_text {
+            v.text_area = Some(Rect { height: inner.bottom() - content.y, ..content });
+            v.hide_image();
+            return;
         }
 
         // Until the new one is loaded, the previous preview stays.
@@ -724,6 +731,11 @@ impl TreeView {
     pub fn preview_size(&self) -> (u16, u16) {
         let r = preview_content(self.prev_area);
         (r.width, r.height)
+    }
+
+    /// Where the last frame left room for nerd's own editor: its text and its status line.
+    pub fn text_area(&self) -> Option<Rect> {
+        self.text_area
     }
 
     /// The text of a finished selection, once. The app puts it on the clipboard.

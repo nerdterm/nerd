@@ -32,8 +32,6 @@ mod mailcli;
 mod messages;
 mod mouse;
 mod msock;
-// ceiling: unused until the editor is wired into the app in the next change.
-#[allow(dead_code)]
 mod edit;
 mod esock;
 mod find;

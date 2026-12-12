@@ -247,6 +247,22 @@ pub struct Files {
     pub(super) unreachable: Option<String>,
     /// An explicit open waiting for the preview worker to say whether its file is text, with its line.
     pub(super) opening: Option<(PathBuf, Option<u32>)>,
+    /// The file the preview shows, as nerd's editor took it: its buffer, or why it cannot be edited.
+    pub(super) edit: Option<EditShown>,
+    /// Where this block's caret is in each buffer it showed.
+    pub(crate) carets: HashMap<PathBuf, crate::edit::Caret>,
+    /// An explicit open into nerd's editor waiting for its file to load: the file, resolved, and its line.
+    pub(super) goto: Option<(PathBuf, Option<u32>)>,
+    /// A file a plugin or a built-in shows in a view of its own, opened in nerd's editor on purpose, by its shown path.
+    pub(super) opened: Option<PathBuf>,
+}
+
+/// What nerd's editor made of the file the preview shows, by the path the tree shows it under.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditShown {
+    pub(super) shown: PathBuf,
+    /// The buffer's key in `App::edits`, or why the file is not edited here.
+    pub(super) file: Result<PathBuf, String>,
 }
 
 /// The block's editor panes: never a shell, never a message recipient, never in the sidebar or Search.
@@ -410,6 +426,8 @@ impl App {
     pub(super) fn key_pane(&self) -> Option<PaneId> {
         match self.focus {
             super::Focus::Content => self.files()?.editors.layout.as_ref().map(Layout::focused),
+            // nerd's own editor is no pane: nothing typed or pasted there may reach one.
+            super::Focus::Edit => None,
             _ => self.tab().map(|t| t.layout.focused()),
         }
     }

@@ -440,7 +440,7 @@ impl App {
     /// Applies what the workers finished since the last turn; true when something shown changed.
     pub fn take_results(&mut self) -> bool {
         let found: Vec<_> = self.probe.take().flatten().collect();
-        self.apply_foregrounds(found) | self.take_git() | self.take_preview() | self.take_transcript() | self.take_servers()
+        self.apply_foregrounds(found) | self.take_git() | self.take_preview() | self.take_transcript() | self.take_servers() | self.take_saves()
     }
 
     /// A read of the open run's transcript; one for a run since closed is dropped.
@@ -927,11 +927,14 @@ impl App {
         }
         let cwd = self.spaces.get(self.active).map(|s| s.cwd.clone()).unwrap_or_default();
         let (on, wrap, active, view) = (self.preview_shown(), self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
+        self.drop_clean_buffers();
+        let (edit_text, edit_reason, marks) = (self.edit_shown().is_some(), self.edit_reason(), self.edit_marks());
         let Some(Files { tree: Some(tree), editors, unreachable, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return };
         tree.set_root(cwd);
         tree.preview_on = on;
-        tree.banner = unreachable.clone();
-        tree.editing = editors.modified.values().flatten().cloned().collect();
+        tree.banner = unreachable.clone().or(edit_reason);
+        tree.edit_text = edit_text;
+        tree.editing = editors.modified.values().flatten().cloned().chain(marks).collect();
         if folded && active {
             tree.show_preview();
         }
@@ -951,7 +954,7 @@ impl App {
             if w.diff {
                 self.git.ask(GitAsk::Diff(space, w));
             } else {
-                self.preview.ask(PreviewAsk::Load(w.clone(), hidden.0, hidden.1));
+                self.preview.ask(PreviewAsk::Load(w.clone(), hidden.0, hidden.1, self.nerd_editor()));
                 if whole {
                     self.ask_view(w);
                 }
@@ -1011,16 +1014,29 @@ impl App {
         }
         // Only the shown space's tree takes them: one hidden asks again once it shows.
         let Some(Files { tree: Some(tree), asked, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return false };
+        let mut edits = Vec::new();
         for f in found {
             changed |= match f {
                 // An answer that came first stays: the plain preview never replaces it.
-                PreviewFound::Loaded(w, _) if asked.as_ref().is_some_and(|a| a.shown && a.w == w) => false,
-                PreviewFound::Loaded(w, p) => tree.set_preview(&mut self.view.tree, &w, p),
+                PreviewFound::Loaded(w, _, e) if asked.as_ref().is_some_and(|a| a.shown && a.w == w) => {
+                    edits.push((w.path, e));
+                    false
+                }
+                PreviewFound::Loaded(w, p, e) => {
+                    let shown = tree.set_preview(&mut self.view.tree, &w, p);
+                    if shown {
+                        edits.push((w.path, e));
+                    }
+                    shown
+                }
                 PreviewFound::Png(path, png) => tree.give_png(&path, png),
                 PreviewFound::Pixels(path, px) => tree.give_pixels(&path, px),
                 PreviewFound::View(m) => self.plugins.slots.take(&crate::slots::Decl::builtin("previews"), m),
                 PreviewFound::Sorted(..) => false,
             };
+        }
+        for (path, e) in edits {
+            changed |= self.edit_loaded(path, e);
         }
         changed | self.take_answers()
     }
@@ -1064,11 +1080,12 @@ impl App {
                 }
             }
             GitFound::Diff(w, text) => {
+                let edit = self.nerd_editor();
                 let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) else { return false };
                 // An untracked file has no diff, and falls back to itself; only if still wanted, or it would crowd out the load that is.
                 if text.is_empty() {
                     if tree.wanted().as_ref() == Some(&w) {
-                        self.preview.ask(PreviewAsk::Load(w, tree.hidden(), tree.svg_source()));
+                        self.preview.ask(PreviewAsk::Load(w, tree.hidden(), tree.svg_source(), edit));
                     }
                 } else {
                     let p = crate::preview::Preview::from_text(&w.path, &text, crate::preview::Lang::Diff);
@@ -1202,8 +1219,9 @@ pub enum GitFound {
 }
 
 pub enum PreviewAsk {
-    /// The wanted file or folder; the flags list hidden entries and show an SVG's source.
-    Load(crate::tree::Wanted, bool, bool),
+    /// The wanted file or folder; the flags list hidden entries, show an SVG's source, and make a text file nerd's
+    /// editor's buffer.
+    Load(crate::tree::Wanted, bool, bool, bool),
     Make(crate::preview::Need),
     /// A public built-in's view of this file, for request `req`, `cols` wide.
     View(u64, PathBuf, u16),
@@ -1220,7 +1238,8 @@ pub struct Asked {
 }
 
 pub enum PreviewFound {
-    Loaded(crate::tree::Wanted, crate::preview::Preview),
+    /// With what nerd's editor made of a text file, when asked: its buffer, or why it cannot edit it.
+    Loaded(crate::tree::Wanted, crate::preview::Preview, Option<Result<Box<crate::edit::Buffer>, String>>),
     View(crate::proto::PluginMsg),
     Png(PathBuf, Option<std::sync::Arc<Vec<u8>>>),
     Pixels(PathBuf, Option<std::sync::Arc<crate::preview::Pixels>>),
@@ -1263,15 +1282,17 @@ pub(super) fn preview_work() -> impl FnMut(Vec<PreviewAsk>) -> Vec<PreviewFound>
                 PreviewAsk::View(req, p, cols) => view = Some((req, p, cols)),
                 // Every explicit open is answered.
                 PreviewAsk::Sort(p) => opens.push(p),
-                PreviewAsk::Load(w, hidden, source) => load = Some((w, hidden, source)),
+                PreviewAsk::Load(w, hidden, source, edit) => load = Some((w, hidden, source, edit)),
                 PreviewAsk::Make(Need::Png(p)) => png = Some(p),
                 PreviewAsk::Make(Need::Pixels(p, dims)) => px = Some((p, dims)),
             }
         }
         let mut out: Vec<PreviewFound> = opens.into_iter().map(|p| { let text = crate::preview::file_is_text(&p); PreviewFound::Sorted(p, text) }).collect();
-        if let Some((w, hidden, source)) = load {
+        if let Some((w, hidden, source, edit)) = load {
             let p = crate::tree::load(&w.path, hidden, source);
-            out.push(PreviewFound::Loaded(w, p));
+            let text = matches!(p.kind, crate::preview::Kind::Text { lang, .. } if lang != crate::preview::Lang::Diff);
+            let e = (edit && text && !w.diff).then(|| crate::edit::Buffer::open(&w.path).map(Box::new));
+            out.push(PreviewFound::Loaded(w, p, e));
         }
         if let Some(m) = view.and_then(|(req, p, cols)| crate::previews::answer(req, &p, cols)) {
             out.push(PreviewFound::View(m));
@@ -1302,7 +1323,7 @@ pub(super) fn preview_failed(j: &PreviewAsk) -> Option<PreviewFound> {
     Some(match j {
         PreviewAsk::View(..) => return None,
         PreviewAsk::Sort(p) => PreviewFound::Sorted(p.clone(), false),
-        PreviewAsk::Load(w, ..) => PreviewFound::Loaded(w.clone(), crate::preview::Preview::note(&w.path, "the preview failed; the log says why")),
+        PreviewAsk::Load(w, ..) => PreviewFound::Loaded(w.clone(), crate::preview::Preview::note(&w.path, "the preview failed; the log says why"), None),
         PreviewAsk::Make(Need::Png(p)) => PreviewFound::Png(p.clone(), None),
         PreviewAsk::Make(Need::Pixels(p, _)) => PreviewFound::Pixels(p.clone(), None),
     })

@@ -24,7 +24,7 @@ const ANSWER: Duration = Duration::from_secs(2);
 const STATUS: Duration = Duration::from_secs(1);
 /// Connections waiting for their pane's pid at once.
 const HELD: usize = 8;
-const ACCOUNT: &str = "Open in editor: not in a tab set to another account";
+pub(super) const ACCOUNT: &str = "Open in editor: not in a tab set to another account";
 const WIDER: &str = "Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.";
 const READ_ONLY: &str = "opened read-only: it has a swap file (another vim, or one that crashed)";
 /// Where nvim and vim are looked for in place of an editor nerd does not support.
@@ -96,7 +96,7 @@ fn base(word: &str) -> &str {
     std::path::Path::new(word).file_name().and_then(|n| n.to_str()).unwrap_or(word)
 }
 
-fn kind_of(word: Option<&str>) -> Option<EditorKind> {
+pub(super) fn kind_of(word: Option<&str>) -> Option<EditorKind> {
     match word.map(base) {
         Some("nvim") => Some(EditorKind::Nvim),
         Some("vi" | "vim") => Some(EditorKind::Vim),
@@ -149,10 +149,10 @@ pub(super) fn started_editor(argv: &[String]) -> bool {
     marker(argv).is_some()
 }
 
-/// The editor to start: `setting`, else `env` (EDITOR), else vi; one nerd does not support gives way to nvim when
-/// `find` finds it, else vim, and the notice says so.
-pub(super) fn editor_setting(setting: &str, env: &str, find: impl Fn(&str) -> Option<PathBuf>) -> (String, Option<String>) {
-    let s = [setting, env].into_iter().find(|s| !s.trim().is_empty()).unwrap_or("vi");
+/// The editor pane to start: `setting`, else vi; one nerd does not support gives way to nvim when `find` finds it, else
+/// vim, and the notice says so. Only Open in new editor pane beside an editor left from before reaches it with nerd's editor on.
+pub(super) fn editor_setting(setting: &str, find: impl Fn(&str) -> Option<PathBuf>) -> (String, Option<String>) {
+    let s = if setting.trim().is_empty() { "vi" } else { setting };
     let word = s.split_whitespace().next().unwrap_or_default();
     if kind_of(Some(word)).is_some() {
         return (s.to_string(), None);
@@ -373,6 +373,15 @@ impl App {
     /// An SVG by Open in editor or ⌥+E, a text file `open_chosen` routed, or Open in new editor pane (`new`): into the
     /// editor `block_target` picks, or a new one when the block has none; `new` puts another under the focused one.
     pub(super) fn open_in_editor(&mut self, path: PathBuf, line: Option<u32>, new: bool) {
+        if self.nerd_editor() && !new {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            if path.to_string_lossy().chars().any(char::is_control) {
+                self.notice = Some(CONTROL_NAME.into());
+                return;
+            }
+            self.edit_open(path, line);
+            return;
+        }
         self.set_tree_zoom(false);
         let path = std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned();
         if let Some(no) = self.refused(&path, new) {
@@ -411,7 +420,7 @@ impl App {
     }
 
     /// A file the person opened: plugins hear of it, never of one a selection showed.
-    fn file_chosen(&mut self, path: PathBuf) {
+    pub(super) fn file_chosen(&mut self, path: PathBuf) {
         #[cfg(test)]
         self.editors.chosen.push(path.clone());
         self.plugins.emit(crate::plugins::Event::FileChosen { path });
@@ -557,7 +566,7 @@ impl App {
             self.notice = Some(ACCOUNT.into());
             return None;
         }
-        let (setting, unsupported) = editor_setting(&self.cfg.editor, &std::env::var("EDITOR").unwrap_or_default(), found);
+        let (setting, unsupported) = editor_setting(&self.cfg.editor, found);
         let argv = editor_argv(&user_shell(), &setting, line, path, self.editors.on);
         let pane = self.spawn_pane(cwd, argv, iso)?;
         let id = pane.id;
@@ -584,7 +593,7 @@ impl App {
     }
 
     /// The notice of an editor nerd does not support, once per server.
-    fn tell_unsupported(&mut self, notice: Option<String>) {
+    pub(super) fn tell_unsupported(&mut self, notice: Option<String>) {
         if let Some(n) = notice
             && !std::mem::replace(&mut self.editors.told, true)
         {
@@ -851,9 +860,11 @@ impl App {
             if self.tree().is_none() {
                 self.toggle_tree();
             }
-            // A file the editor cannot take shows in the preview: selected when the tree holds it, else set aside, the tree untouched.
+            // A file the editor cannot take shows in the preview, as nerd's own editor shows every file: selected when the
+            // tree holds it, else set aside, the tree untouched.
+            let nerd = self.nerd_editor();
             let mut aside = None;
-            if self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some())
+            if (nerd || self.block_target(&abs).is_some_and(|id| self.unreachable(id).is_some()))
                 && let Some(t) = self.tree_mut()
             {
                 // Under the root as written, through a linked folder too, it keeps that row, if it names the same file.
@@ -874,7 +885,9 @@ impl App {
             {
                 t.set_aside(Some(file), line);
                 // The keys go with it, so none acts on the tree's selected row while the preview shows another file.
-                self.focus = Focus::Tree;
+                if !nerd {
+                    self.focus = Focus::Tree;
+                }
             }
             return;
         }
@@ -1059,12 +1072,12 @@ mod tests {
     fn an_editor_nerd_does_not_support_gives_way_to_nvim_else_vim_and_says_so() {
         let both = |n: &str| Some(PathBuf::from(format!("/opt/homebrew/bin/{n}")));
         let vim_only = |n: &str| (n == "vim").then(|| PathBuf::from("/usr/bin/vim"));
-        assert_eq!(editor_setting("", "", both), ("vi".into(), None), "nothing set: vi");
-        assert_eq!(editor_setting("  ", "nvim -u NONE", both), ("nvim -u NONE".into(), None), "EDITOR");
-        assert_eq!(editor_setting("/usr/bin/vim", "hx", both), ("/usr/bin/vim".into(), None), "the setting first");
-        assert_eq!(editor_setting("hx", "", both), ("/opt/homebrew/bin/nvim".into(), Some("the editor hx is not supported; using nvim".into())));
-        assert_eq!(editor_setting("", "code -w", vim_only), ("/usr/bin/vim".into(), Some("the editor code is not supported; using vim".into())));
-        assert_eq!(editor_setting("nano", "", |_| None).0, "vim");
+        assert_eq!(editor_setting("", both), ("vi".into(), None), "nothing set: vi");
+        assert_eq!(editor_setting("nvim -u NONE", both), ("nvim -u NONE".into(), None), "with its arguments");
+        assert_eq!(editor_setting("/usr/bin/vim", both), ("/usr/bin/vim".into(), None));
+        assert_eq!(editor_setting("hx", both), ("/opt/homebrew/bin/nvim".into(), Some("the editor hx is not supported; using nvim".into())));
+        assert_eq!(editor_setting("code -w", vim_only), ("/usr/bin/vim".into(), Some("the editor code is not supported; using vim".into())));
+        assert_eq!(editor_setting("nano", |_| None).0, "vim");
     }
 
     /// Pane 1 a shell in the tab, focused, and pane 2 an editor of `setting` in the space's file block, just started and
@@ -1072,8 +1085,7 @@ mod tests {
     fn with_app(tag: &str, setting: &str, f: impl FnOnce(&mut App)) {
         crate::session::tests::with_temp_state_dir(&format!("editor-{tag}"), || {
             let null = || std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
-            let mut app = App::new(Config::default());
-            app.cfg.editor = "vim".into();
+            let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
             let (shell, _shell_out) = Pty::fake(1, null());
             let (editor, _editor_out) = Pty::fake(2, null());
             let dir = PathBuf::from("/private/tmp");
@@ -1346,7 +1358,7 @@ mod tests {
         with_app("fallback", "vim", |app| {
             app.cfg.editor = "hx".into();
             app.open_in_editor(PathBuf::from("/d/a.txt"), None, true);
-            let (setting, _) = editor_setting("hx", "", found);
+            let (setting, _) = editor_setting("hx", found);
             assert!(kind_of(Some(&setting)).is_some(), "{setting}");
             assert!(tried(app, &setting, Path::new("/d/a.txt"), true), "{:?}", app.notice);
             let notice = format!("the editor hx is not supported; using {}", base(&setting));
@@ -1792,7 +1804,7 @@ mod tests {
         crate::session::tests::with_temp_state_dir(&format!("editor-real-{name}"), || {
             let dir = short_dir();
             let mut leaves = Leaves(dir.clone(), Vec::new());
-            let mut app = App::new(Config::default());
+            let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
             app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", true, &mut leaves);
             let odd = dir.join("a b%#|`touch hit`.txt");
@@ -1873,7 +1885,7 @@ mod tests {
             for f in ["a", "b"] {
                 std::fs::write(dir.join(format!("{f}.txt")), format!("{f}\n")).unwrap();
             }
-            let mut app = App::new(Config::default());
+            let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
             app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", true, &mut leaves);
             app.spaces[0].files.editors.opened.insert(2, [dir.join("notes.txt")].into());
@@ -1958,7 +1970,7 @@ mod tests {
         crate::session::tests::with_temp_state_dir(&format!("editor-peer-{name}"), || {
             let dir = short_dir();
             let mut leaves = Leaves(dir.clone(), Vec::new());
-            let mut app = App::new(Config::default());
+            let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
             app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut app, name, &exe, &dir, "notes.txt", false, &mut leaves);
             std::thread::sleep(Duration::from_millis(500));
@@ -1990,7 +2002,7 @@ mod tests {
         crate::session::tests::with_temp_state_dir(&format!("editor-update-{name}"), || {
             let dir = short_dir();
             let mut leaves = Leaves(dir.clone(), Vec::new());
-            let mut old = App::new(Config::default());
+            let mut old = App::new(Config { editor: "vim".into(), ..Config::default() });
             old.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut old, name, &exe, &dir, "notes.txt", true, &mut leaves);
             open_and_wait(&mut old, &dir.join("before.txt"));
@@ -2016,7 +2028,7 @@ mod tests {
                 from: String::new(),
                 hooks_since: 0,
             };
-            let mut new = App::new(Config::default());
+            let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
             assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(3), "{name}: ids go on");
             let after = dir.join("after.txt");
@@ -2068,7 +2080,7 @@ mod tests {
     #[test]
     fn a_block_editor_crosses_an_update_with_its_channel_and_a_shell_never_lands_in_the_block() {
         crate::session::tests::with_temp_state_dir("block-update", || {
-            let mut old = App::new(Config::default());
+            let mut old = App::new(Config { editor: "vim".into(), ..Config::default() });
             let (shell, _t1) = socket_pane(1, shell_argv());
             let (ed, _t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
             // Nothing nerd does puts a shell in the block; a handover that names one must not bring it in.
@@ -2111,7 +2123,7 @@ mod tests {
                 from: String::new(),
                 hooks_since: 0,
             };
-            let mut new = App::new(Config::default());
+            let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
             let e = &new.spaces[0].files.editors;
             assert_eq!(e.panes.keys().copied().collect::<Vec<_>>(), [2], "the editor came back, the shell did not");
@@ -2148,7 +2160,7 @@ mod tests {
             let dir = short_dir();
             let mut leaves = Leaves(dir.clone(), Vec::new());
             std::fs::write(dir.join("notes.txt"), "the notes\n").unwrap();
-            let mut app = App::new(Config::default());
+            let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
             app.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut app, "nvim", &exe, &dir, "notes.txt", true, &mut leaves);
             let screen = |app: &App| app.pane(2).map(|p| p.term.screen().contents()).unwrap_or_default();
@@ -2366,7 +2378,7 @@ mod tests {
 
     /// An App with shell pane 1 (agent `agent`, in the temp folder) and block editor 2 holding `src/x.rs` of a new folder.
     fn with_held(tag: &str, agent: &str) -> (App, PathBuf, PathBuf, UnixStream, UnixStream) {
-        let mut app = App::new(Config::default());
+        let mut app = App::new(Config { editor: "vim".into(), ..Config::default() });
         let (shell, t1) = socket_pane(1, shell_argv());
         let (ed, t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None };
@@ -2395,7 +2407,7 @@ mod tests {
             hooks_since: old.hooks_since(),
         };
         std::mem::forget(old);
-        let mut new = App::new(Config::default());
+        let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
         assert!(new.adopt(&h));
         new
     }
@@ -2429,7 +2441,7 @@ mod tests {
     #[test]
     fn a_hook_change_read_before_an_update_is_not_told_again_and_one_ended_since_the_last_read_is() {
         crate::session::tests::with_temp_state_dir("d9-update", || {
-            let mut old = App::new(Config::default());
+            let mut old = App::new(Config { editor: "vim".into(), ..Config::default() });
             let (shell, _t1) = socket_pane(1, shell_argv());
             let (ed, _t2) = socket_pane(2, editor_argv(&user_shell(), "vim", None, "/x", true));
             let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None };
@@ -2459,7 +2471,7 @@ mod tests {
                 hooks_since: old.hooks_since(),
             };
             std::mem::forget(old);
-            let mut new = App::new(Config::default());
+            let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
             assert_eq!(hook_said(&mut new, &read, 2), None, "a change the build before read is not told again");
             let unread = read + &edit(2, now - 3);

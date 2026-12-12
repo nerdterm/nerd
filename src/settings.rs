@@ -91,8 +91,8 @@ const PREFIXES: [Prefix; 3] = [Prefix::Off, Prefix::CtrlB, Prefix::CtrlA];
 
 const ORDER_PANES_FIRST: &str = "panes, files";
 const ORDER_FILES_FIRST: &str = "files, panes";
-/// The Editor row's value while config.json names none: the server picks.
-const EDITOR_AUTOMATIC: &str = "automatic";
+/// The Editor row's value while config.json names none: nerd's own editor.
+const EDITOR_NERD: &str = "nerd";
 const EDITOR_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 
 /// The values of a row that shows all of them in the row (2 to 4), in the order the arrows go through them.
@@ -111,20 +111,12 @@ fn few(item: Item) -> Option<&'static [&'static str]> {
     })
 }
 
-/// What `EDITOR` and the usual folders hold of the editors nerd supports, as the words config.json's `editor` takes.
+/// What the usual folders hold of the editors nerd starts in a pane, as the words config.json's `editor` takes.
 /// vi is not listed: on macOS it is vim, so a second name would be the same choice twice.
-fn editors_found(env: Option<&str>, dirs: &[&std::path::Path]) -> Vec<String> {
+fn editors_found(dirs: &[&std::path::Path]) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let there = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     let mut out = Vec::new();
-    if let Some(word) = env.and_then(|e| e.split_whitespace().next()) {
-        let path = std::path::Path::new(word);
-        let name = path.file_name().and_then(|n| n.to_str());
-        let outside = path.parent().is_some_and(|d| d != std::path::Path::new("") && !dirs.contains(&d));
-        if outside && matches!(name, Some("nvim" | "vim")) && there(path) {
-            out.push(word.to_string());
-        }
-    }
     for name in ["nvim", "vim"] {
         if dirs.iter().any(|d| there(&d.join(name))) {
             out.push(name.to_string());
@@ -513,7 +505,7 @@ impl Settings {
             Item::TreeWidth => c.tree_width.to_string(),
             Item::ContentWidth => c.content_width.to_string(),
             Item::Order => if c.layout.files_first { ORDER_FILES_FIRST } else { ORDER_PANES_FIRST }.into(),
-            Item::Editor => if c.editor.trim().is_empty() { EDITOR_AUTOMATIC.into() } else { c.editor.trim().into() },
+            Item::Editor => if c.editor.trim().is_empty() { EDITOR_NERD.into() } else { c.editor.trim().into() },
             Item::Scrollback => c.scrollback.to_string(),
             Item::PaneGap => c.pane_gap.to_string(),
             Item::EditConfig => String::new(),
@@ -576,9 +568,8 @@ impl Settings {
             Item::PaneGap => cfg.pane_gap = bump(cfg.pane_gap, delta, PANE_GAP),
             Item::Order => cfg.layout = if cfg.layout.files_first { crate::config::Order::default() } else { crate::config::Order::files_first() },
             Item::Editor => {
-                let env = std::env::var("EDITOR").ok();
                 let dirs: Vec<&std::path::Path> = EDITOR_DIRS.iter().map(std::path::Path::new).collect();
-                self.open_list(editors_found(env.as_deref(), &dirs));
+                self.open_list(editors_found(&dirs));
                 return SettingsOutcome::None;
             }
             Item::Scrollback => cfg.scrollback = snap_history(cfg.scrollback, delta),
@@ -619,13 +610,13 @@ impl Settings {
         SettingsOutcome::None
     }
 
-    /// The list under the Editor row (a second press closes it): automatic, what was found, and the current word if it is neither.
+    /// The list under the Editor row (a second press closes it): nerd, what was found, and the current word if it is neither.
     fn open_list(&mut self, found: Vec<String>) {
         if self.list.take().is_some() {
             return;
         }
         let now = self.cfg.editor.trim().to_string();
-        let mut choices = vec![(EDITOR_AUTOMATIC.to_string(), String::new())];
+        let mut choices = vec![(EDITOR_NERD.to_string(), String::new())];
         choices.extend(found.into_iter().map(|e| (e.clone(), e)));
         if !choices.iter().any(|c| c.1 == now) {
             choices.push((now.clone(), now.clone()));
@@ -1145,7 +1136,7 @@ mod tests {
             ("Theme", "auto · dark · light"), ("Pane borders", "always · multiple · never"), ("Gap between panes", "1"), ("Scrollbars", "on"),
             ("Clock in the top row", "off · time · date"), ("Battery in the top row", "off · percent · time"),
             ("Sidebar width", "34"), ("File tree width", "34"), ("Content width", "60"), ("Order", "panes, files · files, panes"),
-            ("File preview", "on"), ("Wrap long lines", "off"), ("Images", "auto · blocks · off"), ("Show paths", "from home · in full"), ("Editor", "automatic"),
+            ("File preview", "on"), ("Wrap long lines", "off"), ("Images", "auto · blocks · off"), ("Show paths", "from home · in full"), ("Editor", "nerd"),
             ("Play a sound", "on"), ("Ring the terminal bell", "on"),
             ("Inside tmux", "ask · new window · stay"), ("tmux-style prefix", "off · ⌃+B · ⌃+A"), ("Terminal preset…", ""), ("History lines per pane", "10000"), ("Restore screens after a restart", "on"),
             ("Messaging", "on"), ("Programs in panes may stop or update nerd", "no"), ("Set up a topology…", ""), ("Accounts…", ""),
@@ -1466,13 +1457,13 @@ mod tests {
         let mut s = at(Item::Editor, &cfg);
         let before = s.lines().len();
         s.open_list(vec!["nvim".into(), "vim".into()]);
-        assert_eq!(s.lines().len(), before + 3, "automatic, nvim, vim");
+        assert_eq!(s.lines().len(), before + 3, "nerd, nvim, vim");
         let (buf, rows) = drawn(&s);
         let row = rows.iter().find(|(r, i)| ROWS[*i].2 == Item::Editor && !text_of(&buf, *r).contains("●")).unwrap().0;
         let under: Vec<String> = (1..=3).map(|d| text_of(&buf, Rect::new(row.x, row.y + d, row.width, 1))).collect();
         let marks: Vec<bool> = under.iter().map(|l| l.contains('●')).collect();
         assert_eq!(marks, [false, true, false], "{under:?}");
-        assert!(under[1].contains("nvim") && under[2].contains("vim") && under[0].contains(EDITOR_AUTOMATIC));
+        assert!(under[1].contains("nvim") && under[2].contains("vim") && under[0].contains(EDITOR_NERD));
         // a click on a list row writes `editor` alone and closes the list
         let before = cfg.clone();
         assert_eq!(click(&mut s, &mut cfg, &rows, Rect::new(row.x + 6, row.y + 3, 1, 1)), SettingsOutcome::Changed);
@@ -1489,7 +1480,7 @@ mod tests {
         let mut cfg = Config::default();
         let mut s = at(Item::Editor, &cfg);
         s.open_list(vec!["nvim".into(), "vim".into()]);
-        assert_eq!(s.list.as_ref().unwrap().at, 0, "automatic is current while config.json names none");
+        assert_eq!(s.list.as_ref().unwrap().at, 0, "nerd is current while config.json names none");
         s.key(key(KeyCode::Down), &mut cfg);
         s.key(key(KeyCode::Down), &mut cfg);
         assert_eq!(s.key(key(KeyCode::Enter), &mut cfg), SettingsOutcome::Changed);
@@ -1547,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn the_editors_found_come_from_the_folders_and_a_path_in_editor() {
+    fn the_editors_found_come_from_the_folders() {
         use std::os::unix::fs::PermissionsExt;
         let root = crate::paths::test_dir("editors");
         let make = |dir: &str, name: &str, mode: u32| {
@@ -1563,18 +1554,13 @@ mod tests {
         make("a", "nano", 0o755);
         make("b", "nvim", 0o644);
         make("c", "nvim", 0o755);
-        let custom = make("mine", "nvim", 0o755);
-        let found = |env: Option<&str>, names: &[&str]| {
+        let found = |names: &[&str]| {
             let d: Vec<std::path::PathBuf> = names.iter().map(|n| root.join(n)).collect();
-            editors_found(env, &d.iter().map(|p| p.as_path()).collect::<Vec<_>>())
+            editors_found(&d.iter().map(|p| p.as_path()).collect::<Vec<_>>())
         };
-        assert_eq!(found(None, &["a", "b"]), ["vim"], "nvim that cannot run is not offered, and vi and nano never are");
-        assert_eq!(found(None, &["a", "b", "c"]), ["nvim", "vim"]);
-        assert_eq!(found(Some("nano"), &["a"]), ["vim"]);
-        let word = custom.to_string_lossy().to_string();
-        assert_eq!(found(Some(&format!("{word} -u x")), &["a"]), [word.clone(), "vim".to_string()], "a path in EDITOR outside the folders is offered as written");
-        assert_eq!(found(Some(&word), &["a", "mine"]), ["nvim", "vim"], "one in a folder already searched is the bare name");
-        assert_eq!(found(None, &[]), Vec::<String>::new());
+        assert_eq!(found(&["a", "b"]), ["vim"], "nvim that cannot run is not offered, and vi and nano never are");
+        assert_eq!(found(&["a", "b", "c"]), ["nvim", "vim"]);
+        assert_eq!(found(&[]), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
     }
 

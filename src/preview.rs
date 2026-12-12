@@ -1185,7 +1185,6 @@ pub(crate) fn carry_after(line: &str, lang: Lang, mut carry: Carry) -> Carry {
 }
 
 /// `line`, which starts in `carry`, as runs of text in their colours.
-#[allow(dead_code)]
 pub(crate) fn runs<'a>(line: &'a str, lang: Lang, mut carry: Carry, theme: &Theme) -> Vec<(&'a str, Style)> {
     scan(line, lang, &mut carry).into_iter().map(|(seg, t)| (seg, style(t, theme))).collect()
 }

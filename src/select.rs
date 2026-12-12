@@ -142,6 +142,23 @@ pub fn copy(text: &str) -> Vec<u8> {
     format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).into_bytes()
 }
 
+/// The macOS clipboard's text, read with `pbpaste` when the person pastes into nerd's editor; None when it cannot be read.
+pub fn paste() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        let out = crate::spawn::cmd("/usr/bin/pbpaste").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    // a test run reads its own clipboard, never the human's
+    #[cfg(test)]
+    CLIPBOARD.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 // ceiling: hand-rolled base64 (encode-only) instead of a dependency.
 fn base64(data: &[u8]) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

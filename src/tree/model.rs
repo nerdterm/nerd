@@ -39,6 +39,7 @@ impl Tree {
             preview_on: true,
             banner: None,
             editing: HashSet::new(),
+            edit_text: false,
             image_view: crate::preview::ImageView::Pixels,
             marks: HashMap::new(),
             badges: Default::default(),

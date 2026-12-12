@@ -64,6 +64,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     // local: these never leave the Mac.
     ("src/app/remote.rs", "open_outside_tmux", "pty-spawn", "", "local", "opens a terminal window for a nerd on this Mac"),
     ("src/app/commands.rs", "perform", "spawn", "\"/usr/bin/open\" -R", "local", "Show in Finder"),
+    ("src/select.rs", "paste", "spawn", "\"/usr/bin/pbpaste\"", "local", "reads the macOS clipboard on Control + V in nerd's own editor"),
     ("src/broker.rs", "start", "spawn", "exe --broker", "local", "nerd's own broker"),
     ("src/broker.rs", "exec", "spawn", "first", "local", "runs what a broker-exec above names, nothing else"),
     ("src/broker.rs", "", "import", "nix :: sys :: socket :: { recvmsg , sendmsg", "local", "passes a pane's terminal over the broker's unix socket"),

@@ -73,11 +73,6 @@ impl Stamp {
         Stamp { dev: md.dev(), ino: md.ino(), len: md.size(), mtime: (md.mtime(), md.mtime_nsec()), ctime: (md.ctime(), md.ctime_nsec()), hash: 0 }
     }
 
-    /// Whether a stat of the file says it is still what this stamp saw; only a difference needs its bytes read.
-    pub fn same_meta(&self, md: &std::fs::Metadata) -> bool {
-        Stamp { hash: self.hash, ..Stamp::meta(md) } == *self
-    }
-
     /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`.
     pub fn read(path: &Path) -> std::io::Result<(Stamp, Vec<u8>)> {
         let mut f = std::fs::File::open(path)?;
@@ -159,6 +154,7 @@ pub struct Caret {
 }
 
 impl Caret {
+    #[cfg(test)]
     pub fn at(pos: Pos) -> Caret {
         Caret { pos, ..Caret::default() }
     }
@@ -330,14 +326,6 @@ impl Buffer {
         self.disk = disk;
     }
 
-    /// The file on disk as it now is becomes what a save writes over: Keep mine, Save again.
-    pub fn rebase(&mut self, disk: Stamp) {
-        self.disk = disk;
-        if !self.dirty() {
-            self.saved = None;
-        }
-    }
-
     /// The last splice, once.
     pub fn take_change(&mut self) -> Option<Change> {
         self.change.take()
@@ -455,6 +443,14 @@ impl Buffer {
         self.push(Step { at: a, removed, inserted, before: caret, after: end, bom: (self.bom, self.bom) });
         self.typing = typed.then(Instant::now);
         end
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.at > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.at < self.steps.len()
     }
 
     /// Ends the step typing goes into: a caret move or another key starts a new one.
@@ -666,6 +662,79 @@ pub fn at_col(text: &str, x: usize) -> usize {
         at += w;
     }
     text.chars().count()
+}
+
+/// Columns the line numbers take, with the gap after them: they widen with the line count.
+pub fn gutter(b: &Buffer) -> u16 {
+    (b.lines.len().to_string().len() + 1) as u16
+}
+
+/// Rows of text in an editor drawn in `area`: the last row is its status line.
+pub fn text_rows(area: ratatui::layout::Rect) -> usize {
+    area.height.saturating_sub(1) as usize
+}
+
+/// Draws `b` in `area` as caret `c` sees it: line numbers, the text in the preview's colours, the selection, and
+/// `foot` on the last row. Returns where the terminal's cursor goes while `focused` and the caret is in view.
+pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b: &Buffer, c: &Caret, focused: bool, foot: &str, theme: &crate::render::Theme) -> Option<(u16, u16)> {
+    use ratatui::style::Style;
+    let area = area.intersection(cells.area);
+    let w = area.width as usize;
+    if w == 0 || area.height == 0 {
+        return None;
+    }
+    let gut = gutter(b) as usize;
+    let cols = w.saturating_sub(gut);
+    let sel = c.selection();
+    let chosen = |p: Pos| sel.is_some_and(|(s, e)| p >= s && p < e);
+    let picked = |st: Style| st.bg(theme.fill).fg(theme.on_fill);
+    let mut cursor = None;
+    for row in 0..text_rows(area) {
+        let i = c.top + row;
+        let Some(line) = b.lines.get(i) else { break };
+        let y = area.y + row as u16;
+        cells.set_stringn(area.x, y, format!("{:>d$} ", i + 1, d = gut - 1), w, Style::default().fg(theme.faint));
+        if cols == 0 {
+            continue;
+        }
+        let x0 = area.x + gut as u16;
+        let plain = Style::default().fg(theme.text);
+        let runs = if line.text.len() > LONG { vec![(line.text.as_str(), plain)] } else { crate::preview::runs(&line.text, b.lang(), b.carry(i), theme) };
+        let (mut x, mut ch) = (0usize, 0usize);
+        for (seg, st) in runs {
+            for k in seg.chars() {
+                let wd = width(k, x);
+                let st = if chosen(Pos::new(i, ch)) { picked(st) } else { st };
+                if x + wd > c.left && x < c.left + cols {
+                    let at = x0 + x.saturating_sub(c.left) as u16;
+                    let whole = x >= c.left && x + wd <= c.left + cols;
+                    if k == '\t' || !whole {
+                        let n = (x + wd).min(c.left + cols) - x.max(c.left);
+                        cells.set_stringn(at, y, " ".repeat(n), n, st);
+                    } else if k.is_control() {
+                        cells.set_stringn(at, y, "·", 1, st.fg(theme.faint));
+                    } else {
+                        let mut tmp = [0u8; 4];
+                        cells.set_stringn(at, y, k.encode_utf8(&mut tmp), wd, st);
+                    }
+                }
+                x += wd;
+                ch += 1;
+            }
+        }
+        // a line break inside the selection shows as one cell after the text
+        if i + 1 < b.lines.len() && chosen(Pos::new(i, ch)) && x >= c.left && x < c.left + cols {
+            cells.set_stringn(x0 + (x - c.left) as u16, y, " ", 1, picked(plain));
+        }
+        if focused && c.pos.line == i {
+            let at = b.col_of(c.pos);
+            if at >= c.left && at < c.left + cols {
+                cursor = Some((x0 + (at - c.left) as u16, y));
+            }
+        }
+    }
+    cells.set_stringn(area.x, area.bottom() - 1, foot, w, Style::default().fg(if focused { theme.muted } else { theme.faint }));
+    cursor
 }
 
 /// Why a save did not write.

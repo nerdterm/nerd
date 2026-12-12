@@ -797,6 +797,8 @@ impl App {
         if let Some(f) = self.files_mut() {
             f.zoom = false;
             f.tree = None;
+            f.edit = None;
+            f.goto = None;
         }
         self.focus = Focus::Panes;
         self.view.tree_rect = None;
@@ -1309,7 +1311,7 @@ impl App {
             // Greyed while the block's editor cannot take it: opening would do nothing.
             let refused = aside && self.block_target(&path).is_some_and(|id| self.unreachable(id).is_some());
             let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(fk(Char('e'), true)).enabled(!refused)];
-            if self.files().is_some_and(|f| f.editors.layout.is_some()) {
+            if self.files().is_some_and(|f| f.editors.layout.is_some()) && !self.nerd_editor() {
                 what.push(Item::new("Open in new editor pane", Action::TreeEditNew));
             }
             what.extend([
@@ -1333,8 +1335,12 @@ impl App {
         } else {
             Vec::new()
         };
+        // The file nerd's editor shows, whichever row the menu was opened on.
+        let shown = self.edit_shown().and_then(|k| self.edits.get(&k)).map(|b| b.dirty() && !b.saving);
+        let save = shown.map_or_else(Vec::new, |on| vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(on), Item::new("Discard changes", Action::EditDiscard).enabled(on)]);
         let items = grouped(vec![
             back,
+            save,
             what,
             view,
             moves,
@@ -1606,6 +1612,7 @@ impl App {
             }
             (Action::SearchAll, _) => return self.find_overlay(),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
+            (Action::EditUndo | Action::EditRedo | Action::EditCut | Action::EditCopy | Action::EditPaste | Action::EditSelectAll | Action::EditSave | Action::EditDiscard, _) => self.edit_act(action),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
             (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
             (Action::TreeBackToEditor, MenuCtx::Tree(_)) => self.back_to_editor(),
@@ -2182,6 +2189,16 @@ pub enum Action {
     TreeReload,
     TreeRoot,
 
+    /// nerd's own editor, on the file it shows.
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
+    EditSelectAll,
+    EditSave,
+    EditDiscard,
+
     /// From the menu: the same offer the attach makes by itself.
     TmuxWindow,
     RenameInstance,
@@ -2225,7 +2242,7 @@ fn plugin_group(place: crate::agents::Place, builtins: bool) -> Vec<crate::menu:
 }
 
 /// The groups in order with one separator between neighbours; an empty group leaves no line.
-fn grouped(groups: Vec<Vec<crate::menu::Item<Action>>>) -> Vec<crate::menu::Item<Action>> {
+pub(super) fn grouped(groups: Vec<Vec<crate::menu::Item<Action>>>) -> Vec<crate::menu::Item<Action>> {
     let mut out = Vec::new();
     for g in groups.into_iter().filter(|g| !g.is_empty()) {
         if !out.is_empty() {
@@ -2262,6 +2279,8 @@ pub enum MenuCtx {
     Tree(PathBuf),
     /// A plugin in the Plugins window, by name.
     Plugin(String),
+    /// nerd's own editor, on the file it shows.
+    Edit,
 }
 
 impl MenuCtx {

@@ -164,6 +164,14 @@ from (turning a plugin on, removing, installing, updating).
 - With the sidebar collapsed, the top row names the server this session shows at the right, beside the machine
   badge, cut short when narrow.
 
+## nerd's editor
+
+- Right click on the text nerd's own editor shows: **Undo** ⌃+Z, **Redo** ⌃+Y; **Cut** ⌃+X, **Copy** ⌃+C, **Paste**
+  ⌃+V, **Select all** ⌃+A (no key while the prefix is ⌃+A, which wins); **Save** ⌃+S, **Discard changes**. Undo, Redo
+  and Copy are greyed while there is nothing to undo, redo or copy; Save and Discard changes while the file is saved.
+- The file block's menu (right click on the tree or its frame) has **Save** and **Discard changes** for the file the
+  editor shows, first, greyed while it is saved. **Open in new editor pane** is not there while the editor is nerd's.
+
 ## Messages, isolation and accounts
 
 - Main menu, server group: **Messages…** opens the Messages window: the mode and what it means for a pair with no

@@ -36,7 +36,8 @@ pub struct Config {
     pub tree_width: u16,
     /// A tree opens with hidden entries shown; the switch in the tree flips it for that tree.
     pub tree_hidden: bool,
-    /// What Open in editor starts, split on whitespace; empty: the server's `EDITOR`, then `vi`; nvim, vim or vi only.
+    /// Empty: text files are edited in nerd's own editor; nvim, vim or vi (split on whitespace, with arguments) start
+    /// that editor in a pane of the file block instead; any other word is nerd's own editor.
     pub editor: String,
     /// The width of the file block's content part: the preview, or the editor beside the tree.
     pub content_width: u16,

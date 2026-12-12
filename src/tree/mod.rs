@@ -242,6 +242,8 @@ pub struct Tree {
     pub banner: Option<String>,
     /// Set by the app before drawing: the files with unsaved changes in the block's editors, marked `✎`.
     pub editing: HashSet<PathBuf>,
+    /// Set by the app before drawing: nerd's own editor draws the file's text, under the header and the banner.
+    pub edit_text: bool,
     /// Set by the UI before drawing, from the settings and the client terminal.
     pub image_view: crate::preview::ImageView,
     /// Git marks from the app: absolute path -> M/N/A/D.
@@ -321,6 +323,8 @@ pub struct TreeView {
     pub(super) prev_area: Rect,
     /// Rows the list had room for in the last frame.
     pub(super) list_h: usize,
+    /// Where the preview left room for nerd's own editor in the last frame.
+    pub(super) text_area: Option<Rect>,
 }
 
 #[cfg(test)]
