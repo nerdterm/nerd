@@ -129,10 +129,7 @@ pub fn copy(text: &str) -> Vec<u8> {
     crate::log::info(&format!("copied {} characters", text.chars().count()));
     // a test run must not replace whatever the human has on the clipboard
     #[cfg(all(target_os = "macos", not(test)))]
-    if let Ok(mut child) = crate::spawn::cmd("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
+    if let Ok(mut child) = pbcopy().stdin(std::process::Stdio::piped()).spawn() {
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             let _ = stdin.write_all(text.as_bytes());
@@ -146,12 +143,25 @@ pub fn copy(text: &str) -> Vec<u8> {
 pub fn paste() -> Option<String> {
     #[cfg(not(test))]
     {
-        let out = crate::spawn::cmd("/usr/bin/pbpaste").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+        let out = pbpaste().stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     }
     // a test run reads its own clipboard, never the human's
     #[cfg(test)]
     CLIPBOARD.with(|c| c.borrow().clone())
+}
+
+// Without a UTF-8 character type (a server started with no LANG) pbcopy and pbpaste turn Cyrillic into `?`.
+fn pbcopy() -> std::process::Command {
+    let mut c = crate::spawn::cmd("pbcopy");
+    c.env("LC_CTYPE", "UTF-8");
+    c
+}
+
+fn pbpaste() -> std::process::Command {
+    let mut c = crate::spawn::cmd("/usr/bin/pbpaste");
+    c.env("LC_CTYPE", "UTF-8");
+    c
 }
 
 #[cfg(test)]
@@ -255,6 +265,13 @@ mod tests {
         };
         assert_eq!(s.text(p.screen()), "  hi there");
         assert_eq!(line_at(p.screen(), 1), ((1, 0), (1, 0)));
+    }
+
+    #[test]
+    fn the_clipboard_commands_read_and_write_utf8_whatever_the_servers_locale() {
+        for c in [pbcopy(), pbpaste()] {
+            assert!(c.get_envs().any(|(k, v)| k == "LC_CTYPE" && v == Some("UTF-8".as_ref())), "{:?}", c.get_program());
+        }
     }
 
     #[test]

@@ -211,6 +211,15 @@ pub fn unsaved_files(id: &str) -> usize {
     let v: Option<serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     v.and_then(|v| v["files"].as_array().map(Vec::len)).unwrap_or(0)
 }
+
+/// What a removal of the servers `ids` says of the unsaved files it takes: nothing when there are none.
+pub fn unsaved_said<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    match ids.into_iter().map(unsaved_files).sum::<usize>() {
+        0 => String::new(),
+        1 => " That includes unsaved edits to 1 file from nerd's editor.".into(),
+        n => format!(" That includes unsaved edits to {n} files from nerd's editor."),
+    }
+}
 pub const STAYS: &str = "config.json, plugins and the agents' own sessions stay";
 
 /// Removes stopped server `id`'s folder; `own` is the caller's own server. Only ever `instances/<id>`, and
@@ -229,6 +238,7 @@ pub fn remove(id: &str, own: Option<&str>) -> Result<String, String> {
     if probe(id, PROBE_LIMIT) != Probe::NotRunning {
         return Err(format!("refused: {n} is running; stop it first with nerd --stop {}", instance_label(id)));
     }
+    let unsaved = unsaved_said([id]);
     let (dir, gone) = (instances_dir().join(id), instances_dir().join(format!(".gone-{id}")));
     let folders: Vec<String> = crate::session::load_from(&dir)
         .map(|s| s.spaces.iter().map(|sp| crate::render::unspoofed(&crate::log::escape(&sp.cwd.display().to_string()))).collect())
@@ -243,7 +253,7 @@ pub fn remove(id: &str, own: Option<&str>) -> Result<String, String> {
     std::fs::remove_dir_all(&gone).map_err(|e| format!("{n}: {} not removed: {e}", gone.display()))?;
     crate::log::info(&format!("server {id} removed"));
     let spaces = if folders.is_empty() { "no spaces".into() } else { folders.join(", ") };
-    Ok(format!("{n} removed ({spaces}): {GOES} went; {STAYS}"))
+    Ok(format!("{n} removed ({spaces}): {GOES} went; {STAYS}.{unsaved}"))
 }
 
 /// Every server, the legacy one only while it runs, and the daemons none of them is. `own` is the

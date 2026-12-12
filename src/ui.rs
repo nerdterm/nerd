@@ -381,7 +381,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
                 view.edit_bar = bar;
                 let caret = app.files().and_then(|f| f.carets.get(&key)).copied().unwrap_or_default();
                 let focused = app.focus == crate::app::Focus::Edit;
-                edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused), &theme);
+                edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused, r.width as usize), &theme);
                 view.edit_rect = Some(r);
             }
             // The border facing the panes drags the tree's width (the content's while the tree is folded), the

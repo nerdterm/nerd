@@ -78,7 +78,8 @@ impl Stamp {
         Stamp { hash: self.hash, ..Stamp::meta(md) } == *self
     }
 
-    /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`.
+    /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`, else the error is
+    /// `FileTooLarge`: every buffer is built or read again through here, so none ever holds part of a file.
     pub fn read(path: &Path) -> std::io::Result<(Stamp, Vec<u8>)> {
         let mut f = std::fs::File::open(path)?;
         let md = f.metadata()?;
@@ -87,6 +88,9 @@ impl Stamp {
         }
         let mut bytes = Vec::new();
         Read::by_ref(&mut f).take(MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX {
+            return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, TOO_LARGE));
+        }
         Ok((Stamp::of(&md, &bytes), bytes))
     }
 }
@@ -229,9 +233,18 @@ pub fn shifted(p: Pos, c: Change) -> Pos {
     }
 }
 
+static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number no text of any buffer had before.
+fn serial() -> u64 {
+    SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One undo step: at `at`, `removed` gave way to `inserted`; the caret was at `before` and went to `after`.
 #[derive(Clone, Debug)]
 struct Step {
+    /// The serial of the text this step leaves.
+    id: u64,
     at: Pos,
     removed: Vec<Line>,
     inserted: Vec<Line>,
@@ -261,17 +274,17 @@ pub struct Buffer {
     steps: VecDeque<Step>,
     /// Steps applied, of `steps`.
     at: usize,
-    /// Steps dropped from the front of the history, so a position stays the same number while they go.
-    gone: usize,
-    /// The history position the file on disk holds; None when it is no longer in the history.
-    saved: Option<usize>,
+    /// The serial of the text before the first step kept.
+    base: u64,
+    /// The serial of the text the file on disk holds; None when the disk holds none of them.
+    saved: Option<u64>,
     history: usize,
     /// When the last character was typed into the last step, while the next one may join it.
     typing: Option<Instant>,
     /// The last splice, for the carets of other blocks on this buffer.
     change: Option<Change>,
-    /// A save of this buffer is running.
-    pub saving: bool,
+    /// The path a save of this buffer is writing: the tree may rename the file before the save answers.
+    pub saving: Option<PathBuf>,
     /// The file changed or went on disk under unsaved edits: the bar over the text.
     pub bar: Option<Bar>,
     /// The file as last read while it differed from `disk`: the next look reads it again only once it moved on.
@@ -302,14 +315,7 @@ impl Buffer {
     /// The file at `path` for editing, or why it cannot be: too large, not UTF-8 text, or not writable.
     pub fn open(path: &Path) -> Result<Buffer, String> {
         let real = std::fs::canonicalize(path).map_err(|e| crate::preview::why_unreadable(&e))?;
-        let md = std::fs::metadata(&real).map_err(|e| crate::preview::why_unreadable(&e))?;
-        if md.len() > MAX {
-            return Err(TOO_LARGE.into());
-        }
         let (stamp, bytes) = Stamp::read(&real).map_err(|e| crate::preview::why_unreadable(&e))?;
-        if bytes.len() as u64 > MAX {
-            return Err(TOO_LARGE.into());
-        }
         if nix::unistd::access(&real, nix::unistd::AccessFlags::W_OK).is_err() {
             return Err(READ_ONLY.into());
         }
@@ -324,7 +330,8 @@ impl Buffer {
 
     pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
         let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
-        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, gone: 0, saved: Some(0), history: 0, typing: None, change: None, saving: false, bar: None, checked: None };
+        let base = serial();
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None };
         b.rescan(0);
         b
     }
@@ -338,7 +345,7 @@ impl Buffer {
     /// Looks at the file on disk; skipped while a save runs, whose own write is not news. A stat that still matches
     /// costs nothing more; a change is read and hashed: a clean buffer reloads, an unsaved one gets the bar.
     pub fn look(&mut self, caret: Pos) -> Looked {
-        if self.saving {
+        if self.saving.is_some() {
             return Looked::Same;
         }
         let had = self.bar;
@@ -360,7 +367,18 @@ impl Buffer {
         if self.checked.is_some_and(|c| c.same_meta(&md)) && had.is_some() {
             return Looked::Same;
         }
-        let Ok((now, bytes)) = Stamp::read(&self.path) else { return Looked::Same };
+        let (now, bytes) = match Stamp::read(&self.path) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                if !self.dirty() {
+                    return Looked::Gone;
+                }
+                self.checked = Some(Stamp::meta(&md));
+                self.bar = Some(Bar::Changed);
+                return if had == self.bar { Looked::Same } else { Looked::Bar };
+            }
+            Err(_) => return Looked::Same,
+        };
         self.checked = Some(now);
         // only its times moved: the same text is the base still
         if now.hash == self.disk.hash && now.len == self.disk.len {
@@ -372,7 +390,7 @@ impl Buffer {
             self.bar = Some(Bar::Changed);
             return if had == self.bar { Looked::Same } else { Looked::Bar };
         }
-        if bytes.len() as u64 > MAX || self.reload(&bytes, now, caret).is_err() {
+        if self.reload(&bytes, now, caret).is_err() {
             return Looked::Gone;
         }
         Looked::Reloaded
@@ -394,17 +412,17 @@ impl Buffer {
 
     /// Changed since it was last read or written.
     pub fn dirty(&self) -> bool {
-        self.saved != Some(self.pos())
+        self.saved != Some(self.serial())
     }
 
-    /// Where the history stands: a save records it, so edits made while it runs stay unsaved.
-    pub fn pos(&self) -> usize {
-        self.gone + self.at
+    /// The serial of the text the buffer holds: a save records it, so edits made while it runs stay unsaved.
+    pub fn serial(&self) -> u64 {
+        self.at.checked_sub(1).map_or(self.base, |i| self.steps[i].id)
     }
 
-    /// The disk now holds the text at history position `at`, as `disk`.
-    pub fn saved_as(&mut self, at: usize, disk: Stamp) {
-        self.saved = Some(at);
+    /// The disk now holds the text of serial `serial`, as `disk`.
+    pub fn saved_as(&mut self, serial: u64, disk: Stamp) {
+        self.saved = Some(serial);
         self.disk = disk;
         self.bar = None;
     }
@@ -477,6 +495,7 @@ impl Buffer {
         (Pos::new(p.line, start), Pos::new(p.line, end))
     }
 
+    // ceiling: left, right and at_col step one char, so a grapheme of several (an emoji with a modifier) takes a step per part; the way past is unicode-segmentation.
     pub fn left(&self, p: Pos) -> Pos {
         if p.col > 0 {
             Pos::new(p.line, p.col - 1)
@@ -517,19 +536,16 @@ impl Buffer {
             if let Some(last) = self.steps.back_mut() {
                 last.inserted[0].text.push_str(text);
                 last.after = end;
+                last.id = serial();
             }
             self.history += text.len();
             self.typing = Some(Instant::now());
-            // the saved text was this step before it grew
-            if self.saved == Some(self.pos()) {
-                self.saved = None;
-            }
             return end;
         }
         let removed = self.slice(a, b);
         let inserted = frag(text, self.eol());
         let end = self.splice(a, b, &inserted);
-        self.push(Step { at: a, removed, inserted, before: caret, after: end, bom: (self.bom, self.bom) });
+        self.push(Step { id: serial(), at: a, removed, inserted, before: caret, after: end, bom: (self.bom, self.bom) });
         self.typing = typed.then(Instant::now);
         end
     }
@@ -577,7 +593,7 @@ impl Buffer {
         let head = self.lines.iter().zip(&new).take_while(|(a, b)| a == b).count();
         if head == len && head == new_len && bom == self.bom {
             self.disk = disk;
-            self.saved = Some(self.pos());
+            self.saved = Some(self.serial());
             return Ok(());
         }
         let head = head.min(len - 1).min(new_len - 1);
@@ -591,10 +607,10 @@ impl Buffer {
         let removed = self.slice(at, old_end);
         let end = self.splice(at, old_end, &inserted);
         let after = self.clamp(shifted(caret, Change { at, old_end, new_end: end }));
-        self.push(Step { at, removed, inserted, before: caret, after, bom: (self.bom, bom) });
+        self.push(Step { id: serial(), at, removed, inserted, before: caret, after, bom: (self.bom, bom) });
         self.bom = bom;
         self.disk = disk;
-        self.saved = Some(self.pos());
+        self.saved = Some(self.serial());
         Ok(())
     }
 
@@ -610,17 +626,13 @@ impl Buffer {
                 self.history -= old.size();
             }
         }
-        // the saved text was in the redo steps just dropped
-        if self.saved.is_some_and(|s| s > self.pos()) {
-            self.saved = None;
-        }
         self.history += s.size();
         self.steps.push_back(s);
         self.at += 1;
         while self.steps.len() > 1 && (self.steps.len() > STEPS || self.history > HISTORY) {
             if let Some(old) = self.steps.pop_front() {
                 self.history -= old.size();
-                self.gone += 1;
+                self.base = old.id;
                 self.at -= 1;
             }
         }
@@ -741,6 +753,7 @@ pub fn col_of(text: &str, ch: usize) -> usize {
 }
 
 /// The character of `text` at column `x`: the one drawn there, or the end.
+// ceiling: a column lands on a char, not a grapheme of several; the way past is unicode-segmentation.
 pub fn at_col(text: &str, x: usize) -> usize {
     let mut at = 0;
     for (i, c) in text.chars().enumerate() {
@@ -851,8 +864,8 @@ pub struct Save {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub base: Option<Stamp>,
-    /// The history position the bytes are.
-    pub at: usize,
+    /// The serial of the text the bytes are.
+    pub serial: u64,
 }
 
 /// Runs off the loop: the disk is checked against the save's base, the full stamp and the hash, then written.
@@ -861,6 +874,7 @@ pub fn save(s: &Save) -> Result<Stamp, Refused> {
         Some(base) => match Stamp::read(&s.path) {
             Ok((now, _)) if now == base => {}
             Ok(_) => return Err(Refused::Changed),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => return Err(Refused::Changed),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Deleted),
             Err(e) => return Err(Refused::Failed(e.to_string())),
         },
@@ -1171,8 +1185,46 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn a_file_past_the_limit_is_never_read_in_part_and_a_save_over_it_is_refused() {
+        let d = tmp("past-limit");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"one\n").unwrap();
+        let mut b = Buffer::open(&f).unwrap();
+        b.edit(Pos::default(), Pos::default(), "!", Pos::default(), false);
+        let big = vec![b'a'; MAX as usize + 10];
+        std::fs::write(&f, &big).unwrap();
+        assert_eq!(Stamp::read(&f).map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(save(&job(&b)), Err(Refused::Changed));
+        assert_eq!(b.look(Pos::default()), Looked::Bar, "the unsaved edits get the bar");
+        assert_eq!((b.bar, b.bytes()), (Some(Bar::Changed), b"!one\n".to_vec()));
+        let mut clean = Buffer::from_bytes(f.clone(), b"x", Stamp::default()).unwrap();
+        assert_eq!(clean.look(Pos::default()), Looked::Gone, "a clean buffer of it goes, never cut to the limit");
+        assert_eq!(std::fs::read(&f).unwrap().len(), big.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_marks_clean_only_the_text_it_wrote() {
+        let mut b = buf(b"one");
+        b.edit(Pos::new(0, 3), Pos::new(0, 3), "A", Pos::default(), false);
+        let written = b.serial();
+        // while the save runs: undo, and another edit in the same place of the history
+        b.undo();
+        b.edit(Pos::new(0, 3), Pos::new(0, 3), "Z", Pos::default(), false);
+        b.saved_as(written, Stamp::default());
+        assert!(b.dirty(), "oneZ is not the oneA the disk holds");
+        b.saved_as(b.serial(), Stamp::default());
+        let mut at = b.end();
+        at = b.edit(at, at, "x", at, true);
+        let typed = b.serial();
+        b.edit(at, at, "y", at, true);
+        b.saved_as(typed, Stamp::default());
+        assert!(b.dirty(), "a typing step that grew after its save is not what was written");
+    }
+
     fn job(b: &Buffer) -> Save {
-        Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() }
+        Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() }
     }
 
     #[test]
@@ -1184,7 +1236,7 @@ pub(crate) mod tests {
         b.edit(Pos::new(1, 3), Pos::new(1, 3), "\nthree", Pos::default(), false);
         let s = job(&b);
         let stamp = save(&s).unwrap();
-        b.saved_as(s.at, stamp);
+        b.saved_as(s.serial, stamp);
         assert_eq!(std::fs::read(&f).unwrap(), b"one\r\ntwo\r\nthree");
         assert!(!b.dirty());
         assert_eq!(Stamp::read(&f).unwrap().0, b.disk, "the stamp from the written file is the disk's");
@@ -1290,15 +1342,15 @@ pub(crate) mod tests {
         let touched = std::fs::read(&f).unwrap();
         rewrite(&f, &touched);
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Same, None), "only its times moved: no bar");
-        b.saving = true;
+        b.saving = Some(f.clone());
         rewrite(&f, b"theirs\n");
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Same, None), "while a save runs the file is not looked at");
-        b.saving = false;
+        b.saving = None;
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Changed)));
         assert_eq!(b.bytes(), b"mine one\ntwo\n", "the unsaved text stays");
         let (now, _) = Stamp::read(&f).unwrap();
         b.rebase(now);
-        assert_eq!(save(&Save { path: f.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() }).map(|_| ()), Ok(()), "Keep mine: the next save writes");
+        assert_eq!(save(&Save { path: f.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() }).map(|_| ()), Ok(()), "Keep mine: the next save writes");
         std::fs::remove_file(&f).unwrap();
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Deleted)));
         let mut clean = Buffer::from_bytes(f.clone(), b"x", Stamp::default()).unwrap();

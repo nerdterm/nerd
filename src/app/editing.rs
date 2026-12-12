@@ -6,8 +6,8 @@ use std::path::Path;
 use super::*;
 use crate::edit::{Bar, Buffer, Caret, Looked, Pos, Refused, Save, Stamp};
 
-/// A save's answer from the worker: the file, the history position it wrote, and what came of it.
-pub(super) type Saved = (PathBuf, usize, Result<Stamp, Refused>);
+/// A save's answer from the worker: the file, the serial of the text it wrote, and what came of it.
+pub(super) type Saved = (PathBuf, u64, Result<Stamp, Refused>);
 
 /// How long "Saved" stays on the status line.
 const SAID: Duration = Duration::from_secs(2);
@@ -17,11 +17,11 @@ const LOOK: Duration = Duration::from_secs(1);
 const CLICKS: Duration = Duration::from_millis(350);
 
 pub(super) fn save_work(jobs: Vec<Save>) -> Vec<Saved> {
-    jobs.into_iter().map(|s| (s.path.clone(), s.at, crate::edit::save(&s))).collect()
+    jobs.into_iter().map(|s| (s.path.clone(), s.serial, crate::edit::save(&s))).collect()
 }
 
 pub(super) fn save_failed(s: &Save) -> Option<Saved> {
-    Some((s.path.clone(), s.at, Err(Refused::Failed("the save failed; the log says why".into()))))
+    Some((s.path.clone(), s.serial, Err(Refused::Failed("the save failed; the log says why".into()))))
 }
 
 /// The keys of a chord: Control, or Command where the terminal passes it, never with Option.
@@ -102,7 +102,7 @@ impl App {
     /// Drops what no block shows and nothing needs: a clean buffer, and carets on buffers gone.
     pub(super) fn drop_clean_buffers(&mut self) {
         let shown: std::collections::HashSet<PathBuf> = self.spaces.iter().filter_map(|s| s.files.edit.as_ref()?.file.as_ref().ok().cloned()).collect();
-        self.edits.retain(|k, b| b.dirty() || b.saving || shown.contains(k));
+        self.edits.retain(|k, b| b.dirty() || b.saving.is_some() || shown.contains(k));
         for sp in &mut self.spaces {
             sp.files.carets.retain(|k, _| self.edits.contains_key(k));
         }
@@ -238,7 +238,26 @@ impl App {
         }
         if let Some(c) = chord(&k) {
             let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+            // Ghostty sends Command + Left, Right and Backspace as Control + A, E and U, as Mac text fields take them.
+            let command = k.modifiers.contains(KeyModifiers::SUPER);
             match c {
+                'a' if command => self.edit_select_all(),
+                'a' | 'e' if !command => {
+                    self.with_edit(|b, cr, _| {
+                        b.seal();
+                        let l = cr.pos.line;
+                        cr.go(Pos::new(l, if c == 'a' { 0 } else { b.line_len(l) }), shift);
+                        cr.want = None;
+                    });
+                }
+                'u' if !command => {
+                    self.with_edit(|b, c, _| {
+                        let (a, z) = c.selection().unwrap_or_else(|| (if c.pos.col == 0 { b.left(c.pos) } else { Pos::new(c.pos.line, 0) }, c.pos));
+                        let end = b.edit(a, z, "", c.pos, false);
+                        c.go(end, false);
+                        c.want = None;
+                    });
+                }
                 's' => self.edit_save(),
                 'z' if shift => self.edit_redo(),
                 'z' => self.edit_undo(),
@@ -246,7 +265,6 @@ impl App {
                 'c' => self.edit_copy(false),
                 'x' => self.edit_copy(true),
                 'v' => self.edit_paste_clipboard(),
-                'a' => self.edit_select_all(),
                 _ => {}
             }
             return;
@@ -387,49 +405,69 @@ impl App {
     pub(super) fn edit_save(&mut self) {
         let Some(key) = self.edit_shown() else { return };
         let Some(b) = self.edits.get_mut(&key) else { return };
-        let said = if b.saving {
+        let said = if b.saving.is_some() {
             "saving…"
         } else if !b.dirty() {
             "no changes to save"
         } else {
-            b.saving = true;
+            b.saving = Some(key.clone());
             b.seal();
-            self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() });
+            self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() });
             return;
         };
         self.edit_said = Some((key, said.into(), Some(Instant::now() + SAID)));
         self.dirty = true;
     }
 
-    /// Discard changes: the file as it is on disk, as one step undo can take back; a file gone from disk takes its
-    /// buffer with it.
+    /// Discard changes and Take from disk: the file as it is on disk now, as one step undo can take back. A file that
+    /// cannot be taken (too large, not text, unreadable) leaves the buffer as it is and says why. A file gone takes
+    /// the buffer once its deleted bar was shown; before that the bar comes, so unsaved text never goes unseen.
     pub(super) fn edit_discard(&mut self) {
         let Some(key) = self.edit_shown() else { return };
-        match Stamp::read(&key) {
-            Ok((stamp, bytes)) => {
-                let done = self.with_edit(|b, c, _| b.reload(&bytes, stamp, c.pos));
-                if !matches!(done, Some(Ok(()))) {
-                    self.edits.remove(&key);
-                }
-                crate::log::info("unsaved changes discarded in nerd's editor");
-            }
-            Err(_) => {
+        self.dirty = true;
+        let caret = self.files().and_then(|f| f.carets.get(&key)).map_or(Pos::default(), |c| c.pos);
+        let Some(b) = self.edits.get_mut(&key) else { return };
+        let why = match Stamp::read(&key) {
+            Ok((stamp, bytes)) => b.reload(&bytes, stamp, caret).err().map(String::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && (!b.dirty() || b.bar == Some(Bar::Deleted)) => {
                 self.edits.remove(&key);
                 crate::log::info("unsaved changes discarded in nerd's editor; the file is gone from disk");
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                b.bar = Some(Bar::Deleted);
+                crate::log::info("a file with unsaved edits in nerd's editor was deleted on disk");
+                return;
+            }
+            Err(e) => Some(crate::preview::why_unreadable(&e)),
+        };
+        if let Some(why) = why {
+            crate::log::info("the file on disk was not taken in nerd's editor; the unsaved edits stay");
+            self.edit_said = Some((key, format!("not taken from disk: {why}"), None));
+            return;
+        }
+        if let Some(change) = b.take_change() {
+            for sp in &mut self.spaces {
+                if let Some(c) = sp.files.carets.get_mut(&key) {
+                    c.shift(change, b);
+                }
             }
         }
-        self.dirty = true;
+        self.edit_said = None;
+        crate::log::info("unsaved changes discarded in nerd's editor");
     }
 
     /// The save worker's answers: a written file is clean at what was written, a refused one stays unsaved and says why.
     pub(super) fn take_saves(&mut self) -> bool {
         let mut changed = false;
-        for (path, at, r) in self.saves.take().collect::<Vec<_>>() {
-            let Some(b) = self.edits.get_mut(&path) else { continue };
-            b.saving = false;
+        for (path, serial, r) in self.saves.take().collect::<Vec<_>>() {
+            // by the path it writes: the tree may have renamed the file since
+            let Some((key, b)) = self.edits.iter_mut().find(|(_, b)| b.saving.as_ref() == Some(&path)) else { continue };
+            let key = key.clone();
+            b.saving = None;
             let said = match r {
                 Ok(stamp) => {
-                    b.saved_as(at, stamp);
+                    b.saved_as(serial, stamp);
                     crate::log::info("file saved in nerd's editor");
                     ("Saved".to_string(), Some(Instant::now() + SAID))
                 }
@@ -443,7 +481,7 @@ impl App {
                     (format!("not saved: {}", e.say()), None)
                 }
             };
-            self.edit_said = Some((path, said.0, said.1));
+            self.edit_said = Some((key, said.0, said.1));
             changed = true;
         }
         changed
@@ -544,24 +582,26 @@ impl App {
     /// Save again: a file deleted on disk is written anew, in its folder, which must still be there.
     fn edit_save_again(&mut self) {
         let Some(key) = self.edit_shown() else { return };
-        let Some(b) = self.edits.get_mut(&key).filter(|b| !b.saving) else { return };
-        b.saving = true;
+        let Some(b) = self.edits.get_mut(&key).filter(|b| b.saving.is_none()) else { return };
+        b.saving = Some(key.clone());
         b.seal();
-        self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: None, at: b.pos() });
+        self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: None, serial: b.serial() });
     }
 
-    /// The editor's last row: where the caret is and whether the file is saved, and the two keys that matter; out of
-    /// the keys, which line it shows.
-    pub(crate) fn edit_foot(&self, key: &Path, focused: bool) -> String {
+    /// The editor's last row, `width` cells: where the caret is and whether the file is saved, and the two keys that
+    /// matter, the way back kept when both do not fit; out of the keys, which line it shows.
+    pub(crate) fn edit_foot(&self, key: &Path, focused: bool, width: usize) -> String {
         let Some(b) = self.edits.get(key) else { return String::new() };
         let c = self.files().and_then(|f| f.carets.get(key)).copied().unwrap_or_default();
         let said = self.edit_said.as_ref().filter(|(p, ..)| p == key).map(|(_, s, _)| s.clone());
-        let state = said.unwrap_or_else(|| if b.saving { "saving…".into() } else if b.dirty() { "unsaved".into() } else { "saved".into() });
+        let state = said.unwrap_or_else(|| if b.saving.is_some() { "saving…".into() } else if b.dirty() { "unsaved".into() } else { "saved".into() });
         if !focused {
             return format!("line {} of {} · {state}", c.top + 1, b.lines.len());
         }
         let name = key.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        format!("{name} · line {}, col {} · {state} · Control + S saves · Escape: back to the tree", c.pos.line + 1, c.pos.col + 1)
+        let head = format!("{name} · line {}, col {} · {state}", c.pos.line + 1, c.pos.col + 1);
+        let full = format!("{head} · Control + S saves · Escape: back to the tree");
+        if crate::slots::cells(&full) <= width { full } else { format!("{head} · Escape: back to the tree") }
     }
 
     /// The mouse over nerd's editor: a click puts the caret there and gives it the keys, a drag selects, two clicks a
@@ -653,16 +693,15 @@ impl App {
         let Some(key) = self.edit_shown() else { return Overlay::None };
         let Some(b) = self.edits.get(&key) else { return Overlay::None };
         let selected = self.files().and_then(|f| f.carets.get(&key)).is_some_and(|c| c.selection().is_some());
-        let all = if self.cfg.prefix == crate::config::Prefix::CtrlA { "" } else { "⌃+A" };
         let items = super::commands::grouped(vec![
             vec![Item::new("Undo", Action::EditUndo).key("⌃+Z").enabled(b.can_undo()), Item::new("Redo", Action::EditRedo).key("⌃+Y").enabled(b.can_redo())],
             vec![
                 Item::new("Cut", Action::EditCut).key("⌃+X"),
                 Item::new("Copy", Action::EditCopy).key("⌃+C").enabled(selected),
                 Item::new("Paste", Action::EditPaste).key("⌃+V"),
-                Item::new("Select all", Action::EditSelectAll).key(all),
+                Item::new("Select all", Action::EditSelectAll).key("⌘+A"),
             ],
-            vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(b.dirty() && !b.saving), Item::new("Discard changes", Action::EditDiscard).enabled(b.dirty() && !b.saving)],
+            vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(b.dirty() && b.saving.is_none()), Item::new("Discard changes", Action::EditDiscard).enabled(b.dirty() && b.saving.is_none())],
             match b.bar {
                 Some(Bar::Changed) => vec![Item::new("Take from disk", Action::EditTakeDisk), Item::new("Keep mine", Action::EditKeepMine)],
                 Some(Bar::Deleted) => vec![Item::new("Save again", Action::EditSaveAgain)],
@@ -723,7 +762,7 @@ impl App {
     /// to unsaved.json; with none, a file left from before goes. Returns how many were kept.
     pub fn keep_unsaved(&mut self) -> usize {
         let until = Instant::now() + SAVES;
-        while self.edits.values().any(|b| b.saving) && Instant::now() < until {
+        while self.edits.values().any(|b| b.saving.is_some()) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
             self.take_saves();
         }
@@ -736,7 +775,7 @@ impl App {
             }
             return 0;
         }
-        let written = serde_json::to_vec(&Unsaved { files }).map_err(std::io::Error::other).and_then(|j| crate::paths::write_private(&path, "json-tmp", &j));
+        let written = serde_json::to_vec(&Unsaved { files }).map_err(std::io::Error::other).and_then(|j| crate::paths::write_private_synced(&path, "json-tmp", &j));
         match written {
             Ok(()) => crate::log::info(&format!("unsaved edits of {n} files kept in unsaved.json for the next start")),
             Err(e) => crate::log::error(&format!("unsaved edits of {n} files could not be kept: {e}")),
@@ -758,7 +797,13 @@ impl App {
         let path = unsaved_path();
         let Ok(bytes) = std::fs::read(&path) else { return 0 };
         let Ok(u) = serde_json::from_slice::<Unsaved>(&bytes) else {
-            crate::log::error("unsaved.json does not parse; it stays where it is");
+            // put aside, so no later stop writes over the text it may hold
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let aside = format!("unsaved.json.bad-{secs}");
+            match std::fs::rename(&path, path.with_file_name(&aside)) {
+                Ok(()) => crate::log::error(&format!("unsaved.json does not parse; it is kept as {aside} in the server's folder")),
+                Err(e) => crate::log::error(&format!("unsaved.json does not parse and could not be put aside: {e}")),
+            }
             return 0;
         };
         let mut n = 0;
@@ -807,10 +852,10 @@ impl App {
     /// Save all: every unsaved file written now, then what was asked for; a file that fails keeps the window, named.
     pub(super) fn save_all(&mut self, next: Option<Box<Pending>>) {
         let mut failed = Vec::new();
-        for b in self.edits.values_mut().filter(|b| b.dirty() && !b.saving) {
-            let s = Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() };
+        for b in self.edits.values_mut().filter(|b| b.dirty() && b.saving.is_none()) {
+            let s = Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() };
             match crate::edit::save(&s) {
-                Ok(stamp) => b.saved_as(s.at, stamp),
+                Ok(stamp) => b.saved_as(s.serial, stamp),
                 Err(e) => {
                     if matches!(e, Refused::Changed) {
                         b.bar = Some(Bar::Changed);
@@ -828,7 +873,7 @@ impl App {
     /// Discard: every unsaved edit goes, and nothing of it is kept for the next start; then what was asked for.
     pub(super) fn discard_all(&mut self, next: Option<Box<Pending>>) {
         let n = self.unsaved_count();
-        self.edits.retain(|_, b| !b.dirty() || b.saving);
+        self.edits.retain(|_, b| !b.dirty() || b.saving.is_some());
         crate::log::info(&format!("unsaved edits of {n} files discarded"));
         self.then = Some(self.after_unsaved(next));
     }
@@ -963,7 +1008,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::app) fn saved(app: &mut App) {
-        until(app, "the save", |a| a.edits.values().all(|b| !b.saving));
+        until(app, "the save", |a| a.edits.values().all(|b| b.saving.is_none()));
     }
 
     pub(in crate::app) fn text(app: &App) -> Vec<u8> {
@@ -985,7 +1030,7 @@ pub(super) mod tests {
         typed(&mut app, "X");
         assert!(pencil(&mut app, "a.txt"), "✎ beside the file");
         let s = frame(&mut app);
-        assert!(s.contains("a.txt · line 2, col 4 · unsaved · Control + S saves"), "{s}");
+        assert!(s.contains("a.txt · line 2, col 4 · unsaved · Escape: back to the tree"), "{s}");
         key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
         saved(&mut app);
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"one\r\ntwXo\r\n");
@@ -1190,7 +1235,7 @@ pub(super) mod tests {
         app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right), column: r.x + 4, row: r.y, modifiers: KeyModifiers::NONE }, app.screen);
         assert!(matches!(app.overlay, Overlay::Menu(_, MenuCtx::Edit)), "the editor's menu");
         let rows = menu_rows(std::mem::replace(&mut app.overlay, Overlay::None));
-        assert_eq!(rows, ["Undo [⌃+Z]", "~Redo [⌃+Y]", "Cut [⌃+X]", "~Copy [⌃+C]", "Paste [⌃+V]", "Select all [⌃+A]", "Save [⌃+S]", "Discard changes"]);
+        assert_eq!(rows, ["Undo [⌃+Z]", "~Redo [⌃+Y]", "Cut [⌃+X]", "~Copy [⌃+C]", "Paste [⌃+V]", "Select all [⌘+A]", "Save [⌃+S]", "Discard changes"]);
         app.run_action(Action::EditDiscard, &MenuCtx::Edit);
         assert_eq!(text(&app), b"abc\n", "Discard changes");
         app.run_action(Action::EditUndo, &MenuCtx::Edit);
@@ -1201,8 +1246,6 @@ pub(super) mod tests {
         let block = menu_rows(app.tree_menu(dir.join("a.txt"), false, (1, 1)));
         assert!(block.iter().any(|r| r.starts_with("~Save")) && block.iter().any(|r| r.starts_with("~Discard changes")), "the block's menu has them, greyed while saved: {block:?}");
         assert!(!block.iter().any(|r| r.starts_with("Open in new editor pane")));
-        app.cfg.prefix = crate::config::Prefix::CtrlA;
-        assert!(menu_rows(app.edit_menu((1, 1))).contains(&"Select all".to_string()), "the prefix wins Control + A");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1373,6 +1416,117 @@ pub(super) mod tests {
             app.unkeep_unsaved();
             assert!(!unsaved_path().exists(), "a failed exec: the edits stay in this server, the file goes");
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn take_from_disk_and_discard_keep_unsaved_edits_over_a_file_past_the_limit_and_a_save_never_cuts_it() {
+        let (mut app, dir, _w) = edit_app("edit-past-limit", &[("a.txt", "one\n")]);
+        let f = dir.join("a.txt");
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 3, KeyModifiers::NONE);
+        typed(&mut app, "!");
+        let mut big = b"one\n".repeat(crate::edit::MAX as usize / 4);
+        big.extend_from_slice(b"past the limit\n");
+        agent_writes(&f, &big);
+        app.edit_look();
+        press_bar(&mut app, "Take from disk");
+        assert_eq!(text(&app), b"one!\n", "the unsaved text stays");
+        assert!(app.edit_said.as_ref().is_some_and(|(_, s, _)| s.starts_with("not taken from disk: too large to edit in nerd")), "and says why: {:?}", app.edit_said);
+        app.run_action(Action::EditDiscard, &MenuCtx::Edit);
+        assert_eq!(text(&app), b"one!\n", "Discard changes too");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        saved(&mut app);
+        assert!(frame(&mut app).contains("not saved: changed on disk"));
+        assert_eq!(std::fs::read(&f).unwrap(), big, "the file on disk is whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_from_disk_after_the_file_went_shows_the_deleted_bar_before_any_edit_goes() {
+        let (mut app, dir, _w) = edit_app("edit-take-gone", &[("a.txt", "one\n")]);
+        let f = dir.join("a.txt");
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 3, KeyModifiers::NONE);
+        typed(&mut app, "!");
+        agent_writes(&f, b"theirs\n");
+        app.edit_look();
+        // the file goes in the second before the next look
+        std::fs::remove_file(&f).unwrap();
+        press_bar(&mut app, "Take from disk");
+        assert_eq!(text(&app), b"one!\n", "the unsaved text stays");
+        assert!(frame(&mut app).contains("a.txt was deleted on disk"), "the bar says what happened");
+        press_bar(&mut app, "Discard");
+        assert_eq!((app.edit_shown(), app.unsaved_count()), (None, 0), "once seen, Discard takes it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_in_the_tree_while_a_save_runs_leaves_the_buffer_saved_under_its_new_name() {
+        let (mut app, dir, _w) = edit_app("edit-rename-saving", &[("a.txt", "one\n")]);
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 3, KeyModifiers::NONE);
+        typed(&mut app, "!");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        // the write lands before the rename; its answer is read only after
+        std::thread::sleep(Duration::from_millis(300));
+        app.submitted("b.txt".into(), &Ask::RenamePath(dir.join("a.txt")));
+        saved(&mut app);
+        let b = &app.edits[&dir.join("b.txt")];
+        assert!(!b.dirty(), "the answer found the buffer under its new name");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"one!\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_a_e_and_u_work_on_the_line_and_command_a_selects_all() {
+        let (mut app, dir, _w) = edit_app("edit-line-keys", &[("a.txt", "one two\nthree\n")]);
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 4, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!((app.caret().unwrap().pos, app.caret().unwrap().selection()), (Pos::new(0, 0), None), "Control + A: the line's start, as Command + Left in Ghostty");
+        key(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 7), "Control + E: its end");
+        key(&mut app, KeyCode::Char('ф'), KeyModifiers::CONTROL);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 0), "on the Russian layout too");
+        key(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(app.caret().unwrap().selection(), Some((Pos::new(0, 0), Pos::new(0, 7))), "with Shift it selects");
+        click(&mut app, 1, 3, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(text(&app), b"one two\nee\n", "Control + U: the line up to the caret goes");
+        key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(text(&app), b"one twoee\n", "at the line's start, the line break before it");
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+        assert_eq!(app.caret().unwrap().selection(), Some((Pos::new(0, 0), Pos::new(1, 0))), "Command + A selects all");
+        assert!(menu_rows(app.edit_menu((1, 1))).contains(&"Select all [⌘+A]".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_line_keeps_the_way_back_when_both_keys_do_not_fit() {
+        let (mut app, dir, _w) = edit_app("edit-foot", &[("a.txt", "one\n")]);
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 0, KeyModifiers::NONE);
+        let key = app.edit_shown().unwrap();
+        let width = app.view.edit_rect.unwrap().width as usize;
+        assert!(app.edit_foot(&key, true, width).ends_with("Escape: back to the tree"), "at the default content width: {}", app.edit_foot(&key, true, width));
+        assert!(frame(&mut app).contains("Escape: back to the tree"));
+        assert!(app.edit_foot(&key, true, 200).contains("· Control + S saves · Escape: back to the tree"), "both where they fit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsaved_json_that_does_not_parse_is_put_aside_and_never_written_over() {
+        crate::session::tests::with_temp_state_dir("unsaved-bad", || {
+            let path = unsaved_path();
+            std::fs::write(&path, b"{ half a file").unwrap();
+            let mut app = App::new(Config::default());
+            assert_eq!(app.adopt_unsaved(), 0);
+            let aside: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("unsaved.json.bad-")).collect();
+            assert_eq!(aside.len(), 1, "put aside");
+            assert!(!path.exists());
+            assert_eq!(app.keep_unsaved(), 0);
+            assert_eq!(std::fs::read(&aside[0]).unwrap(), b"{ half a file", "a stop with nothing unsaved leaves it");
         });
     }
 

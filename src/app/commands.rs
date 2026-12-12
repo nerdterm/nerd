@@ -1362,7 +1362,7 @@ impl App {
             Vec::new()
         };
         // The file nerd's editor shows, whichever row the menu was opened on.
-        let shown = self.edit_shown().and_then(|k| self.edits.get(&k)).map(|b| b.dirty() && !b.saving);
+        let shown = self.edit_shown().and_then(|k| self.edits.get(&k)).map(|b| b.dirty() && b.saving.is_none());
         let save = shown.map_or_else(Vec::new, |on| vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(on), Item::new("Discard changes", Action::EditDiscard).enabled(on)]);
         let items = grouped(vec![
             back,

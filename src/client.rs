@@ -1751,7 +1751,8 @@ pub fn remove(what: Option<String>) -> std::io::Result<()> {
         let folders: Vec<String> = s.folders.iter().map(|f| listed_folder(f)).collect();
         println!("{} ({}): {}", s.label, s.id, if folders.is_empty() { "no spaces".into() } else { folders.join(", ") });
     }
-    let q = format!("Remove these {} stopped servers, each with {}? {}.", stopped.len(), crate::servers::GOES, crate::servers::STAYS);
+    let unsaved = crate::servers::unsaved_said(stopped.iter().map(|s| s.id.as_str()));
+    let q = format!("Remove these {} stopped servers, each with {}?{unsaved} {}.", stopped.len(), crate::servers::GOES, crate::servers::STAYS);
     if !std::io::stdin().is_terminal() {
         println!("{q} No terminal to answer in: nothing removed.");
         return Ok(());

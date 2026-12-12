@@ -104,6 +104,16 @@ pub fn config_path() -> PathBuf {
 
 /// Via a 0600 temp file (`path` with extension `tmp_ext`) and a rename: no reader sees a partial or wrong-mode file.
 pub fn write_private(path: &Path, tmp_ext: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_tmp(path, tmp_ext, bytes, false)
+}
+
+/// `write_private`, the bytes on disk before the rename: for text that is nowhere else, so a power cut leaves the old
+/// file or the new one, never an empty one.
+pub fn write_private_synced(path: &Path, tmp_ext: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_tmp(path, tmp_ext, bytes, true)
+}
+
+fn write_tmp(path: &Path, tmp_ext: &str, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     let tmp = path.with_extension(tmp_ext);
     // A link planted at the temp name is never followed: removed, and the open tried once more.
     let open = || std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(&tmp);
@@ -117,6 +127,9 @@ pub fn write_private(path: &Path, tmp_ext: &str, bytes: &[u8]) -> std::io::Resul
     // A temp file left by an older build keeps its mode through `open`.
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)?;
+    if sync {
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
 }
 

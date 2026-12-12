@@ -37,7 +37,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     // link: a link or a file you open.
     ("src/links.rs", "open_command", "spawn", "\"/usr/bin/open\"", "link", "opens a link or a file in its app"),
     // clipboard: you copy.
-    ("src/select.rs", "copy", "spawn", "\"pbcopy\"", "clipboard", "puts the copied text on the macOS clipboard"),
+    ("src/select.rs", "pbcopy", "spawn", "\"pbcopy\"", "clipboard", "puts the copied text on the macOS clipboard"),
     // pane: programs in panes are yours; these are the doors nerd opens into them.
     ("src/app/lifecycle.rs", "spawn_pane", "pty-spawn", "& argv", "pane", "the pane a pane-open below names"),
     ("src/isolation.rs", "pane_exec_main", "spawn", "program", "pane", "becomes the pane's program once its profile is applied"),
@@ -64,7 +64,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     // local: these never leave the Mac.
     ("src/app/remote.rs", "open_outside_tmux", "pty-spawn", "", "local", "opens a terminal window for a nerd on this Mac"),
     ("src/app/commands.rs", "perform", "spawn", "\"/usr/bin/open\" -R", "local", "Show in Finder"),
-    ("src/select.rs", "paste", "spawn", "\"/usr/bin/pbpaste\"", "local", "reads the macOS clipboard on Control + V in nerd's own editor"),
+    ("src/select.rs", "pbpaste", "spawn", "\"/usr/bin/pbpaste\"", "local", "reads the macOS clipboard on Control + V in nerd's own editor"),
     ("src/broker.rs", "start", "spawn", "exe --broker", "local", "nerd's own broker"),
     ("src/broker.rs", "exec", "spawn", "first", "local", "runs what a broker-exec above names, nothing else"),
     ("src/broker.rs", "", "import", "nix :: sys :: socket :: { recvmsg , sendmsg", "local", "passes a pane's terminal over the broker's unix socket"),
