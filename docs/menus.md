@@ -172,8 +172,8 @@ from (turning a plugin on, removing, installing, updating).
 - The file block's menu (right click on the tree or its frame) has **Save** and **Discard changes** for the file the
   editor shows, first, greyed while it is saved. **Open in new editor pane** is not there while the editor is nerd's.
 - While the file changed on disk under unsaved edits, a bar over the text says so with **Take from disk** and **Keep
-  mine**; while it was deleted, with **Save again** and **Discard**. The editor's menu holds the same items in a group
-  of their own.
+  mine**; while it was deleted, with **Save again** and **Discard**. The editor's menu holds **Take from disk** and **Keep
+  mine**, or **Save again**, in a group of their own; the bar's **Discard** is the menu's **Discard changes**.
 - Main menu: **Unsaved files (N)…**, while nerd's editor holds any, before Detach…; it opens "Unsaved files: N", the
   files listed, with `[Enter] save all`, `[Esc] cancel` and `[d] discard`. **Update…** and **Stop this server…** open
   the same window first while there are unsaved files, and their own window after Save all or Discard.
