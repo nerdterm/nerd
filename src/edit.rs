@@ -192,6 +192,10 @@ impl Caret {
         } else if cols > 0 && x >= self.left + cols {
             self.left = x + 1 - cols;
         }
+        // a caret that fits unscrolled shows the lines from their start: after a wider view or a reload too
+        if x < cols {
+            self.left = 0;
+        }
     }
 
     /// After `change` to its buffer elsewhere: the caret and its anchor keep their place in the text, inside it.
@@ -1120,6 +1124,21 @@ pub(crate) mod tests {
         b.edit(Pos::new(0, 0), b.end(), "", Pos::default(), false);
         past.shift(b.take_change().unwrap(), &b);
         assert_eq!((past.pos, past.anchor, past.top), (Pos::new(0, 0), Some(Pos::new(0, 0)), 0), "clamped to what is left");
+    }
+
+    #[test]
+    fn the_view_scrolls_sideways_only_while_the_caret_needs_it() {
+        let b = buf(b"0123456789abcdef\nxy\n");
+        let mut c = Caret::at(Pos::new(0, 14));
+        c.follow(&b, 5, 10);
+        assert_eq!(c.left, 5, "the caret at the far end is in sight");
+        c.pos = Pos::new(1, 1);
+        c.follow(&b, 5, 10);
+        assert_eq!(c.left, 0, "a caret that fits unscrolled shows lines from their start");
+        c.pos = Pos::new(0, 14);
+        c.follow(&b, 5, 10);
+        c.follow(&b, 5, 40);
+        assert_eq!(c.left, 0, "a wider view takes the scroll back");
     }
 
     #[test]

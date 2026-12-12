@@ -508,7 +508,9 @@ impl App {
         let theme = &self.theme;
         cells.set_stringn(r.x, r.y, " ".repeat(r.width as usize), r.width as usize, Style::default().bg(theme.surface));
         let (mut x, end) = (r.x, r.right());
-        x = cells.set_stringn(x, r.y, &said, r.width as usize, Style::default().fg(theme.warn).bg(theme.surface)).0;
+        // the buttons come first: the sentence gives up its end so they fit
+        let room = buttons.iter().map(|(l, _)| crate::slots::cells(l) + 4).sum::<usize>();
+        x = cells.set_stringn(x, r.y, &said, (r.width as usize).saturating_sub(room), Style::default().fg(theme.warn).bg(theme.surface)).0;
         let mut hits = Vec::new();
         for (label, a) in buttons {
             let w = crate::slots::cells(label) as u16 + 2;
@@ -1275,6 +1277,11 @@ pub(super) mod tests {
         assert_eq!(text(&app), b"theirs\n");
         key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(text(&app), b"one!?\nagent\n", "Take from disk is one step undo takes back");
+        agent_writes(&f, b"narrow\n");
+        app.edit_look();
+        let mut cells = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 34, 4));
+        let (_, hits) = app.draw_bar(&mut cells, Rect::new(0, 0, 34, 4), &f.canonicalize().unwrap());
+        assert_eq!(hits.len(), 2, "in a narrow block the sentence gives way to both buttons");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
