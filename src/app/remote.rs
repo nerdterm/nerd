@@ -141,7 +141,11 @@ impl App {
             [s] => ("Remove server", format!("Server {}", printable(&s.label))),
             _ => ("Remove all stopped", format!("These {} stopped servers", list.len())),
         };
-        let body = format!("{what} and {} go for good; {}.", crate::servers::GOES, crate::servers::STAYS);
+        let mut body = format!("{what} and {} go for good; {}.", crate::servers::GOES, crate::servers::STAYS);
+        let unsaved: usize = list.iter().map(|s| crate::servers::unsaved_files(&s.id)).sum();
+        if unsaved > 0 {
+            body.push_str(&format!(" That includes unsaved edits to {unsaved} {} from nerd's editor.", if unsaved == 1 { "file" } else { "files" }));
+        }
         let about = list.iter().map(|s| if s.label == s.id { printable(&s.id) } else { format!("{} ({})", printable(&s.label), s.id) }).collect::<Vec<_>>().join(", ");
         let ask = crate::menu::Confirm::new(title, body).does("remove").danger(true).about(self.on_machine(about));
         self.away(w, Overlay::Confirm(ask, Pending::ServerRemove(list.into_iter().map(|s| s.id).collect())))

@@ -9,7 +9,8 @@
   - config.json, the plugins you installed with their data (`plugins`, `plugin-data`), and routes, admitted accounts and the messaging switches (`policy.json`);
   - messages between agents, with their text until 24 hours after they finish, or for a message to you, after you read it (`messages.jsonl`), kept out of Time Machine;
   - the logs (`daemon.log`), which name the hosts of links you opened, the repositories plugins were fetched from and the machines reached over ssh, and never a message's text or what you type;
-  - pane text, written when the server stops and deleted when it starts again, kept out of Time Machine and Spotlight. It holds whatever your panes printed. Set `restore_screens` to `false` to turn it off.
+  - pane text, written when the server stops and deleted when it starts again, kept out of Time Machine and Spotlight. It holds whatever your panes printed. Set `restore_screens` to `false` to turn it off;
+  - the text of files with unsaved edits in nerd's own editor, with each file's path, written to `unsaved.json` in the server's folder (readable by you only) when the server stops or updates, and deleted when the next start brings the edits back. **Save all** or **Discard** in the unsaved files' window leaves nothing there; removing a stopped server removes it.
 
   Outside that folder, a terminal preset writes only on your word (**Settings… → Terminal preset…**, `nerd --preset`): it adds one marked block or line to that terminal's config, writes iTerm2's profile named nerd, and sets iTerm2's margins and default profile. It shows every change before making it, and undo takes them back.
 - **Dependencies** are permissively licensed and checked with `cargo deny`.

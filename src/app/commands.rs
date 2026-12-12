@@ -224,6 +224,7 @@ impl App {
             Pending::Rename(..) => "Rename pane",
             Pending::Topology(..) => "Set up a topology",
             Pending::Preset(..) => "Terminal preset",
+            Pending::Unsaved(_) => "Unsaved files",
         };
         // The name of the thing goes on its own line, so the sentence carries the consequence
         // and nothing else. A body that is only a count answers a question nobody asked.
@@ -241,7 +242,10 @@ impl App {
         };
         let body = match &what {
             Pending::DeletePath(p) => {
-                if p.is_dir() { "The whole folder, with everything in it.".into() } else { "The file is gone for good.".into() }
+                let what = if p.is_dir() { "The whole folder, with everything in it." } else { "The file is gone for good." };
+                let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+                let unsaved = self.edits.values().any(|b| b.dirty() && b.path.starts_with(&real));
+                if unsaved { format!("{what} It has unsaved changes in nerd.") } else { what.into() }
             }
             Pending::RemoveWorktree(_) => {
                 format!("The folder is removed, the branch stays. {} will close.", plural_panes(panes))
@@ -289,7 +293,7 @@ impl App {
             Pending::Detach | Pending::DisconnectAll | Pending::Update | Pending::LeaveTmux | Pending::CopyResumeCommand => 0,
             Pending::OpenRemote(_) | Pending::OpenServer(..) | Pending::CopyCommand(_) | Pending::Dismiss | Pending::ShowInFinder(_) | Pending::InstallHook(_) | Pending::ConfirmResume(_) | Pending::RemoveHook | Pending::StopServer | Pending::PluginReady(..) | Pending::RemovePlugin(_) | Pending::Rename(..) | Pending::Topology(..) | Pending::Preset(..) => 0,
             Pending::ServerStop(_) | Pending::ServerUpdate(_) | Pending::ServerRemove(_) | Pending::StrayStop(..) => 0,
-            Pending::ReleaseInstall(_) | Pending::ReleaseDaily => 0,
+            Pending::ReleaseInstall(_) | Pending::ReleaseDaily | Pending::Unsaved(_) => 0,
             Pending::CloseGroup(key) => self
                 .spaces
                 .iter()
@@ -344,6 +348,9 @@ impl App {
     /// The way back names the server's own Mac: a window from another one would otherwise read it as its own.
     pub(super) fn stop_overlay(&mut self) -> Overlay {
         self.dirty = true;
+        if self.unsaved_count() > 0 {
+            return self.unsaved_overlay(Some(Pending::StopServer), &[]);
+        }
         let panes = self.all_panes().count();
         let id = crate::session::instance_name();
         let back = if id.is_empty() { "nerd".to_string() } else { format!("nerd --resume {}", crate::session::instance_label(&id)) };
@@ -361,6 +368,9 @@ impl App {
     /// Update item / option+U: confirms first if a new build is installed, otherwise says there's nothing to update.
     pub(super) fn update_overlay(&mut self) -> Overlay {
         self.dirty = true;
+        if self.update_available && self.unsaved_count() > 0 {
+            return self.unsaved_overlay(Some(Pending::Update), &[]);
+        }
         if self.update_available {
             let mut rows = vec![vec!["Running".to_string(), crate::version_line()], vec!["Available".to_string(), self.update_info.clone()]];
             if !self.update_changes.is_empty() {
@@ -585,6 +595,9 @@ impl App {
             self.cfg.tmux = crate::config::TmuxOffer::Stay;
             self.config_changed();
         }
+        if let Pending::Unsaved(next) = what {
+            self.discard_all(next);
+        }
     }
 
     pub(super) fn perform(&mut self, what: Pending) {
@@ -626,6 +639,7 @@ impl App {
                 }
             }
             Pending::Update => self.upgrade = true,
+            Pending::Unsaved(next) => self.save_all(next),
             Pending::ReleaseInstall(tag) => self.install_release(tag),
             Pending::ReleaseDaily => {
                 if self.set_release_check(true) {
@@ -712,9 +726,16 @@ impl App {
                 self.close_space(i);
             }
             Pending::DeletePath(path) => {
+                let real = path.canonicalize().unwrap_or_else(|_| path.clone());
                 let Some(tree) = self.tree_mut() else { return };
                 match tree.delete(&path) {
                     Ok(()) => {
+                        let n = self.edits.len();
+                        self.edits.retain(|k, _| !k.starts_with(&real));
+                        if self.edits.len() < n {
+                            crate::log::info("a file deleted in the tree took its buffer in nerd's editor with it");
+                        }
+                        let Some(tree) = self.tree_mut() else { return };
                         tree.reload();
                         self.refresh_tree_marks();
                     }
@@ -1190,6 +1211,11 @@ impl App {
                 Item::new("Export logs…", Action::Report),
             ],
             plugin_group(crate::agents::Place::Global, self.builtins),
+            // The one way to a file nerd's editor holds unsaved that no tree shows.
+            match self.unsaved_count() {
+                0 => Vec::new(),
+                n => vec![Item::new(format!("Unsaved files ({n})…"), Action::UnsavedFiles)],
+            },
             vec![
                 Item::new("Detach…", Action::Detach).key(global_label(KeyActionName::Act(KeyAction::Detach))),
                 Item::new("Disconnect everyone…", Action::DisconnectAll),
@@ -1599,6 +1625,7 @@ impl App {
             // The same dialog as on attach: it explains itself and offers the command as a fallback.
             (Action::TmuxWindow, _) => return self.tmux_offer(),
             (Action::Update, _) => return self.update_overlay(),
+            (Action::UnsavedFiles, _) => return self.unsaved_overlay(None, &[]),
             (Action::CheckRelease, _) => return self.check_release(),
             (Action::Search, ctx) => {
                 let id = match ctx {
@@ -1612,7 +1639,7 @@ impl App {
             }
             (Action::SearchAll, _) => return self.find_overlay(),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
-            (Action::EditUndo | Action::EditRedo | Action::EditCut | Action::EditCopy | Action::EditPaste | Action::EditSelectAll | Action::EditSave | Action::EditDiscard, _) => self.edit_act(action),
+            (Action::EditUndo | Action::EditRedo | Action::EditCut | Action::EditCopy | Action::EditPaste | Action::EditSelectAll | Action::EditSave | Action::EditDiscard | Action::EditTakeDisk | Action::EditKeepMine | Action::EditSaveAgain, _) => self.edit_act(action),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
             (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
             (Action::TreeBackToEditor, MenuCtx::Tree(_)) => self.back_to_editor(),
@@ -1756,8 +1783,12 @@ impl App {
                 if value.is_empty() {
                     return;
                 }
+                let old = path.canonicalize().unwrap_or_else(|_| path.clone());
                 match crate::tree::rename(path, &value) {
-                    Ok(p) => self.tree_after_change(&p),
+                    Ok(p) => {
+                        self.edits_renamed(&old, &p.canonicalize().unwrap_or_else(|_| p.clone()));
+                        self.tree_after_change(&p)
+                    }
                     Err(e) => self.notice = Some(e),
                 }
             }
@@ -2198,6 +2229,11 @@ pub enum Action {
     EditSelectAll,
     EditSave,
     EditDiscard,
+    EditTakeDisk,
+    EditKeepMine,
+    EditSaveAgain,
+    /// The main menu's Unsaved files (N)…
+    UnsavedFiles,
 
     /// From the menu: the same offer the attach makes by itself.
     TmuxWindow,
@@ -2429,6 +2465,8 @@ pub enum Pending {
     Preset(crate::presets::Terminal, Vec<crate::presets::Step>, bool),
     /// The release the window showed, by its tag; the third button skips it.
     ReleaseInstall(String),
+    /// Unsaved files in nerd's editor: save all, or the third button discards them; then the window asked for, if any.
+    Unsaved(Option<Box<Pending>>),
     /// Check daily for a new release; the third button says no, Esc asks again with the next window.
     ReleaseDaily,
 }

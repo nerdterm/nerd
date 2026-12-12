@@ -271,6 +271,10 @@ pub struct App {
     /// The editor's last click, for a double and a triple one, and a drag it began.
     edit_click: Option<(crate::edit::Pos, Instant, u8)>,
     edit_drag: bool,
+    /// When the shown file was last looked at on disk.
+    edit_looked: Instant,
+    /// The window that follows the dialog just answered, as Update's follows the unsaved files' Save all.
+    then: Option<Overlay>,
 }
 
 /// A space's folder as git sees it: the group key never changes for a folder, the branch does.
@@ -299,6 +303,8 @@ pub struct ViewState {
     pub content_rect: Option<Rect>,
     /// nerd's own editor in the preview's place: its text rows and its status line.
     pub edit_rect: Option<Rect>,
+    /// The buttons of the bar over its text, while its file changed or went on disk.
+    pub edit_bar: Vec<(Rect, Action)>,
     pub tree: crate::tree::TreeView,
     /// The shown space as (index, number of spaces) when `tree` last synced: another one drops the preview's selection.
     pub tree_space: (usize, usize),
@@ -451,6 +457,8 @@ impl App {
             edit_said: None,
             edit_click: None,
             edit_drag: false,
+            edit_looked: Instant::now(),
+            then: None,
         }
     }
 

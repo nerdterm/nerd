@@ -710,6 +710,9 @@ impl App {
         {
             return s.into();
         }
+        if self.view.edit_bar.iter().any(|(r, _)| hit(r)) {
+            return POINTER.into();
+        }
         // The preview's header holds clickable views: a click target wins over the text it sits on.
         if self.view.preview_rect.as_ref().is_some_and(hit) {
             return if self.view.tree.clickable(x, y) { POINTER } else { TEXT }.into();
@@ -801,6 +804,13 @@ impl App {
                 self.run_keys = false;
                 run.clear_selection();
             }
+        }
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(&(_, a)) = self.view.edit_bar.iter().find(|(r, _)| inside(*r, ev.column, ev.row))
+        {
+            self.edit_act(a);
+            self.dirty = true;
+            return;
         }
         if self.edit_mouse(ev) {
             return;
@@ -1091,6 +1101,9 @@ impl App {
 
     /// What shows once a dialog is answered: the Servers or Plugins window it was asked from.
     fn answered(&mut self) -> Overlay {
+        if let Some(o) = self.then.take() {
+            return o;
+        }
         if let Some(w) = self.servers_back.take() {
             return Overlay::Servers(w);
         }

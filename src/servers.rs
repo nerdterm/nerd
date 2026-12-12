@@ -203,7 +203,14 @@ pub fn rename(id: &str, name: &str) -> Result<String, String> {
 }
 
 /// What a removal takes, and what it leaves.
-pub const GOES: &str = "its layout, pane text, messages, routes, logs and saved agent session ids";
+pub const GOES: &str = "its layout, pane text, messages, routes, logs, saved agent session ids and unsaved edits kept from nerd's editor";
+
+/// The files with unsaved edits that stopped server `id` kept for its next start.
+pub fn unsaved_files(id: &str) -> usize {
+    let path = instances_dir().join(id).join("unsaved.json");
+    let v: Option<serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    v.and_then(|v| v["files"].as_array().map(Vec::len)).unwrap_or(0)
+}
 pub const STAYS: &str = "config.json, plugins and the agents' own sessions stay";
 
 /// Removes stopped server `id`'s folder; `own` is the caller's own server. Only ever `instances/<id>`, and
@@ -388,6 +395,18 @@ mod tests {
     fn age(p: &Path, secs_ago: u64) {
         let f = std::fs::File::options().write(true).open(p).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(secs_ago)).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_servers_unsaved_edits_are_counted_before_it_is_removed() {
+        with_temp_state_dir("servers-unsaved", || {
+            let dir = instances_dir().join("3");
+            snapshot(&dir, 1);
+            assert_eq!(unsaved_files("3"), 0);
+            std::fs::write(dir.join("unsaved.json"), r#"{"files": [{"path": "/a"}, {"path": "/b"}]}"#).unwrap();
+            assert_eq!(unsaved_files("3"), 2);
+            assert!(GOES.contains("unsaved edits"), "what a removal takes names them");
+        });
     }
 
     #[test]

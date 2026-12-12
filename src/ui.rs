@@ -373,9 +373,12 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.preview_rect = pair.preview;
             view.content_rect = pair.editor;
             view.edit_rect = None;
+            view.edit_bar.clear();
             if let (Some(r), Some(key)) = (view.tree.text_area(), app.edit_shown())
                 && let Some(b) = app.edits.get(&key)
             {
+                let (r, bar) = app.draw_bar(f.buffer_mut(), r, &key);
+                view.edit_bar = bar;
                 let caret = app.files().and_then(|f| f.carets.get(&key)).copied().unwrap_or_default();
                 let focused = app.focus == crate::app::Focus::Edit;
                 edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused), &theme);
@@ -398,6 +401,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             view.preview_rect = None;
             view.content_rect = None;
             view.edit_rect = None;
+            view.edit_bar.clear();
         }
     }
     let right = a.panes;

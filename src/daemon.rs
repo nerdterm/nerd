@@ -27,6 +27,8 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
         sink.say(&crate::proto::stopped_marker(reason.split(':').next().unwrap_or(reason)));
     }
     app.plugins.stop_all();
+    // No way the server ends drops an unsaved edit: the next start on this instance brings it back.
+    app.keep_unsaved();
     app.dump_screens();
     save_now(app);
     sink.drain(Duration::from_secs(1));
@@ -288,6 +290,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             }
         }
     }
+    app.adopt_unsaved();
     app.tell_changed_resume();
     app.mail = crate::app::MailState::open(&crate::mail::path());
 
@@ -677,8 +680,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             app.settle_exits();
             save_now(&mut app);
             app.plugins.stop_all();
+            app.keep_unsaved();
             let e = handover_exec(&mut app, &sink, listener_fd, current);
             app.handover_failed();
+            app.unkeep_unsaved();
             error(&format!("update failed: {e}"));
             app.notice = Some(format!("update failed: {e}"));
             app.update_available = false;
@@ -802,6 +807,10 @@ fn keep_if_touched(untouched: &mut bool, app: &App, id: &str) {
     let agent = app.all_panes().any(|p| p.agent.is_some());
     if crate::servers::touched(&app.snapshot(), agent) {
         keep(untouched, id, "something was done in it");
+    }
+    // Buffers are not in the snapshot: an unsaved edit keeps the server.
+    if app.unsaved_count() > 0 {
+        keep(untouched, id, "nerd's editor holds unsaved edits");
     }
 }
 
@@ -1119,6 +1128,20 @@ fn sandbox_notice(status: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unsaved_edit_keeps_a_server_nothing_else_was_done_in() {
+        crate::session::tests::with_temp_state_dir("unsaved-touched", || {
+            let mut app = crate::app::App::new(crate::config::Config::default());
+            let mut untouched = true;
+            super::keep_if_touched(&mut untouched, &app, "1");
+            assert!(untouched, "an empty server is untouched");
+            let b = crate::edit::Buffer::from_bytes("/nowhere/a.txt".into(), b"x", Default::default()).unwrap().unsaved();
+            app.edits.insert(b.path.clone(), b);
+            super::keep_if_touched(&mut untouched, &app, "1");
+            assert!(!untouched, "a dirty buffer is not in the snapshot, and still keeps the server");
+        });
+    }
+
     #[test]
     fn a_block_editor_keeps_an_untouched_server_and_is_ended_with_a_discarded_one() {
         use crate::app::{App, Pane, Space, Tab};

@@ -73,6 +73,11 @@ impl Stamp {
         Stamp { dev: md.dev(), ino: md.ino(), len: md.size(), mtime: (md.mtime(), md.mtime_nsec()), ctime: (md.ctime(), md.ctime_nsec()), hash: 0 }
     }
 
+    /// Whether a stat of the file says it is still what this stamp saw; only a difference needs its bytes read.
+    pub fn same_meta(&self, md: &std::fs::Metadata) -> bool {
+        Stamp { hash: self.hash, ..Stamp::meta(md) } == *self
+    }
+
     /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`.
     pub fn read(path: &Path) -> std::io::Result<(Stamp, Vec<u8>)> {
         let mut f = std::fs::File::open(path)?;
@@ -263,6 +268,30 @@ pub struct Buffer {
     change: Option<Change>,
     /// A save of this buffer is running.
     pub saving: bool,
+    /// The file changed or went on disk under unsaved edits: the bar over the text.
+    pub bar: Option<Bar>,
+    /// The file as last read while it differed from `disk`: the next look reads it again only once it moved on.
+    checked: Option<Stamp>,
+}
+
+/// What the bar over an unsaved buffer says happened to its file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+    Changed,
+    Deleted,
+}
+
+/// What a look at the disk did to a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Looked {
+    /// Nothing to show.
+    Same,
+    /// A clean buffer took the file's new text, as one undo step.
+    Reloaded,
+    /// Its bar came or went.
+    Bar,
+    /// A clean buffer whose file went, or is no longer text nerd edits: it goes.
+    Gone,
 }
 
 impl Buffer {
@@ -291,9 +320,58 @@ impl Buffer {
 
     pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
         let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
-        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, gone: 0, saved: Some(0), history: 0, typing: None, change: None, saving: false };
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, gone: 0, saved: Some(0), history: 0, typing: None, change: None, saving: false, bar: None, checked: None };
         b.rescan(0);
         b
+    }
+
+    /// The buffer as one with unsaved edits: text kept across a stop, not yet on disk.
+    pub fn unsaved(mut self) -> Buffer {
+        self.saved = None;
+        self
+    }
+
+    /// Looks at the file on disk; skipped while a save runs, whose own write is not news. A stat that still matches
+    /// costs nothing more; a change is read and hashed: a clean buffer reloads, an unsaved one gets the bar.
+    pub fn look(&mut self, caret: Pos) -> Looked {
+        if self.saving {
+            return Looked::Same;
+        }
+        let had = self.bar;
+        let md = match std::fs::metadata(&self.path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !self.dirty() {
+                    return Looked::Gone;
+                }
+                self.bar = Some(Bar::Deleted);
+                return if had == self.bar { Looked::Same } else { Looked::Bar };
+            }
+            Err(_) => return Looked::Same,
+        };
+        if self.disk.same_meta(&md) {
+            self.bar = None;
+            return if had.is_some() { Looked::Bar } else { Looked::Same };
+        }
+        if self.checked.is_some_and(|c| c.same_meta(&md)) && had.is_some() {
+            return Looked::Same;
+        }
+        let Ok((now, bytes)) = Stamp::read(&self.path) else { return Looked::Same };
+        self.checked = Some(now);
+        // only its times moved: the same text is the base still
+        if now.hash == self.disk.hash && now.len == self.disk.len {
+            self.disk = now;
+            self.bar = None;
+            return if had.is_some() { Looked::Bar } else { Looked::Same };
+        }
+        if self.dirty() {
+            self.bar = Some(Bar::Changed);
+            return if had == self.bar { Looked::Same } else { Looked::Bar };
+        }
+        if bytes.len() as u64 > MAX || self.reload(&bytes, now, caret).is_err() {
+            return Looked::Gone;
+        }
+        Looked::Reloaded
     }
 
     pub fn lang(&self) -> Lang {
@@ -324,6 +402,13 @@ impl Buffer {
     pub fn saved_as(&mut self, at: usize, disk: Stamp) {
         self.saved = Some(at);
         self.disk = disk;
+        self.bar = None;
+    }
+
+    /// Keep mine: the file on disk as it now is becomes what the next save writes over.
+    pub fn rebase(&mut self, disk: Stamp) {
+        self.disk = disk;
+        self.bar = None;
     }
 
     /// The last splice, once.
@@ -482,6 +567,7 @@ impl Buffer {
     pub fn reload(&mut self, bytes: &[u8], disk: Stamp, caret: Pos) -> Result<(), &'static str> {
         let (new, bom) = parse(bytes)?;
         self.seal();
+        self.bar = None;
         // Only what differs goes into history: an appended line costs that line, not the file twice.
         let (len, new_len) = (self.lines.len(), new.len());
         let head = self.lines.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -1158,6 +1244,46 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), b"new");
         let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("a.txt")], "no temp file after a failed write");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Writes `bytes` with a time of change a second later than the file had, so a stat tells it moved.
+    fn rewrite(f: &Path, bytes: &[u8]) {
+        let then = std::fs::metadata(f).map(|m| m.modified().unwrap()).unwrap_or(std::time::SystemTime::now());
+        std::fs::write(f, bytes).unwrap();
+        std::fs::File::options().write(true).open(f).unwrap().set_modified(then + Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn a_look_reloads_a_clean_buffer_bars_an_unsaved_one_and_skips_one_saving() {
+        let d = tmp("look");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"one\n").unwrap();
+        let mut b = Buffer::open(&f).unwrap();
+        assert_eq!(b.look(Pos::default()), Looked::Same);
+        rewrite(&f, b"one\ntwo\n");
+        assert_eq!(b.look(Pos::default()), Looked::Reloaded);
+        assert_eq!((b.bytes(), b.dirty()), (b"one\ntwo\n".to_vec(), false));
+        b.undo();
+        assert_eq!(b.bytes(), b"one\n", "a reload is one step undo takes back");
+        b.redo();
+        b.edit(Pos::new(0, 0), Pos::new(0, 0), "mine ", Pos::default(), false);
+        let touched = std::fs::read(&f).unwrap();
+        rewrite(&f, &touched);
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Same, None), "only its times moved: no bar");
+        b.saving = true;
+        rewrite(&f, b"theirs\n");
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Same, None), "while a save runs the file is not looked at");
+        b.saving = false;
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Changed)));
+        assert_eq!(b.bytes(), b"mine one\ntwo\n", "the unsaved text stays");
+        let (now, _) = Stamp::read(&f).unwrap();
+        b.rebase(now);
+        assert_eq!(save(&Save { path: f.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() }).map(|_| ()), Ok(()), "Keep mine: the next save writes");
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Deleted)));
+        let mut clean = Buffer::from_bytes(f.clone(), b"x", Stamp::default()).unwrap();
+        assert_eq!(clean.look(Pos::default()), Looked::Gone, "a clean buffer of a file gone goes");
         let _ = std::fs::remove_dir_all(&d);
     }
 
