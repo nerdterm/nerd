@@ -1088,7 +1088,7 @@ fn style(t: Tok, th: &Theme) -> Style {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Carry {
+pub(crate) struct Carry {
     /// `/* ...` is open.
     block: bool,
     /// A Python triple quote is open.
@@ -1150,7 +1150,7 @@ fn rules(lang: Lang) -> Rules {
     }
 }
 
-fn lang_of(path: &Path, first: &str) -> Lang {
+pub(crate) fn lang_of(path: &Path, first: &str) -> Lang {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let by_ext = match ext.as_str() {
         "rs" => Lang::Rust,
@@ -1176,6 +1176,18 @@ fn lang_of(path: &Path, first: &str) -> Lang {
     } else {
         Lang::Plain
     }
+}
+
+/// What is still open after `line`, which starts in `carry`: the next line starts there.
+pub(crate) fn carry_after(line: &str, lang: Lang, mut carry: Carry) -> Carry {
+    scan(line, lang, &mut carry);
+    carry
+}
+
+/// `line`, which starts in `carry`, as runs of text in their colours.
+#[allow(dead_code)]
+pub(crate) fn runs<'a>(line: &'a str, lang: Lang, mut carry: Carry, theme: &Theme) -> Vec<(&'a str, Style)> {
+    scan(line, lang, &mut carry).into_iter().map(|(seg, t)| (seg, style(t, theme))).collect()
 }
 
 /// Chunks are slices of `line`; joined in order they reconstruct it exactly.

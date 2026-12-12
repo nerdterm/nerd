@@ -1,0 +1,1109 @@
+//! nerd's own editor: a file's text held so that saving it gives back its bytes, edits with undo, and saves that
+//! check the disk first and never write over a change made there.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::preview::{Carry, Lang};
+
+/// The largest file nerd's editor takes.
+pub const MAX: u64 = 4 * 1024 * 1024;
+// ceiling: history keeps 10 000 steps and 64 MiB of text per buffer, the oldest dropped; the way past is history on disk.
+const STEPS: usize = 10_000;
+const HISTORY: usize = 64 * 1024 * 1024;
+/// Characters typed on one line are one undo step until a pause this long.
+const MERGE: Duration = Duration::from_secs(1);
+// ceiling: a line longer than this is drawn without colours, since it would be scanned every frame; the way past is caching its runs.
+pub const LONG: usize = 10_000;
+/// Columns a tab advances to the next multiple of.
+pub const TAB: usize = 4;
+
+pub const TOO_LARGE: &str = "too large to edit in nerd: 4 MiB is the limit; choose nvim or vim in Settings → Editor";
+pub const NOT_TEXT: &str = "not UTF-8 text";
+pub const READ_ONLY: &str = "read-only file";
+
+/// How a line ends; the last line of a buffer ends in `None`, which is a file with no final newline when it is not empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Eol {
+    Lf,
+    Crlf,
+    None,
+}
+
+impl Eol {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Eol::Lf => b"\n",
+            Eol::Crlf => b"\r\n",
+            Eol::None => b"",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub text: String,
+    pub eol: Eol,
+}
+
+/// What a file on disk was when nerd read or wrote it. `ctime` cannot be set back and `ino` changes when a file is
+/// replaced, so a write that keeps the length and the time of change is still seen; the hash is not a security boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    hash: u64,
+}
+
+impl Stamp {
+    fn of(md: &std::fs::Metadata, bytes: &[u8]) -> Stamp {
+        Stamp { hash: hash(bytes), ..Stamp::meta(md) }
+    }
+
+    /// The stamp without its hash: what a stat alone tells.
+    fn meta(md: &std::fs::Metadata) -> Stamp {
+        Stamp { dev: md.dev(), ino: md.ino(), len: md.size(), mtime: (md.mtime(), md.mtime_nsec()), ctime: (md.ctime(), md.ctime_nsec()), hash: 0 }
+    }
+
+    /// Whether a stat of the file says it is still what this stamp saw; only a difference needs its bytes read.
+    pub fn same_meta(&self, md: &std::fs::Metadata) -> bool {
+        Stamp { hash: self.hash, ..Stamp::meta(md) } == *self
+    }
+
+    /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`.
+    pub fn read(path: &Path) -> std::io::Result<(Stamp, Vec<u8>)> {
+        let mut f = std::fs::File::open(path)?;
+        let md = f.metadata()?;
+        if !md.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut f).take(MAX + 1).read_to_end(&mut bytes)?;
+        Ok((Stamp::of(&md, &bytes), bytes))
+    }
+}
+
+/// FNV-1a: the same in every build, so a stamp written to unsaved.json compares after an update.
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The lines of `bytes` and whether it starts with a byte order mark; refused unless it is UTF-8 with no NUL.
+pub fn parse(bytes: &[u8]) -> Result<(Vec<Line>, bool), &'static str> {
+    let (bom, rest) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    if rest.contains(&0) {
+        return Err(NOT_TEXT);
+    }
+    let text = std::str::from_utf8(rest).map_err(|_| NOT_TEXT)?;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut pieces = text.split('\n').peekable();
+    while let Some(p) = pieces.next() {
+        if pieces.peek().is_none() {
+            lines.push(Line { text: p.into(), eol: Eol::None });
+        } else if let Some(t) = p.strip_suffix('\r') {
+            lines.push(Line { text: t.into(), eol: Eol::Crlf });
+        } else {
+            lines.push(Line { text: p.into(), eol: Eol::Lf });
+        }
+    }
+    Ok((lines, bom))
+}
+
+/// The file's bytes for `lines`: the exact inverse of `parse`.
+pub fn bytes(lines: &[Line], bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(lines.iter().map(|l| l.text.len() + 2).sum::<usize>() + 3);
+    if bom {
+        out.extend_from_slice(b"\xef\xbb\xbf");
+    }
+    for l in lines {
+        out.extend_from_slice(l.text.as_bytes());
+        out.extend_from_slice(l.eol.bytes());
+    }
+    out
+}
+
+/// A place in the text: a line and a character in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Pos {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl Pos {
+    pub fn new(line: usize, col: usize) -> Pos {
+        Pos { line, col }
+    }
+}
+
+/// Where a block's caret is in a buffer, its selection's other end, and how its view is scrolled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caret {
+    pub pos: Pos,
+    pub anchor: Option<Pos>,
+    /// The first line drawn and the first column.
+    pub top: usize,
+    pub left: usize,
+    /// The column up and down aim for, kept across short lines.
+    pub want: Option<usize>,
+}
+
+impl Caret {
+    pub fn at(pos: Pos) -> Caret {
+        Caret { pos, ..Caret::default() }
+    }
+
+    /// The selection, start first; None when nothing is selected.
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        self.anchor.filter(|a| *a != self.pos).map(|a| if a < self.pos { (a, self.pos) } else { (self.pos, a) })
+    }
+
+    /// Moves to `to`, extending the selection with `shift`, else dropping it.
+    pub fn go(&mut self, to: Pos, shift: bool) {
+        if shift {
+            self.anchor.get_or_insert(self.pos);
+        } else {
+            self.anchor = None;
+        }
+        self.pos = to;
+    }
+
+    /// Scrolls so the caret is in a view of `rows` lines and `cols` columns of text.
+    pub fn follow(&mut self, b: &Buffer, rows: usize, cols: usize) {
+        if self.pos.line < self.top {
+            self.top = self.pos.line;
+        } else if rows > 0 && self.pos.line >= self.top + rows {
+            self.top = self.pos.line + 1 - rows;
+        }
+        let x = b.col_of(self.pos);
+        if x < self.left {
+            self.left = x;
+        } else if cols > 0 && x >= self.left + cols {
+            self.left = x + 1 - cols;
+        }
+    }
+
+    /// After `change` to its buffer elsewhere: the caret and its anchor keep their place in the text, inside it.
+    pub fn shift(&mut self, change: Change, b: &Buffer) {
+        self.pos = b.clamp(shifted(self.pos, change));
+        self.anchor = self.anchor.map(|a| b.clamp(shifted(a, change)));
+        self.top = self.top.min(b.lines.len().saturating_sub(1));
+    }
+}
+
+/// A splice: text from `at` to `old_end` became text from `at` to `new_end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub at: Pos,
+    pub old_end: Pos,
+    pub new_end: Pos,
+}
+
+/// Where `p` lands after `c`: before it, unmoved; after it, moved with the text; inside what was replaced, at its start.
+pub fn shifted(p: Pos, c: Change) -> Pos {
+    if p <= c.at {
+        p
+    } else if p >= c.old_end {
+        if p.line == c.old_end.line {
+            Pos::new(c.new_end.line, c.new_end.col + (p.col - c.old_end.col))
+        } else {
+            Pos::new(p.line - c.old_end.line + c.new_end.line, p.col)
+        }
+    } else {
+        c.at
+    }
+}
+
+/// One undo step: at `at`, `removed` gave way to `inserted`; the caret was at `before` and went to `after`.
+#[derive(Clone, Debug)]
+struct Step {
+    at: Pos,
+    removed: Vec<Line>,
+    inserted: Vec<Line>,
+    before: Pos,
+    after: Pos,
+    /// The byte order mark before and after: a reload may change it.
+    bom: (bool, bool),
+}
+
+impl Step {
+    fn size(&self) -> usize {
+        self.removed.iter().chain(&self.inserted).map(|l| l.text.len() + 8).sum::<usize>() + 64
+    }
+}
+
+/// A file's text as nerd's editor holds it: one per file per server, whatever shows it.
+pub struct Buffer {
+    /// The file, its links resolved: a save writes the file a link names and leaves the link a link.
+    pub path: PathBuf,
+    pub lines: Vec<Line>,
+    pub bom: bool,
+    /// The file as last read or written; a save writes only over that.
+    pub disk: Stamp,
+    lang: Lang,
+    /// What is still open where each line starts, for the colours.
+    carries: Vec<Carry>,
+    steps: VecDeque<Step>,
+    /// Steps applied, of `steps`.
+    at: usize,
+    /// Steps dropped from the front of the history, so a position stays the same number while they go.
+    gone: usize,
+    /// The history position the file on disk holds; None when it is no longer in the history.
+    saved: Option<usize>,
+    history: usize,
+    /// When the last character was typed into the last step, while the next one may join it.
+    typing: Option<Instant>,
+    /// The last splice, for the carets of other blocks on this buffer.
+    change: Option<Change>,
+    /// A save of this buffer is running.
+    pub saving: bool,
+}
+
+impl Buffer {
+    /// The file at `path` for editing, or why it cannot be: too large, not UTF-8 text, or not writable.
+    pub fn open(path: &Path) -> Result<Buffer, String> {
+        let real = std::fs::canonicalize(path).map_err(|e| crate::preview::why_unreadable(&e))?;
+        let md = std::fs::metadata(&real).map_err(|e| crate::preview::why_unreadable(&e))?;
+        if md.len() > MAX {
+            return Err(TOO_LARGE.into());
+        }
+        let (stamp, bytes) = Stamp::read(&real).map_err(|e| crate::preview::why_unreadable(&e))?;
+        if bytes.len() as u64 > MAX {
+            return Err(TOO_LARGE.into());
+        }
+        if nix::unistd::access(&real, nix::unistd::AccessFlags::W_OK).is_err() {
+            return Err(READ_ONLY.into());
+        }
+        Buffer::from_bytes(real, &bytes, stamp).map_err(String::from)
+    }
+
+    /// A buffer of `bytes`, the file at `path` as `disk` saw it.
+    pub fn from_bytes(path: PathBuf, bytes: &[u8], disk: Stamp) -> Result<Buffer, &'static str> {
+        let (lines, bom) = parse(bytes)?;
+        Ok(Buffer::from_lines(path, lines, bom, disk))
+    }
+
+    pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
+        let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, gone: 0, saved: Some(0), history: 0, typing: None, change: None, saving: false };
+        b.rescan(0);
+        b
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    /// What is open where line `i` starts.
+    pub fn carry(&self, i: usize) -> Carry {
+        self.carries.get(i).copied().unwrap_or_default()
+    }
+
+    /// The file's bytes as the buffer holds them.
+    pub fn bytes(&self) -> Vec<u8> {
+        bytes(&self.lines, self.bom)
+    }
+
+    /// Changed since it was last read or written.
+    pub fn dirty(&self) -> bool {
+        self.saved != Some(self.pos())
+    }
+
+    /// Where the history stands: a save records it, so edits made while it runs stay unsaved.
+    pub fn pos(&self) -> usize {
+        self.gone + self.at
+    }
+
+    /// The disk now holds the text at history position `at`, as `disk`.
+    pub fn saved_as(&mut self, at: usize, disk: Stamp) {
+        self.saved = Some(at);
+        self.disk = disk;
+    }
+
+    /// The file on disk as it now is becomes what a save writes over: Keep mine, Save again.
+    pub fn rebase(&mut self, disk: Stamp) {
+        self.disk = disk;
+        if !self.dirty() {
+            self.saved = None;
+        }
+    }
+
+    /// The last splice, once.
+    pub fn take_change(&mut self) -> Option<Change> {
+        self.change.take()
+    }
+
+    /// The line break a new line takes: the one most lines have, LF in a file with none.
+    pub fn eol(&self) -> Eol {
+        let crlf = self.lines.iter().filter(|l| l.eol == Eol::Crlf).count();
+        let lf = self.lines.iter().filter(|l| l.eol == Eol::Lf).count();
+        if crlf > lf { Eol::Crlf } else { Eol::Lf }
+    }
+
+    pub fn line_len(&self, i: usize) -> usize {
+        self.lines.get(i).map_or(0, |l| l.text.chars().count())
+    }
+
+    pub fn clamp(&self, p: Pos) -> Pos {
+        let line = p.line.min(self.lines.len() - 1);
+        Pos::new(line, p.col.min(self.line_len(line)))
+    }
+
+    pub fn end(&self) -> Pos {
+        end_pos(&self.lines)
+    }
+
+    /// The text from `a` to `b`, its line breaks as `\n`.
+    pub fn text(&self, a: Pos, b: Pos) -> String {
+        self.slice(a, b).iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Indent: a tab when a line of the file starts with one, else four spaces.
+    pub fn indent(&self) -> &'static str {
+        if self.lines.iter().any(|l| l.text.starts_with('\t')) { "\t" } else { "    " }
+    }
+
+    /// The leading blanks of line `i`, which Enter carries to the new line.
+    pub fn leading(&self, i: usize) -> String {
+        self.lines.get(i).map(|l| l.text.chars().take_while(|c| *c == ' ' || *c == '\t').collect()).unwrap_or_default()
+    }
+
+    /// The columns before `p` on its line, tabs to the next multiple of `TAB`.
+    pub fn col_of(&self, p: Pos) -> usize {
+        self.lines.get(p.line).map_or(0, |l| col_of(&l.text, p.col))
+    }
+
+    /// The character on line `i` at column `x`, as a click there lands.
+    pub fn at_col(&self, i: usize, x: usize) -> usize {
+        self.lines.get(i).map_or(0, |l| at_col(&l.text, x))
+    }
+
+    /// The word around `p`: letters, digits and `_`; else the one character there.
+    pub fn word(&self, p: Pos) -> (Pos, Pos) {
+        let chars: Vec<char> = self.lines.get(p.line).map(|l| l.text.chars().collect()).unwrap_or_default();
+        let w = |c: char| c.is_alphanumeric() || c == '_';
+        if !chars.get(p.col).is_some_and(|c| w(*c)) {
+            return (p, Pos::new(p.line, (p.col + 1).min(chars.len())));
+        }
+        let start = (0..p.col).rev().take_while(|i| w(chars[*i])).last().unwrap_or(p.col);
+        let end = (p.col..chars.len()).take_while(|i| w(chars[*i])).last().map_or(p.col, |i| i + 1);
+        (Pos::new(p.line, start), Pos::new(p.line, end))
+    }
+
+    pub fn left(&self, p: Pos) -> Pos {
+        if p.col > 0 {
+            Pos::new(p.line, p.col - 1)
+        } else if p.line > 0 {
+            Pos::new(p.line - 1, self.line_len(p.line - 1))
+        } else {
+            p
+        }
+    }
+
+    pub fn right(&self, p: Pos) -> Pos {
+        if p.col < self.line_len(p.line) {
+            Pos::new(p.line, p.col + 1)
+        } else if p.line + 1 < self.lines.len() {
+            Pos::new(p.line + 1, 0)
+        } else {
+            p
+        }
+    }
+
+    /// `n` lines down (or up, negative) at column `want`.
+    pub fn vertical(&self, p: Pos, n: isize, want: usize) -> Pos {
+        let line = p.line.saturating_add_signed(n).min(self.lines.len() - 1);
+        Pos::new(line, self.at_col(line, want))
+    }
+
+    /// Replaces the text from `a` to `b` with `text` (line breaks as `\n`, each new one the file's usual); the caret
+    /// was at `caret`. `typed`: a character typed, which joins the last step while typing goes on. Returns the end of `text`.
+    pub fn edit(&mut self, a: Pos, b: Pos, text: &str, caret: Pos, typed: bool) -> Pos {
+        let (a, b) = (self.clamp(a.min(b)), self.clamp(a.max(b)));
+        if a == b && text.is_empty() {
+            return a;
+        }
+        let merge = typed && a == b && !text.contains('\n') && self.at == self.steps.len() && self.typing.is_some_and(|t| t.elapsed() < MERGE);
+        let joins = |last: &Step| last.after == a && last.inserted.len() == 1 && last.removed.len() == 1 && last.removed[0].text.is_empty() && last.at.line == a.line;
+        if merge && self.steps.back().is_some_and(joins) {
+            let end = self.splice(a, b, &frag(text, Eol::None));
+            if let Some(last) = self.steps.back_mut() {
+                last.inserted[0].text.push_str(text);
+                last.after = end;
+            }
+            self.history += text.len();
+            self.typing = Some(Instant::now());
+            // the saved text was this step before it grew
+            if self.saved == Some(self.pos()) {
+                self.saved = None;
+            }
+            return end;
+        }
+        let removed = self.slice(a, b);
+        let inserted = frag(text, self.eol());
+        let end = self.splice(a, b, &inserted);
+        self.push(Step { at: a, removed, inserted, before: caret, after: end, bom: (self.bom, self.bom) });
+        self.typing = typed.then(Instant::now);
+        end
+    }
+
+    /// Ends the step typing goes into: a caret move or another key starts a new one.
+    pub fn seal(&mut self) {
+        self.typing = None;
+    }
+
+    pub fn undo(&mut self) -> Option<Pos> {
+        self.seal();
+        let i = self.at.checked_sub(1)?;
+        let s = self.steps[i].clone();
+        self.splice(s.at, end_of(s.at, &s.inserted), &s.removed);
+        self.bom = s.bom.0;
+        self.at = i;
+        Some(s.before)
+    }
+
+    pub fn redo(&mut self) -> Option<Pos> {
+        self.seal();
+        let s = self.steps.get(self.at)?.clone();
+        self.splice(s.at, end_of(s.at, &s.removed), &s.inserted);
+        self.bom = s.bom.1;
+        self.at += 1;
+        Some(s.after)
+    }
+
+    /// The file changed on disk to `bytes`, as `disk`: its text replaces the buffer's as one undo step, and the
+    /// buffer is clean against it. Refused, and the buffer unchanged, when the new text is not UTF-8.
+    pub fn reload(&mut self, bytes: &[u8], disk: Stamp, caret: Pos) -> Result<(), &'static str> {
+        let (new, bom) = parse(bytes)?;
+        self.seal();
+        // Only what differs goes into history: an appended line costs that line, not the file twice.
+        let (len, new_len) = (self.lines.len(), new.len());
+        let head = self.lines.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        if head == len && head == new_len && bom == self.bom {
+            self.disk = disk;
+            self.saved = Some(self.pos());
+            return Ok(());
+        }
+        let head = head.min(len - 1).min(new_len - 1);
+        let tail = self.lines.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count().min(len.min(new_len) - head);
+        // within the first line that differs, the characters both start with; not when the change ends on that line
+        let shared = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        let col = if tail > 0 && (len - tail == head || new_len - tail == head) { 0 } else { shared(&self.lines[head].text, &new[head].text) };
+        let at = Pos::new(head, col);
+        let (old_end, new_end) = if tail == 0 { (self.end(), end_pos(&new)) } else { (Pos::new(len - tail, 0), Pos::new(new_len - tail, 0)) };
+        let inserted = slice_of(&new, at, new_end);
+        let removed = self.slice(at, old_end);
+        let end = self.splice(at, old_end, &inserted);
+        let after = self.clamp(shifted(caret, Change { at, old_end, new_end: end }));
+        self.push(Step { at, removed, inserted, before: caret, after, bom: (self.bom, bom) });
+        self.bom = bom;
+        self.disk = disk;
+        self.saved = Some(self.pos());
+        Ok(())
+    }
+
+    /// History in steps and bytes, for the tests of its ceiling.
+    #[cfg(test)]
+    fn history(&self) -> (usize, usize) {
+        (self.steps.len(), self.history)
+    }
+
+    fn push(&mut self, s: Step) {
+        while self.steps.len() > self.at {
+            if let Some(old) = self.steps.pop_back() {
+                self.history -= old.size();
+            }
+        }
+        // the saved text was in the redo steps just dropped
+        if self.saved.is_some_and(|s| s > self.pos()) {
+            self.saved = None;
+        }
+        self.history += s.size();
+        self.steps.push_back(s);
+        self.at += 1;
+        while self.steps.len() > 1 && (self.steps.len() > STEPS || self.history > HISTORY) {
+            if let Some(old) = self.steps.pop_front() {
+                self.history -= old.size();
+                self.gone += 1;
+                self.at -= 1;
+            }
+        }
+    }
+
+    /// The text from `a` to `b` as lines; the last one ends in `None`.
+    fn slice(&self, a: Pos, b: Pos) -> Vec<Line> {
+        slice_of(&self.lines, self.clamp(a), self.clamp(b))
+    }
+
+    /// Puts `ins` (ending in `None`) in place of the text from `a` to `b`; returns where it ends.
+    fn splice(&mut self, a: Pos, b: Pos, ins: &[Line]) -> Pos {
+        let (a, b) = (self.clamp(a), self.clamp(b));
+        let head = self.lines[a.line].text[..byte_at(&self.lines[a.line].text, a.col)].to_string();
+        let tail_line = &self.lines[b.line];
+        let (tail, tail_eol) = (tail_line.text[byte_at(&tail_line.text, b.col)..].to_string(), tail_line.eol);
+        let n = ins.len().max(1);
+        let mut new: Vec<Line> = Vec::with_capacity(n);
+        for (i, l) in ins.iter().enumerate() {
+            let mut text = if i == 0 { head.clone() } else { String::new() };
+            text.push_str(&l.text);
+            let eol = if i + 1 == n { tail_eol } else { l.eol };
+            if i + 1 == n {
+                text.push_str(&tail);
+            }
+            new.push(Line { text, eol });
+        }
+        if ins.is_empty() {
+            new.push(Line { text: head + &tail, eol: tail_eol });
+        }
+        let end = if n == 1 {
+            Pos::new(a.line, a.col + ins.first().map_or(0, |l| l.text.chars().count()))
+        } else {
+            Pos::new(a.line + n - 1, ins[n - 1].text.chars().count())
+        };
+        self.lines.splice(a.line..=b.line, new);
+        // the first line still starts where it did
+        let entry = self.carry(a.line);
+        self.carries.splice(a.line..=b.line, std::iter::repeat_n(entry, n));
+        self.change = Some(Change { at: a, old_end: b, new_end: end });
+        self.recarry(a.line, a.line + n);
+        end
+    }
+
+    /// Carries from line `from` on, until a line at or after `until` starts as it did.
+    fn recarry(&mut self, from: usize, until: usize) {
+        let mut c = self.carry(from);
+        for i in from..self.lines.len() {
+            self.carries[i] = c;
+            let next = crate::preview::carry_after(&self.lines[i].text, self.lang, c);
+            if i + 1 >= until && self.carries.get(i + 1) == Some(&next) {
+                return;
+            }
+            c = next;
+        }
+    }
+
+    fn rescan(&mut self, from: usize) {
+        self.carries.resize(self.lines.len(), Carry::default());
+        let mut c = self.carry(from);
+        for i in from..self.lines.len() {
+            self.carries[i] = c;
+            c = crate::preview::carry_after(&self.lines[i].text, self.lang, c);
+        }
+    }
+}
+
+/// The text of `lines` from `a` to `b`, both inside it, as lines; the last one ends in `None`.
+fn slice_of(lines: &[Line], a: Pos, b: Pos) -> Vec<Line> {
+    if a.line == b.line {
+        let t = &lines[a.line].text;
+        return vec![Line { text: t[byte_at(t, a.col)..byte_at(t, b.col)].into(), eol: Eol::None }];
+    }
+    let first = &lines[a.line];
+    let mut out = vec![Line { text: first.text[byte_at(&first.text, a.col)..].into(), eol: first.eol }];
+    out.extend(lines[a.line + 1..b.line].iter().cloned());
+    let last = &lines[b.line].text;
+    out.push(Line { text: last[..byte_at(last, b.col)].into(), eol: Eol::None });
+    out
+}
+
+/// The end of `lines`.
+fn end_pos(lines: &[Line]) -> Pos {
+    let last = lines.len() - 1;
+    Pos::new(last, lines[last].text.chars().count())
+}
+
+/// `text` as lines, the breaks inside it `eol`, the last ending in `None`.
+fn frag(text: &str, eol: Eol) -> Vec<Line> {
+    let mut out: Vec<Line> = text.split('\n').map(|t| Line { text: t.into(), eol }).collect();
+    if let Some(last) = out.last_mut() {
+        last.eol = Eol::None;
+    }
+    out
+}
+
+/// Where lines `f` end when they start at `at`.
+fn end_of(at: Pos, f: &[Line]) -> Pos {
+    match f {
+        [] => at,
+        [one] => Pos::new(at.line, at.col + one.text.chars().count()),
+        more => Pos::new(at.line + more.len() - 1, more[more.len() - 1].text.chars().count()),
+    }
+}
+
+fn byte_at(s: &str, ch: usize) -> usize {
+    s.char_indices().nth(ch).map_or(s.len(), |(i, _)| i)
+}
+
+/// A character's columns on screen, at column `x`: a tab to the next stop, a control character one.
+pub fn width(c: char, x: usize) -> usize {
+    if c == '\t' { TAB - x % TAB } else { unicode_width::UnicodeWidthChar::width(c).unwrap_or(1) }
+}
+
+/// The columns before character `ch` of `text`.
+pub fn col_of(text: &str, ch: usize) -> usize {
+    text.chars().take(ch).fold(0, |x, c| x + width(c, x))
+}
+
+/// The character of `text` at column `x`: the one drawn there, or the end.
+pub fn at_col(text: &str, x: usize) -> usize {
+    let mut at = 0;
+    for (i, c) in text.chars().enumerate() {
+        let w = width(c, at);
+        if x < at + w.max(1) {
+            // the right half of a wide character is after it
+            return if w > 1 && x >= at + w.div_ceil(2) && c != '\t' { i + 1 } else { i };
+        }
+        at += w;
+    }
+    text.chars().count()
+}
+
+/// Why a save did not write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The file is not what the buffer was based on.
+    Changed,
+    Deleted,
+    Failed(String),
+}
+
+impl Refused {
+    pub fn say(&self) -> String {
+        match self {
+            Refused::Changed => "changed on disk".into(),
+            Refused::Deleted => "deleted on disk".into(),
+            Refused::Failed(e) => e.clone(),
+        }
+    }
+}
+
+/// A save for the worker: `bytes` go to `path` if it is still `base` (None: the file is written anew, Save again).
+pub struct Save {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub base: Option<Stamp>,
+    /// The history position the bytes are.
+    pub at: usize,
+}
+
+/// Runs off the loop: the disk is checked against the save's base, the full stamp and the hash, then written.
+pub fn save(s: &Save) -> Result<Stamp, Refused> {
+    match s.base {
+        Some(base) => match Stamp::read(&s.path) {
+            Ok((now, _)) if now == base => {}
+            Ok(_) => return Err(Refused::Changed),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Deleted),
+            Err(e) => return Err(Refused::Failed(e.to_string())),
+        },
+        None => {
+            if s.path.exists() {
+                return Err(Refused::Changed);
+            }
+            let dir = s.path.parent().unwrap_or(Path::new("/"));
+            if !dir.is_dir() {
+                return Err(Refused::Failed("its folder is gone".into()));
+            }
+            return create(&s.path, &s.bytes).map_err(|e| Refused::Failed(e.to_string()));
+        }
+    }
+    write(&s.path, &s.bytes).map_err(|e| Refused::Failed(e.to_string()))
+}
+
+/// The file at `path` anew, for Save again after it was deleted.
+fn create(path: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(Stamp::of(&f.metadata()?, bytes))
+}
+
+/// Whether a save writes into the file itself rather than a new file renamed over it: a file with other hard links,
+/// one another user owns, or one in a folder the person cannot write keeps its inode.
+pub fn in_place(nlink: u64, owner: u32, me: u32, dir_writable: bool) -> bool {
+    nlink > 1 || owner != me || !dir_writable
+}
+
+/// Writes `bytes` to the regular file `path`: into a temp file beside it that takes the file's metadata (mode, ACL,
+/// extended attributes), renamed over it; or in place when `in_place` says so or the metadata cannot be copied.
+/// The stamp is the written file's own, never a read of the path after.
+// ceiling: a rename gives the file a new inode, so a `tail -f` or an editor watching the old one sees nothing new; in place can leave half a file on power loss.
+pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
+    let md = std::fs::metadata(path)?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let dir_ok = nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_ok();
+    if !in_place(md.nlink(), md.uid(), crate::policy::owner_uid(), dir_ok)
+        && let Some(done) = atomic(path, dir, bytes)?
+    {
+        return Ok(done);
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(Stamp::of(&f.metadata()?, bytes))
+}
+
+static TEMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next atomic write fail once its temp file exists.
+    static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The rename write; None when the metadata could not be copied, so the caller writes in place. The temp file never
+/// outlives a failure.
+fn atomic(path: &Path, dir: &Path, bytes: &[u8]) -> std::io::Result<Option<Stamp>> {
+    use std::os::fd::AsRawFd;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.nerd-tmp-{}-{n}", std::process::id()));
+    let src = std::fs::File::open(path)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(&tmp)?;
+    let done = (|| {
+        // SAFETY: both descriptors are open for the call; a null state is allowed.
+        let copied = unsafe { nix::libc::fcopyfile(src.as_raw_fd(), f.as_raw_fd(), std::ptr::null_mut(), nix::libc::COPYFILE_METADATA) };
+        if copied != 0 {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if FAIL.with(|c| c.replace(false)) {
+            return Err(std::io::Error::other("a write that failed on purpose"));
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(Some(Stamp::of(&f.metadata()?, bytes)))
+    })();
+    if !matches!(done, Ok(Some(_))) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if matches!(done, Ok(None)) {
+        crate::log::warn("save: the file's metadata could not be copied; written in place");
+    }
+    done
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn tmp(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!("nerd-edit-{tag}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn buf(bytes: &[u8]) -> Buffer {
+        Buffer::from_bytes(PathBuf::from("/x.txt"), bytes, Stamp::default()).unwrap()
+    }
+
+    const SAMPLES: &[&[u8]] = &[
+        b"",
+        b"one\ntwo\n",
+        b"one\r\ntwo\r\n",
+        b"lf\ncrlf\r\nlf\nnone",
+        b"no final newline",
+        b"\xef\xbb\xbfbom\r\nline",
+        b"\ttab\n\t\tdeeper\n",
+        b"\n\n\r\n",
+        b"lone \r inside\r",
+        "кириллица\nи 😀 emoji\n".as_bytes(),
+    ];
+
+    #[test]
+    fn every_kind_of_file_comes_back_byte_for_byte() {
+        for s in SAMPLES {
+            let (lines, bom) = parse(s).unwrap();
+            assert_eq!(bytes(&lines, bom), *s, "{:?}", String::from_utf8_lossy(s));
+        }
+        let b = buf(b"\xef\xbb\xbfa");
+        assert!(b.bom && b.lines[0].text == "a", "the mark is a flag, never a character the caret reaches");
+    }
+
+    #[test]
+    fn an_edit_undone_gives_back_the_exact_bytes_of_every_kind_of_file() {
+        for s in SAMPLES {
+            let mut b = buf(s);
+            let end = b.end();
+            b.edit(Pos::new(0, 0), end, "x\ny", Pos::default(), false);
+            b.edit(Pos::new(0, 1), Pos::new(1, 0), "", Pos::default(), false);
+            assert!(b.dirty());
+            while b.undo().is_some() {}
+            assert_eq!(b.bytes(), *s);
+            assert!(!b.dirty(), "undo back to the saved text is clean");
+            while b.redo().is_some() {}
+            assert_eq!(b.bytes(), if s.starts_with(b"\xef\xbb\xbf") { &b"\xef\xbb\xbfxy"[..] } else { b"xy" });
+        }
+    }
+
+    #[test]
+    fn a_new_line_takes_the_ending_most_lines_have() {
+        let mut b = buf(b"a\r\nb\r\nc\n");
+        b.edit(Pos::new(0, 1), Pos::new(0, 1), "\n", Pos::default(), false);
+        assert_eq!(b.bytes(), b"a\r\n\r\nb\r\nc\n");
+        let mut e = buf(b"");
+        e.edit(Pos::default(), Pos::default(), "a\nb", Pos::default(), false);
+        assert_eq!(e.bytes(), b"a\nb", "LF in a file with none");
+    }
+
+    #[test]
+    fn characters_typed_on_one_line_are_one_step_until_a_move() {
+        let mut b = buf(b"");
+        let mut at = Pos::default();
+        for c in ["a", "b", "c"] {
+            at = b.edit(at, at, c, at, true);
+        }
+        b.seal();
+        at = b.edit(at, at, "d", at, true);
+        assert_eq!(at, Pos::new(0, 4));
+        assert_eq!(b.undo(), Some(Pos::new(0, 3)));
+        assert_eq!(b.bytes(), b"abc");
+        assert_eq!(b.undo(), Some(Pos::new(0, 0)));
+        assert_eq!(b.bytes(), b"");
+        assert!(!b.dirty());
+    }
+
+    #[test]
+    fn a_reload_is_one_step_that_undo_takes_back_and_the_disk_is_clean_against_it() {
+        let mut b = buf(b"one\ntwo\n");
+        b.edit(Pos::new(0, 3), Pos::new(0, 3), "!", Pos::default(), false);
+        b.reload(b"one\ntwo\nthree\n", Stamp::default(), Pos::new(1, 1)).unwrap();
+        assert_eq!(b.bytes(), b"one\ntwo\nthree\n");
+        assert!(!b.dirty());
+        b.undo();
+        assert_eq!(b.bytes(), b"one!\ntwo\n", "a mistaken reload or discard can be undone");
+        assert!(b.dirty());
+        b.undo();
+        assert_eq!(b.bytes(), b"one\ntwo\n");
+        b.redo();
+        b.redo();
+        assert_eq!(b.bytes(), b"one\ntwo\nthree\n");
+        assert!(!b.dirty());
+        assert!(b.reload(b"\xff", Stamp::default(), Pos::default()).is_err());
+        assert_eq!(b.bytes(), b"one\ntwo\nthree\n");
+        let mut m = buf(b"a\nb\nc");
+        m.reload(b"\xef\xbb\xbfa\r\nB\nc", Stamp::default(), Pos::default()).unwrap();
+        assert_eq!(m.bytes(), b"\xef\xbb\xbfa\r\nB\nc");
+        m.undo();
+        assert_eq!(m.bytes(), b"a\nb\nc");
+    }
+
+    #[test]
+    fn appends_reloaded_a_thousand_times_keep_the_history_small() {
+        let mut text = "x".repeat(1024 * 1024);
+        let mut b = buf(text.as_bytes());
+        for i in 0..1000 {
+            text.push_str(&format!("\nline {i}"));
+            b.reload(text.as_bytes(), Stamp::default(), Pos::default()).unwrap();
+        }
+        let (steps, bytes) = b.history();
+        assert_eq!(steps, 1000);
+        assert!(bytes < 1024 * 1024, "only the appended parts: {bytes}");
+        assert_eq!(b.bytes(), text.as_bytes());
+    }
+
+    #[test]
+    fn history_past_its_ceiling_drops_its_oldest_steps() {
+        let mut b = buf(b"");
+        let big = "y".repeat(5 * 1024 * 1024);
+        for _ in 0..20 {
+            let end = b.end();
+            b.edit(Pos::default(), end, &big, Pos::default(), false);
+        }
+        let (steps, bytes) = b.history();
+        assert!(bytes <= HISTORY, "{bytes}");
+        assert!(steps < 20);
+        while b.undo().is_some() {}
+        assert!(b.dirty(), "the saved text fell out of the history");
+    }
+
+    fn full(b: &Buffer) -> Vec<Carry> {
+        let mut c = Carry::default();
+        b.lines
+            .iter()
+            .map(|l| {
+                let entry = c;
+                c = crate::preview::carry_after(&l.text, b.lang, c);
+                entry
+            })
+            .collect()
+    }
+
+    #[test]
+    fn colours_after_an_edit_are_those_of_a_full_scan() {
+        let mut b = Buffer::from_bytes(PathBuf::from("/a.rs"), b"fn a() {}\nlet x = 1;\n// end\nfn b() {}\n", Stamp::default()).unwrap();
+        for (a, z, t) in [(Pos::new(1, 0), Pos::new(1, 0), "/* open\n"), (Pos::new(3, 0), Pos::new(3, 0), "*/"), (Pos::new(0, 0), Pos::new(2, 0), ""), (Pos::new(0, 0), Pos::new(0, 0), "/*")] {
+            b.edit(a, z, t, Pos::default(), false);
+            assert_eq!(b.carries, full(&b), "after {t:?}");
+            assert_eq!(b.carries.len(), b.lines.len());
+        }
+        while b.undo().is_some() {
+            assert_eq!(b.carries, full(&b));
+        }
+    }
+
+    #[test]
+    fn carets_elsewhere_keep_their_place_in_the_text() {
+        let mut b = buf(b"aaa\nbbb\nccc\n");
+        let mut other = Caret::at(Pos::new(2, 1));
+        b.edit(Pos::new(0, 1), Pos::new(1, 1), "", Pos::default(), false);
+        other.shift(b.take_change().unwrap(), &b);
+        assert_eq!(other.pos, Pos::new(1, 1));
+        let mut past = Caret { pos: Pos::new(1, 3), anchor: Some(Pos::new(0, 0)), top: 9, ..Caret::default() };
+        b.edit(Pos::new(0, 0), b.end(), "", Pos::default(), false);
+        past.shift(b.take_change().unwrap(), &b);
+        assert_eq!((past.pos, past.anchor, past.top), (Pos::new(0, 0), Some(Pos::new(0, 0)), 0), "clamped to what is left");
+    }
+
+    #[test]
+    fn columns_count_tabs_to_their_stop_and_wide_characters_twice() {
+        assert_eq!(col_of("\tab", 1), 4);
+        assert_eq!(col_of("a\tb", 2), 4);
+        assert_eq!(col_of("日本", 2), 4);
+        assert_eq!(at_col("a\tb", 2), 1, "a click inside a tab lands before it");
+        assert_eq!(at_col("a\tb", 4), 2);
+        assert_eq!(at_col("日本", 3), 2, "the right half of a wide character is after it");
+        assert_eq!(at_col("ab", 9), 2);
+    }
+
+    #[test]
+    fn a_read_only_file_a_large_one_and_one_that_is_not_text_are_not_edited() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("refuse");
+        let ro = d.join("ro.txt");
+        std::fs::write(&ro, "x").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(Buffer::open(&ro).err().as_deref(), Some(READ_ONLY));
+        let big = d.join("big.txt");
+        std::fs::write(&big, vec![b'a'; MAX as usize + 1]).unwrap();
+        assert_eq!(Buffer::open(&big).err().as_deref(), Some(TOO_LARGE));
+        let bin = d.join("bin.txt");
+        std::fs::write(&bin, b"a\xffb").unwrap();
+        assert_eq!(Buffer::open(&bin).err().as_deref(), Some(NOT_TEXT));
+        std::fs::write(&bin, b"a\0b").unwrap();
+        assert_eq!(Buffer::open(&bin).err().as_deref(), Some(NOT_TEXT));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn job(b: &Buffer) -> Save {
+        Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), at: b.pos() }
+    }
+
+    #[test]
+    fn a_save_writes_the_buffer_and_the_disk_is_its_base_after() {
+        let d = tmp("save");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"one\r\ntwo").unwrap();
+        let mut b = Buffer::open(&f).unwrap();
+        b.edit(Pos::new(1, 3), Pos::new(1, 3), "\nthree", Pos::default(), false);
+        let s = job(&b);
+        let stamp = save(&s).unwrap();
+        b.saved_as(s.at, stamp);
+        assert_eq!(std::fs::read(&f).unwrap(), b"one\r\ntwo\r\nthree");
+        assert!(!b.dirty());
+        assert_eq!(Stamp::read(&f).unwrap().0, b.disk, "the stamp from the written file is the disk's");
+        b.edit(Pos::new(0, 0), Pos::new(0, 0), "0", Pos::default(), false);
+        assert!(save(&job(&b)).is_ok(), "the next save is not refused by nerd's own write");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_refuses_a_file_changed_with_its_length_and_time_kept_or_replaced_or_deleted() {
+        let d = tmp("refused");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"agent").unwrap();
+        let mut b = Buffer::open(&f).unwrap();
+        b.edit(Pos::default(), Pos::default(), "x", Pos::default(), false);
+        let then = std::fs::metadata(&f).unwrap().modified().unwrap();
+        // the same length, and the time of change set back
+        std::fs::write(&f, b"AGENT").unwrap();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(then).unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().modified().unwrap(), then);
+        assert_eq!(save(&job(&b)), Err(Refused::Changed));
+        assert_eq!(std::fs::read(&f).unwrap(), b"AGENT");
+        // the same bytes in a new file renamed over it
+        let mut c = Buffer::open(&f).unwrap();
+        c.edit(Pos::default(), Pos::default(), "x", Pos::default(), false);
+        std::fs::write(d.join("new"), b"AGENT").unwrap();
+        std::fs::rename(d.join("new"), &f).unwrap();
+        assert_eq!(save(&job(&c)), Err(Refused::Changed));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(save(&job(&c)), Err(Refused::Deleted));
+        assert!(!f.exists());
+        let again = Save { base: None, ..job(&c) };
+        assert!(save(&again).is_ok(), "Save again writes the path anew");
+        assert_eq!(std::fs::read(&f).unwrap(), b"xAGENT");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_hard_linked_file_and_one_owned_by_another_are_written_in_place() {
+        assert!(in_place(2, 501, 501, true));
+        assert!(in_place(1, 0, 501, true));
+        assert!(in_place(1, 501, 501, false));
+        assert!(!in_place(1, 501, 501, true));
+        let d = tmp("links");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::hard_link(&f, d.join("b.txt")).unwrap();
+        let ino = std::fs::metadata(&f).unwrap().ino();
+        write(&f, b"new").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().ino(), ino);
+        assert_eq!(std::fs::read(d.join("b.txt")).unwrap(), b"new", "the other link sees it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        let out = std::process::Command::new("/usr/bin/xattr").args(["-p", name]).arg(path).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    #[test]
+    fn a_save_keeps_the_files_mode_and_extended_attributes_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("meta");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(std::process::Command::new("/usr/bin/xattr").args(["-w", "org.nerd.test", "kept"]).arg(&f).status().unwrap().success());
+        let ino = std::fs::metadata(&f).unwrap().ino();
+        write(&f, b"new").unwrap();
+        assert_ne!(std::fs::metadata(&f).unwrap().ino(), ino, "renamed over");
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        assert_eq!(xattr(&f, "org.nerd.test").as_deref(), Some(&b"kept\n"[..]));
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o640);
+        FAIL.with(|c| c.set(true));
+        assert!(write(&f, b"lost").is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("a.txt")], "no temp file after a failed write");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_link_is_edited_through_and_stays_a_link() {
+        let d = tmp("symlink");
+        let f = d.join("real.txt");
+        std::fs::write(&f, b"a").unwrap();
+        std::os::unix::fs::symlink(&f, d.join("link.txt")).unwrap();
+        let mut b = Buffer::open(&d.join("link.txt")).unwrap();
+        assert_eq!(b.path, f);
+        b.edit(Pos::default(), Pos::default(), "b", Pos::default(), false);
+        save(&job(&b)).unwrap();
+        assert!(std::fs::symlink_metadata(d.join("link.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&f).unwrap(), b"ba");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
