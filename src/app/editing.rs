@@ -270,7 +270,30 @@ impl App {
             return;
         }
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        // Command with an arrow or Backspace as in a Mac text field: the line's ends, the file's ends, the line up to the caret
+        let command = k.modifiers.contains(KeyModifiers::SUPER);
         match k.code {
+            KeyCode::Backspace if command => {
+                self.with_edit(|b, c, _| {
+                    let (a, z) = c.selection().unwrap_or_else(|| (if c.pos.col == 0 { b.left(c.pos) } else { Pos::new(c.pos.line, 0) }, c.pos));
+                    let end = b.edit(a, z, "", c.pos, false);
+                    c.go(end, false);
+                    c.want = None;
+                });
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if command => {
+                self.with_edit(|b, c, _| {
+                    b.seal();
+                    let to = match k.code {
+                        KeyCode::Left => Pos::new(c.pos.line, 0),
+                        KeyCode::Right => Pos::new(c.pos.line, b.line_len(c.pos.line)),
+                        KeyCode::Up => Pos::new(0, 0),
+                        _ => b.end(),
+                    };
+                    c.go(to, shift);
+                    c.want = None;
+                });
+            }
             KeyCode::Esc => {
                 let selected = self.with_edit(|_, c, _| c.anchor.take().is_some()).unwrap_or(false);
                 if !selected {
@@ -1499,6 +1522,25 @@ pub(super) mod tests {
         key(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
         assert_eq!(app.caret().unwrap().selection(), Some((Pos::new(0, 0), Pos::new(1, 0))), "Command + A selects all");
         assert!(menu_rows(app.edit_menu((1, 1))).contains(&"Select all [⌘+A]".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_arrows_and_backspace_work_as_in_a_mac_text_field() {
+        let (mut app, dir, _w) = edit_app("edit-cmd-arrows", &[("a.txt", "one two\nthree\n")]);
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 4, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Left, KeyModifiers::SUPER);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 0), "Command + Left: the line's start");
+        key(&mut app, KeyCode::Right, KeyModifiers::SUPER | KeyModifiers::SHIFT);
+        assert_eq!(app.caret().unwrap().selection(), Some((Pos::new(0, 0), Pos::new(0, 7))), "Command + Shift + Right selects to the end");
+        key(&mut app, KeyCode::Down, KeyModifiers::SUPER);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(2, 0), "Command + Down: the file's end");
+        key(&mut app, KeyCode::Up, KeyModifiers::SUPER);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 0), "Command + Up: the file's start");
+        click(&mut app, 1, 3, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Backspace, KeyModifiers::SUPER);
+        assert_eq!(text(&app), b"one two\nee\n", "Command + Backspace: the line up to the caret goes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

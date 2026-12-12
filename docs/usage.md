@@ -113,6 +113,7 @@ The status line drops `Control + S saves` first where it does not fit, as at the
 | Control + U | Delete from the start of the line to the caret; at the start, the line break before it. Ghostty sends Command + Backspace as this |
 | Command + A | Select all, where the terminal passes it; **Select all** is in the menu too |
 | arrows, Home, End, Page Up, Page Down | Move; with Shift they select |
+| Command + Left, Right, Up, Down; Command + Backspace | Where the terminal passes them: start and end of the line, start and end of the file; Backspace deletes from the start of the line to the caret |
 | Backspace, Delete | Delete the selection, else one character |
 
 Not in this editor: find and replace, autocomplete, several carets, Shift + Tab, moving by words, Save As, soft wrap. A character made of several (an emoji with a modifier) takes one step per part.
