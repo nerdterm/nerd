@@ -644,6 +644,7 @@ pub(crate) mod tests {
                 machine: Some("studio".into()),
                 cell_px: 0,
                 switches: false,
+                command_keys: false,
             },
             clients: Vec::new(),
             next_id: 1,
@@ -1099,6 +1100,7 @@ pub(crate) mod tests {
                 machine: Some("studio".into()),
                 cell_px: 35,
                 switches: true,
+                command_keys: true,
             },
             clients: vec![record],
             next_id: 3,
@@ -1148,6 +1150,7 @@ pub(crate) mod tests {
         assert_eq!(h.caps.cell_px, 35, "the row height survives a handover");
         assert_eq!(h.broker_pid, 4321, "the broker pid survives a handover");
         assert!(h.caps.switches, "a client that switches servers still does after an update");
+        assert!(h.caps.command_keys, "a client that sends Command keys still may after an update");
     }
 
     #[test]

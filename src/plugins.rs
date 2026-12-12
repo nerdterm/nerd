@@ -1392,6 +1392,7 @@ mod tests {
                 if_free: false,
                 switches: false,
                 reopened: false,
+                command_keys: false,
             },
             ClientMsg::Event(Ev::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))),
             ClientMsg::Appearance(true),

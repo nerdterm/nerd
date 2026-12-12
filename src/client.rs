@@ -233,6 +233,7 @@ fn attach(name: &str, ask: Ask, from_window: bool) -> std::io::Result<Seen> {
         if_free: ask.if_free,
         switches: can_switch(),
         reopened: ask.reopened,
+        command_keys: true,
     };
     crate::log::info(&format!("started in {}, mux={mux}", term_program()));
     let result = hello
@@ -333,10 +334,19 @@ struct Tui(bool);
 /// Set while the TUI is up: undoing it twice would restore the cursor over what was printed between.
 static TUI_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set from the server's `command-keys` marker until `tui_down`: the terminal reports Command keys, and they are sent.
+static COMMAND_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The kitty keyboard protocol's disambiguate flag, pushed and popped on the alternate screen's own stack.
+const KEYS_PUSH: &[u8] = b"\x1b[>1u";
+const KEYS_POP: &[u8] = b"\x1b[<u";
+
 impl Tui {
     fn up(mouse_on: bool) -> std::io::Result<Tui> {
         // Before the first change, so a failure halfway is undone too.
         let tui = Tui(mouse_on);
+        // Each attach asks its own server again.
+        COMMAND_KEYS.store(false, std::sync::atomic::Ordering::SeqCst);
         TUI_UP.store(true, std::sync::atomic::Ordering::SeqCst);
         // A panic's message must land on the screen the human keeps, not the one torn down after it.
         let hook = std::panic::take_hook();
@@ -367,6 +377,17 @@ fn tui_down(mouse_on: bool) {
     if !TUI_UP.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    undo_screen(&mut out, mouse_on, &COMMAND_KEYS);
+    let _ = disable_raw_mode();
+    let _ = out.flush();
+}
+
+/// What `Tui::up` and the server's marker changed in the terminal, in reverse.
+fn undo_screen(out: &mut impl Write, mouse_on: bool, keys: &std::sync::atomic::AtomicBool) {
+    // On the alternate screen, whose stack it was pushed on.
+    if keys.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = out.write_all(KEYS_POP);
+    }
     let _ = execute!(out, crossterm::event::DisableBracketedPaste);
     if mouse_on {
         let _ = execute!(out, DisableMouseCapture);
@@ -375,8 +396,6 @@ fn tui_down(mouse_on: bool) {
     let _ = out.write_all(&crate::pointer::osc(crate::pointer::DEFAULT));
     // the terminal gets its own background back
     let _ = out.write_all(b"\x1b]111\x07");
-    let _ = disable_raw_mode();
-    let _ = out.flush();
 }
 
 /// Stdout for the screen thread: refused once the TUI is down, which a signal does without joining that thread.
@@ -591,12 +610,13 @@ fn appearance_poller(dark: Option<bool>) -> Appearance {
 }
 
 /// A key event as the server should get it: Command and a letter is the terminal's own shortcut, and one it
-/// lets through would reach the pane as the letter.
-fn outgoing(ev: Event) -> Option<Event> {
+/// lets through would reach the pane as the letter, unless the server said it keeps Command keys from panes.
+fn outgoing(ev: Event, command_keys: bool) -> Option<Event> {
     use crossterm::event::{KeyCode, KeyModifiers};
     match ev {
         Event::Key(k)
-            if matches!(k.code, KeyCode::Char(_))
+            if !command_keys
+                && matches!(k.code, KeyCode::Char(_))
                 && k.modifiers.contains(KeyModifiers::SUPER)
                 && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
@@ -621,7 +641,8 @@ struct Seen {
 
 /// Copies the stream to `out` until it ends; `first` arrived before the terminal was ready for it.
 /// `switches`: a `switch` request ends it, once what came before is on the screen.
-fn pump(first: Vec<u8>, mut reader: impl Read, out: &mut impl Write, switches: bool, mut ask: impl FnMut(&Requests)) -> Seen {
+/// `keys`: set, and the terminal asked for Command keys, once the server says `command-keys`.
+fn pump(first: Vec<u8>, mut reader: impl Read, out: &mut impl Write, switches: bool, keys: &std::sync::atomic::AtomicBool, mut ask: impl FnMut(&Requests)) -> Seen {
     let mut seen = Seen::default();
     let mut carry = Vec::new();
     let mut data = first;
@@ -645,6 +666,23 @@ fn pump(first: Vec<u8>, mut reader: impl Read, out: &mut impl Write, switches: b
                 seen.stopped = r.stopped.clone();
             }
             if out.write_all(&r.out).and_then(|()| out.flush()).is_err() {
+                return seen;
+            }
+            // The flag is set before a push and cleared after a pop: a `tui_down` in between pops once more, which is harmless.
+            let keys_now = keys.load(std::sync::atomic::Ordering::SeqCst);
+            let ok = match r.command_keys {
+                Some(true) if !keys_now => {
+                    keys.store(true, std::sync::atomic::Ordering::SeqCst);
+                    out.write_all(KEYS_PUSH).and_then(|()| out.flush()).is_ok()
+                }
+                Some(false) if keys_now => {
+                    let ok = out.write_all(KEYS_POP).and_then(|()| out.flush()).is_ok();
+                    keys.store(false, std::sync::atomic::Ordering::SeqCst);
+                    ok
+                }
+                _ => true,
+            };
+            if !ok {
                 return seen;
             }
             ask(&r);
@@ -682,7 +720,7 @@ fn session(
     let fetched: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> = Default::default();
     let pump = std::thread::Builder::new().name("screen".into()).spawn(move || {
         let mut out = Screen;
-        pump(first, reader, &mut out, switches, |r| {
+        pump(first, reader, &mut out, switches, &COMMAND_KEYS, |r| {
             if reloads(r, connects) {
                 reload_ghostty();
             }
@@ -736,7 +774,7 @@ fn session(
         if !crossterm::event::poll(Duration::from_millis(50))? {
             continue;
         }
-        let Some(ev) = outgoing(crossterm::event::read()?) else {
+        let Some(ev) = outgoing(crossterm::event::read()?, COMMAND_KEYS.load(std::sync::atomic::Ordering::SeqCst)) else {
             continue;
         };
         // Before the resize, so the logo the resize re-sends is already the new height's.
@@ -1223,6 +1261,7 @@ fn attach_remote(
         if_free: false,
         switches: false,
         reopened: false,
+        command_keys: true,
     };
     let Relay { child, mut stdin, mut stdout, stderr } = spawn_relay(ssh, &entry.host, &inst.id)?;
     let _ = hello.write_to(&mut stdin);
@@ -1821,13 +1860,73 @@ mod tests {
     fn command_and_a_letter_types_nothing() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         let key = |c, m| Event::Key(KeyEvent::new(KeyCode::Char(c), m));
-        assert_eq!(super::outgoing(key('q', KeyModifiers::SUPER)), None, "Command and a letter nerd has no use for types nothing");
-        assert_eq!(super::outgoing(key('Q', KeyModifiers::SUPER | KeyModifiers::SHIFT)), None);
+        assert_eq!(super::outgoing(key('q', KeyModifiers::SUPER), false), None, "Command and a letter nerd has no use for types nothing");
+        assert_eq!(super::outgoing(key('Q', KeyModifiers::SUPER | KeyModifiers::SHIFT), false), None);
         let ctrl_cmd = key('q', KeyModifiers::SUPER | KeyModifiers::CONTROL);
-        assert_eq!(super::outgoing(ctrl_cmd.clone()), Some(ctrl_cmd), "with Control or Option it is still a key");
-        assert_eq!(super::outgoing(key('†', KeyModifiers::NONE)), Some(key('†', KeyModifiers::NONE)), "what Option types is typed");
+        assert_eq!(super::outgoing(ctrl_cmd.clone(), false), Some(ctrl_cmd), "with Control or Option it is still a key");
+        assert_eq!(super::outgoing(key('†', KeyModifiers::NONE), false), Some(key('†', KeyModifiers::NONE)), "what Option types is typed");
         let paste = Event::Paste("†".into());
-        assert_eq!(super::outgoing(paste.clone()), Some(paste));
+        assert_eq!(super::outgoing(paste.clone(), false), Some(paste));
+        let save = key('s', KeyModifiers::SUPER);
+        assert_eq!(super::outgoing(save.clone(), true), Some(save), "a server that keeps Command keys from panes gets them");
+    }
+
+    #[test]
+    fn command_keys_are_asked_of_the_terminal_only_after_the_servers_marker() {
+        let keys = std::sync::atomic::AtomicBool::new(false);
+        let mut screen = Vec::new();
+        super::pump(b"frame".to_vec(), &b"more"[..], &mut screen, false, &keys, |_| {});
+        assert_eq!(screen.as_slice(), b"framemore".as_slice(), "an older server never says it: nothing is pushed");
+        assert!(!keys.load(std::sync::atomic::Ordering::SeqCst));
+
+        // A handover's new server says it again: one push, or one pop would leave the flag on.
+        let marked = [b"frame".as_slice(), crate::proto::COMMAND_KEYS].concat();
+        let mut screen = Vec::new();
+        super::pump(marked.clone(), &marked[..], &mut screen, false, &keys, |_| {});
+        assert_eq!(screen.as_slice(), [b"frame".as_slice(), super::KEYS_PUSH, b"frame"].concat().as_slice());
+        assert!(keys.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Before a handover the server takes them back: popped, and not sent until a build says it again.
+        let mut screen = Vec::new();
+        super::pump(crate::proto::COMMAND_KEYS_OFF.to_vec(), &marked[..], &mut screen, false, &keys, |_| {});
+        assert_eq!(screen.as_slice(), [super::KEYS_POP, b"frame", super::KEYS_PUSH].concat().as_slice());
+        let mut screen = Vec::new();
+        super::pump(crate::proto::COMMAND_KEYS_OFF.to_vec(), &b"older build"[..], &mut screen, false, &keys, |_| {});
+        assert_eq!(screen.as_slice(), [super::KEYS_POP, b"older build"].concat().as_slice());
+        assert!(!keys.load(std::sync::atomic::Ordering::SeqCst), "a build that does not say it gets no Command keys");
+    }
+
+    #[test]
+    fn the_way_out_pops_the_flag_on_the_alternate_screen_and_only_if_pushed() {
+        let keys = std::sync::atomic::AtomicBool::new(true);
+        let mut out = Vec::new();
+        super::undo_screen(&mut out, true, &keys);
+        assert!(out.starts_with(super::KEYS_POP), "popped before the alternate screen is left");
+        assert!(!keys.load(std::sync::atomic::Ordering::SeqCst));
+        let mut again = Vec::new();
+        super::undo_screen(&mut again, true, &keys);
+        assert!(!again.windows(super::KEYS_POP.len()).any(|w| w == super::KEYS_POP), "a flag never pushed is never popped");
+    }
+
+    #[test]
+    fn a_switch_pops_the_flag_and_the_next_server_is_asked_again() {
+        crate::session::tests::with_temp_state_dir("pump-switch-keys", || {
+            std::fs::create_dir_all(crate::session::instances_dir().join("2")).unwrap();
+            let keys = std::sync::atomic::AtomicBool::new(false);
+            let first = [crate::proto::COMMAND_KEYS, b"frame", &crate::proto::switch_marker("2", false)].concat();
+            let mut screen = Vec::new();
+            let seen = super::pump(first, &b"later"[..], &mut screen, true, &keys, |_| {});
+            assert_eq!(seen.switch, Some(("2".to_string(), false)));
+            assert_eq!(screen.as_slice(), [b"frame".as_slice(), super::KEYS_PUSH].concat().as_slice());
+            // `attach` drops its Tui before `switch_in_place`: the same way out.
+            let mut out = Vec::new();
+            super::undo_screen(&mut out, false, &keys);
+            assert!(out.starts_with(super::KEYS_POP));
+            // The new server has not said it: Command keys stay home until it does.
+            let mut screen = Vec::new();
+            super::pump(b"frame".to_vec(), std::io::empty(), &mut screen, true, &keys, |_| {});
+            assert!(!keys.load(std::sync::atomic::Ordering::SeqCst) && screen == b"frame");
+        });
     }
 
     #[test]
@@ -2110,7 +2209,7 @@ mod remote_tests {
             let _ = hello().write_to(&mut stdin);
             let mut screen = Vec::new();
             // The `lost` fake cuts the link only once the client has the marker.
-            let seen = pump(Vec::new(), stdout, &mut screen, false, |r| {
+            let seen = pump(Vec::new(), stdout, &mut screen, false, &Default::default(), |r| {
                 if r.armed {
                     let _ = std::fs::write(self.dir.join("armed"), "");
                 }
@@ -2148,6 +2247,7 @@ mod remote_tests {
             if_free: false,
             switches: false,
             reopened: false,
+            command_keys: false,
         }
     }
 
@@ -2282,7 +2382,7 @@ mod remote_tests {
         first.truncate(n);
         // What the input loop writes for every event it reads, a click included.
         ClientMsg::Event(Event::Mouse(click)).write_to(&mut stdin).unwrap();
-        let seen = pump(first, stdout, &mut Vec::new(), false, |_| {});
+        let seen = pump(first, stdout, &mut Vec::new(), false, &Default::default(), |_| {});
         drop(stdin);
         let (exit, said) = finish(child, stderr);
         server.join().unwrap();
@@ -2437,10 +2537,10 @@ mod remote_tests {
     #[test]
     fn a_refused_attach_is_kept_off_the_screen_for_the_caller_to_say() {
         let mut screen = Vec::new();
-        let seen = super::pump(b"\x1b[?1049l\r\nrefused: attach from inside a pane\r\n\x1b[?1049h".to_vec(), std::io::empty(), &mut screen, false, |_| {});
+        let seen = super::pump(b"\x1b[?1049l\r\nrefused: attach from inside a pane\r\n\x1b[?1049h".to_vec(), std::io::empty(), &mut screen, false, &Default::default(), |_| {});
         assert_eq!(seen.refused.as_deref(), Some("refused: attach from inside a pane"));
         assert!(screen.is_empty() && !seen.bytes);
-        let seen = super::pump(b"frame refused: nothing".to_vec(), std::io::empty(), &mut Vec::new(), false, |_| {});
+        let seen = super::pump(b"frame refused: nothing".to_vec(), std::io::empty(), &mut Vec::new(), false, &Default::default(), |_| {});
         assert!(seen.refused.is_none());
     }
 
@@ -2450,13 +2550,13 @@ mod remote_tests {
             std::fs::create_dir_all(crate::session::instances_dir().join("2")).unwrap();
             let first = [b"frame".to_vec(), crate::proto::switch_marker("2", true)].concat();
             let mut screen = Vec::new();
-            let seen = super::pump(first.clone(), &b"later"[..], &mut screen, true, |_| {});
+            let seen = super::pump(first.clone(), &b"later"[..], &mut screen, true, &Default::default(), |_| {});
             assert_eq!((seen.switch, screen.as_slice()), (Some(("2".to_string(), true)), b"frame".as_slice()), "nothing is read after it");
             let mut screen = Vec::new();
-            let seen = super::pump(first, &b"later"[..], &mut screen, false, |_| {});
+            let seen = super::pump(first, &b"later"[..], &mut screen, false, &Default::default(), |_| {});
             assert_eq!((seen.switch, screen.as_slice()), (None, b"framelater".as_slice()), "a remote session ignores it");
             for bad in ["", "9", "-x"] {
-                assert_eq!(super::pump(crate::proto::switch_marker(bad, false), std::io::empty(), &mut Vec::new(), true, |_| {}).switch, None, "{bad:?}");
+                assert_eq!(super::pump(crate::proto::switch_marker(bad, false), std::io::empty(), &mut Vec::new(), true, &Default::default(), |_| {}).switch, None, "{bad:?}");
             }
         });
     }

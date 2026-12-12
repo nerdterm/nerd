@@ -1480,6 +1480,43 @@ fn after_an_update_a_window_that_cannot_switch_is_not_asked_to_reopen() {
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
+/// A client that offers Command keys is told it may send them, on attach and again by the build an Update hands it to.
+#[test]
+fn a_client_that_offers_command_keys_is_allowed_them_across_an_update() {
+    const COMMAND_KEYS: &[u8] = b"\x1b_nerd;command-keys\x1b\\";
+    let (env, _daemon) = own_server("cmd-keys", false, &[]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut plain = loop {
+        match UnixStream::connect(&env.socket) {
+            Ok(s) => break s,
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let hello = serde_json::json!({"Hello": {"cwd": env.dir, "cols": 80, "rows": 24}});
+    plain.write_all(format!("{hello}\n").as_bytes()).unwrap();
+    // Said before the first frame, so a second of frames would hold it.
+    let got = read_until(&mut plain, COMMAND_KEYS, Duration::from_secs(1));
+    assert!(has(&got, b"\x1b[") && !has(&got, COMMAND_KEYS), "a client that did not offer them is never told");
+    let mut client = UnixStream::connect(&env.socket).unwrap();
+    let hello = serde_json::json!({"Hello": {"cwd": env.dir, "cols": 80, "rows": 24, "command_keys": true}});
+    client.write_all(format!("{hello}\n").as_bytes()).unwrap();
+    assert!(has(&read_until(&mut client, COMMAND_KEYS, Duration::from_secs(5)), COMMAND_KEYS), "{}", own_log(&env));
+    ClientMsg::Update.write_to(&mut client).unwrap();
+    // Taken back before the exec, since the build on disk may type them into panes; that build gives them again.
+    let got = read_until(&mut client, COMMAND_KEYS, Duration::from_secs(10));
+    let at = |m: &[u8]| got.windows(m.len()).position(|w| w == m);
+    assert!(at(b"\x1b_nerd;command-keys:off\x1b\\") < at(COMMAND_KEYS) && at(b"\x1b_nerd;command-keys:off\x1b\\").is_some(), "{}", own_log(&env));
+    // The new build logs the handover just after it speaks.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !own_log(&env).contains("carried over") {
+        assert!(Instant::now() < deadline, "the marker came from no new build: {}", own_log(&env));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop_own(&env.dir, &["1"]);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
 #[test]
 fn remove_stopped_takes_nothing_on_no() {
     let (env, mut tty) = remove_stopped("rm-no");

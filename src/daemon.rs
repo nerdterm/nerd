@@ -349,6 +349,9 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
         if app.caps.bye {
             sink.say(crate::proto::ARMED);
         }
+        if app.caps.command_keys {
+            sink.say(crate::proto::COMMAND_KEYS);
+        }
         lose_on_error(resize(&mut tui, &mut app, cols, rows), &mut app, &sink, id);
         app.screen = Rect::new(0, 0, cols, rows);
         app.toast_with_more(format!("Updated to {}", crate::changes::short_version()), crate::app::More::Updated);
@@ -469,6 +472,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
                     sink.set(Some(stream));
                     if app.caps.bye {
                         sink.say(crate::proto::ARMED);
+                    }
+                    // Every SUPER key stops short of a pane here (`keys::encode_key`), so the client may send them.
+                    if app.caps.command_keys {
+                        sink.say(crate::proto::COMMAND_KEYS);
                     }
                     // Not tui.clear(): it queries the cursor position, and the daemon has no
                     // tty to answer, so it would hang forever. resize() clears the buffer instead.
@@ -1066,6 +1073,10 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
         };
         crate::session::write_handover(&h)?;
         info(&format!("handover: {} panes, exec {}", h.panes.len(), std::env::current_exe()?.display()));
+        // The build on disk may be one that types Command keys into panes: it says so itself if it does not.
+        if app.caps.command_keys {
+            sink.say(crate::proto::COMMAND_KEYS_OFF);
+        }
         // The writer keeps going, so a failed exec keeps the client; one still behind may get a sequence cut, which ARMED and the full paint repair.
         sink.drain(Duration::from_secs(1));
         use std::os::unix::process::CommandExt as _;
@@ -1078,6 +1089,9 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
     // The exec failed: later children (git, `nerd --version`) must not inherit what was opened for the new build.
     for fd in inherited {
         let _ = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC));
+    }
+    if app.caps.command_keys {
+        sink.say(crate::proto::COMMAND_KEYS);
     }
     e
 }

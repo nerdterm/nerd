@@ -53,6 +53,13 @@ impl App {
         // Taken before the areas, so the search, the tree and the sidebar never eat either half.
         let armed = std::mem::take(&mut self.prefix);
         self.dirty |= armed;
+        // Command keys are nerd's editor's alone: anywhere else they would act as the bare letter.
+        if k.modifiers.contains(KeyModifiers::SUPER) {
+            if self.focus == Focus::Edit && !self.overlay.is_open() {
+                self.edit_key(k);
+            }
+            return;
+        }
         if let Some(p) = self.cfg.prefix.letter()
             && !self.overlay.is_open()
         {
@@ -1384,4 +1391,55 @@ pub(super) fn swallowed(text: String) -> String {
 
 fn inside(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::editing::tests::{click, edit_app, key, saved, shows, text, typed, written};
+
+    #[test]
+    fn command_keys_reach_nerd_s_editor_and_never_a_pane() {
+        let (mut app, dir, mut w) = edit_app("edit-command-keys", &[("a.txt", "ab\n"), ("b.txt", "c\n")]);
+        shows(&mut app, &dir, "a.txt");
+        let selected = |app: &App| app.tree().and_then(|t| t.selected_path()).map(std::path::Path::to_path_buf);
+        key(&mut app, KeyCode::Down, KeyModifiers::SUPER);
+        assert_eq!(selected(&app), Some(dir.join("a.txt")), "the tree takes no Command key");
+        click(&mut app, 0, 2, KeyModifiers::NONE);
+        typed(&mut app, "X");
+        key(&mut app, KeyCode::Char('s'), KeyModifiers::SUPER);
+        saved(&mut app);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"abX\n", "Command + S saves");
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::SUPER);
+        assert_eq!(text(&app), b"ab\n", "Command + Z undoes");
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::SUPER | KeyModifiers::SHIFT);
+        assert_eq!(text(&app), b"abX\n", "Command + Shift + Z redoes");
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(text(&app), b"abX\n", "Control + Shift + Z redoes where the terminal tells it from Control + Z");
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::SUPER);
+        assert_eq!(text(&app), b"abX\n", "Command and a letter types nothing");
+        assert!(written(&mut w).is_empty(), "nothing reached the pane while editing");
+
+        app.focus = Focus::Panes;
+        for (c, m) in [
+            (KeyCode::Char('k'), KeyModifiers::SUPER),
+            (KeyCode::Char('s'), KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            (KeyCode::Char('c'), KeyModifiers::SUPER | KeyModifiers::CONTROL),
+            (KeyCode::Char('1'), KeyModifiers::SUPER | KeyModifiers::ALT),
+            (KeyCode::Left, KeyModifiers::SUPER),
+            (KeyCode::Enter, KeyModifiers::SUPER),
+            (KeyCode::Backspace, KeyModifiers::SUPER),
+        ] {
+            key(&mut app, c, m);
+        }
+        assert!(written(&mut w).is_empty(), "a pane gets no Command key");
+        assert_eq!(app.focus, Focus::Panes, "nor does a Command key act as nerd's own key");
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(written(&mut w), b"k", "the same key without Command is typed");
+        app.focus = Focus::Tree;
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(selected(&app), Some(dir.join("b.txt")), "the same key without Command moves in the tree");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -63,6 +63,9 @@ pub enum ClientMsg {
         /// A bare `nerd` came back to the server it last attached to; the server says so once.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reopened: bool,
+        /// This client sends Command keys once the server answers `command-keys`; an older server ignores it and gets none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        command_keys: bool,
     },
     Event(crossterm::event::Event),
     /// The macOS appearance changed while attached: dark or not.
@@ -287,12 +290,14 @@ pub struct ClientCaps {
     pub cell_px: u16,
     /// It switches itself to another server when asked.
     pub switches: bool,
+    /// It sends Command keys once told `command-keys`.
+    pub command_keys: bool,
 }
 
 impl ClientCaps {
     /// `None` for any message but Hello. The way back and the machine name reach the screen, so they are checked here.
     pub fn from_v1_hello(msg: &ClientMsg) -> Option<Self> {
-        let ClientMsg::Hello { mux, screen, graphics, terminal, opened_by_nerd, opens_windows, dark, bye, connects, reattach, machine, cell_px, switches, .. } = msg else {
+        let ClientMsg::Hello { mux, screen, graphics, terminal, opened_by_nerd, opens_windows, dark, bye, connects, reattach, machine, cell_px, switches, command_keys, .. } = msg else {
             return None;
         };
         Some(Self {
@@ -310,6 +315,7 @@ impl ClientCaps {
             machine: machine.clone().filter(|m| crate::config::RemoteEntry { name: m.clone(), host: "h".into() }.check().is_ok()),
             cell_px: cell_px.unwrap_or(0),
             switches: *switches,
+            command_keys: *command_keys,
         })
     }
 }
@@ -346,6 +352,12 @@ pub const ARMED: &[u8] = b"\x1b_nerd;armed\x1b\\";
 
 /// To a remote client, before a close the server makes on purpose.
 pub const BYE: &[u8] = b"\x1b_nerd;bye\x1b\\";
+
+/// To a client that offered them: this server keeps Command keys from every pane, so the client may send them.
+pub const COMMAND_KEYS: &[u8] = b"\x1b_nerd;command-keys\x1b\\";
+
+/// Before a handover, whose build may not keep them from panes: the client stops sending them until it is told again.
+pub const COMMAND_KEYS_OFF: &[u8] = b"\x1b_nerd;command-keys:off\x1b\\";
 
 const MARK: &[u8] = b"\x1b_nerd;";
 const MARK_END: &[u8] = b"\x1b\\";
@@ -398,6 +410,8 @@ pub struct Requests {
     /// A server of this Mac and whether to take it over: the first one asked wins.
     pub switch: Option<(String, bool)>,
     pub open_server: Vec<(String, bool)>,
+    /// Whether the client may send Command keys, as the last marker in this read said.
+    pub command_keys: Option<bool>,
 }
 
 impl Requests {
@@ -408,8 +422,10 @@ impl Requests {
                 "reload-keys" => self.reload = true,
                 "armed" => self.armed = true,
                 "bye" => self.bye = true,
+                "command-keys" => self.command_keys = Some(true),
                 _ => {}
             },
+            Some(("command-keys", "off")) => self.command_keys = Some(false),
             Some(("stopped", why)) => self.stopped = Some(why.to_string()),
             Some(("list-remote", name)) => self.list.push(name.to_string()),
             Some(("open-remote", rest)) => self.connect.push(match rest.split_once(':') {
@@ -472,7 +488,7 @@ mod tests {
     fn screen_rides_the_hello_only_when_it_is_true() {
         let hello = |screen| ClientMsg::Hello {
             cwd: "/tmp".into(), cols: 80, rows: 24, mux: true, screen, graphics: None, terminal: None, opened_by_nerd: false, opens_windows: false,
-            dark: None, host: None, bye: false, connects: false, reattach: None, machine: None, cell_px: None, if_free: false, switches: false, reopened: false,
+            dark: None, host: None, bye: false, connects: false, reattach: None, machine: None, cell_px: None, if_free: false, switches: false, reopened: false, command_keys: false,
         };
         let json = |m: &ClientMsg| serde_json::to_string(m).unwrap();
         assert!(!json(&hello(false)).contains("screen"), "the v1 hello is unchanged for tmux");
@@ -505,6 +521,7 @@ mod tests {
             if_free: false,
             switches: false,
             reopened: false,
+            command_keys: false,
         }
             .write_to(&mut buf)
             .unwrap();
@@ -570,6 +587,7 @@ mod tests {
                 machine: Some("studio".into()),
                 cell_px: 35,
                 switches: false,
+                command_keys: false,
             }
         );
         let old = r#"{"Hello":{"cwd":"/tmp","cols":80,"rows":24,"reattach":"a\u001bb","machine":"no spaces allowed"}}"#;
@@ -621,8 +639,8 @@ mod tests {
             let msg: ClientMsg = serde_json::from_str(line).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(serde_json::to_string(&msg).unwrap(), line);
         }
-        let ClientMsg::Hello { if_free, switches, reopened, .. } = serde_json::from_str(r#"{"Hello":{"cwd":"/tmp","cols":80,"rows":24}}"#).unwrap() else { panic!() };
-        assert!(!if_free && !switches && !reopened, "an older client asks for none");
+        let ClientMsg::Hello { if_free, switches, reopened, command_keys, .. } = serde_json::from_str(r#"{"Hello":{"cwd":"/tmp","cols":80,"rows":24}}"#).unwrap() else { panic!() };
+        assert!(!if_free && !switches && !reopened && !command_keys, "an older client asks for none");
         let a = ProbeAnswer { shown: true, version: "nerd 0.16.0 (abc1234, 2026-10-22 12:00)".into(), spaces: 2 };
         assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"shown":true,"version":"nerd 0.16.0 (abc1234, 2026-10-22 12:00)","spaces":2}"#);
     }
@@ -729,7 +747,7 @@ mod tests {
 
 #[cfg(test)]
 mod open_tests {
-    use super::{take_requests, ARMED, BYE, OPEN_WINDOW, RELOAD_KEYS};
+    use super::{take_requests, ClientCaps, ClientMsg, ARMED, BYE, COMMAND_KEYS, COMMAND_KEYS_OFF, OPEN_WINDOW, RELOAD_KEYS};
 
     #[test]
     fn the_marker_is_taken_out_of_the_stream_even_when_it_is_split() {
@@ -745,7 +763,7 @@ mod open_tests {
         let stopped = super::stopped_marker("SIGTERM");
         let list = super::list_remote_marker("studio");
         let open = super::open_remote_marker("studio", Some("1"));
-        for marker in [OPEN_WINDOW, RELOAD_KEYS, ARMED, BYE, &stopped, &list, &open] {
+        for marker in [OPEN_WINDOW, RELOAD_KEYS, ARMED, BYE, COMMAND_KEYS, COMMAND_KEYS_OFF, &stopped, &list, &open] {
             for cut in 1..marker.len() {
                 let mut carry = Vec::new();
                 let r = take_requests(&marker[..cut], &mut carry);
@@ -755,7 +773,7 @@ mod open_tests {
                 rest.extend_from_slice(&marker[cut..]);
                 let r = take_requests(&rest, &mut carry);
                 assert_eq!(r.out.len(), 0, "cut {cut}");
-                assert!(r.open == 1 || r.reload || r.armed || r.bye || r.stopped.is_some() || !r.list.is_empty() || !r.connect.is_empty(), "cut {cut}");
+                assert!(r.open == 1 || r.reload || r.armed || r.bye || r.command_keys.is_some() || r.stopped.is_some() || !r.list.is_empty() || !r.connect.is_empty(), "cut {cut}");
             }
         }
 
@@ -768,6 +786,23 @@ mod open_tests {
         let r = take_requests(&data, &mut carry);
         assert_eq!((r.open, r.reload), (2, true));
         assert_eq!(r.out.as_slice(), b"\x1b]2;title\x07".as_ref());
+    }
+
+    #[test]
+    fn command_keys_are_offered_in_the_hello_and_allowed_only_by_the_marker() {
+        let hello: ClientMsg = serde_json::from_str(r#"{"Hello":{"cwd":"/tmp","cols":80,"rows":24,"command_keys":true}}"#).unwrap();
+        assert!(ClientCaps::from_v1_hello(&hello).unwrap().command_keys);
+        assert!(serde_json::to_string(&hello).unwrap().ends_with(r#""command_keys":true}}"#));
+        let mut data = b"frame".to_vec();
+        data.extend_from_slice(COMMAND_KEYS);
+        data.extend_from_slice(b"more");
+        let r = take_requests(&data, &mut Vec::new());
+        assert_eq!(r.command_keys, Some(true));
+        assert_eq!(r.out.as_slice(), b"framemore".as_ref());
+        assert_eq!(take_requests(b"frame\x1b_nerd;armed\x1b\\", &mut Vec::new()).command_keys, None, "no other marker allows them");
+        // A handover takes them back, and the new build gives them again: the last word in a read wins.
+        assert_eq!(take_requests(&[COMMAND_KEYS, COMMAND_KEYS_OFF].concat(), &mut Vec::new()).command_keys, Some(false));
+        assert_eq!(take_requests(&[COMMAND_KEYS_OFF, b"frame", COMMAND_KEYS].concat(), &mut Vec::new()).command_keys, Some(true));
     }
 
     #[test]
