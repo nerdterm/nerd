@@ -79,6 +79,7 @@ fn rows(prefix: Prefix) -> Vec<(Option<&'static str>, &'static str, &'static str
     section("Search, in a help page", crate::find::HELP_KEYS.iter().map(|r| (r.label, r.what)).collect());
     section("Tree", crate::tree::COMMAND.iter().map(|r| (r.label, r.what)).collect());
     section("Tree, in the preview", crate::tree::PREVIEW.iter().map(|r| (r.label, r.what)).collect());
+    section("nerd's editor", crate::app::EDIT_KEYS.to_vec());
     section("Settings", crate::settings::KEYS.iter().map(|r| (r.label, r.what)).collect());
     section("This screen", KEYS.iter().map(|r| (r.label, r.what)).collect());
     section("A menu", crate::menu::MENU_KEYS.iter().map(|r| (r.0, r.2)).collect());
@@ -358,6 +359,7 @@ mod tests {
         assert_eq!(section("A text field"), ["enter", "esc", "←→ Home End", "ctrl+u"]);
         assert_eq!(section("New space"), ["tab", "←→", "↑↓", "enter", "esc"]);
         assert_eq!(section("A window taller than the screen"), ["wheel", "↑↓", "PgUp PgDn", "Home End"]);
+        assert!(section("nerd's editor").starts_with(&["click in the text", "⌃+S"]), "the editor's keys are listed");
         assert!(!crate::keys::GLOBAL.iter().any(|g| g.what.contains("confirmations are off")));
     }
 
@@ -374,6 +376,7 @@ mod tests {
                 "Search, in a help page",
                 "Tree",
                 "Tree, in the preview",
+                "nerd's editor",
                 "Settings",
                 "This screen",
                 "A menu",

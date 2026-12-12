@@ -38,6 +38,7 @@ pub use mail::*;
 pub use model::*;
 pub use release::*;
 pub use remote::*;
+pub(crate) use editing::EDIT_KEYS;
 
 /// Where the keys go. Panes are the default; the rest are reached with control and an arrow,
 /// and `esc` comes back. Overlays and the search bar sit on top of this rather than in it:

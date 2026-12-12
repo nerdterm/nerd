@@ -870,6 +870,10 @@ pub struct Save {
 
 /// Runs off the loop: the disk is checked against the save's base, the full stamp and the hash, then written.
 pub fn save(s: &Save) -> Result<Stamp, Refused> {
+    // a text grown past the limit in the editor would write a file no buffer can read back
+    if s.bytes.len() as u64 > MAX {
+        return Err(Refused::Failed(TOO_LARGE.into()));
+    }
     match s.base {
         Some(base) => match Stamp::read(&s.path) {
             Ok((now, _)) if now == base => {}
@@ -1182,6 +1186,18 @@ pub(crate) mod tests {
         assert_eq!(Buffer::open(&bin).err().as_deref(), Some(NOT_TEXT));
         std::fs::write(&bin, b"a\0b").unwrap();
         assert_eq!(Buffer::open(&bin).err().as_deref(), Some(NOT_TEXT));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_text_grown_past_the_limit_is_not_saved_and_says_why() {
+        let d = tmp("grown");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "a\n").unwrap();
+        let b = Buffer::open(&f).unwrap();
+        let big = Save { path: f.clone(), bytes: vec![b'a'; MAX as usize + 1], base: Some(b.disk), serial: b.serial() };
+        assert_eq!(save(&big).map(|_| ()), Err(Refused::Failed(TOO_LARGE.into())));
+        assert_eq!(std::fs::read(&f).unwrap(), b"a\n", "the file stays as it was");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -24,6 +24,19 @@ pub(super) fn save_failed(s: &Save) -> Option<Saved> {
     Some((s.path.clone(), s.serial, Err(Refused::Failed("the save failed; the log says why".into()))))
 }
 
+/// The editor's keys for the keys help (⌥+K); `edit_key` is what they do.
+pub(crate) const EDIT_KEYS: &[(&str, &str)] = &[
+    ("click in the text", "the caret goes there and the keys come to the text"),
+    ("⌃+S", "save"),
+    ("⌃+Z, ⌃+Y", "undo, redo (also ⌃+shift+Z or ⌘+shift+Z where the terminal tells it apart)"),
+    ("⌃+C, ⌃+X, ⌃+V", "copy, cut (the line when nothing is selected), paste"),
+    ("⌃+A, ⌃+E", "start, end of the line; ⌘+← and ⌘+→ in Ghostty"),
+    ("⌃+U", "delete to the start of the line; ⌘+backspace in Ghostty"),
+    ("⌘+A", "select all, where the terminal passes it"),
+    ("shift with a move", "select"),
+    ("esc", "clear the selection, then back to the tree"),
+];
+
 /// The keys of a chord: Control, or Command where the terminal passes it, never with Option.
 fn chord(k: &KeyEvent) -> Option<char> {
     let held = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) && !k.modifiers.contains(KeyModifiers::ALT);
