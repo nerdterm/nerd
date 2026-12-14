@@ -143,8 +143,22 @@ pub fn copy(text: &str) -> Vec<u8> {
 pub fn paste() -> Option<String> {
     #[cfg(not(test))]
     {
-        let out = pbpaste().stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        use std::io::Read as _;
+        // ceiling: more than the editor's largest file, or a clipboard not handed over within two seconds, is not pasted.
+        let mut child = pbpaste().stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+        let out = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = out.take(crate::edit::MAX + 1).read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2)).ok().filter(|b| b.len() as u64 <= crate::edit::MAX);
+        if got.is_none() {
+            let _ = child.kill();
+        }
+        let ok = child.wait().is_ok_and(|s| s.success());
+        got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
     // a test run reads its own clipboard, never the human's
     #[cfg(test)]
@@ -153,7 +167,7 @@ pub fn paste() -> Option<String> {
 
 // Without a UTF-8 character type (a server started with no LANG) pbcopy and pbpaste turn Cyrillic into `?`.
 fn pbcopy() -> std::process::Command {
-    let mut c = crate::spawn::cmd("pbcopy");
+    let mut c = crate::spawn::cmd("/usr/bin/pbcopy");
     c.env("LC_CTYPE", "UTF-8");
     c
 }

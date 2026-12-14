@@ -448,7 +448,7 @@ impl App {
         } else {
             b.saving = Some(key.clone());
             b.seal();
-            self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() });
+            self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: Some(b.disk), mode: b.mode, serial: b.serial() });
             return;
         };
         self.edit_said = Some((key, said.into(), Some(Instant::now() + SAID)));
@@ -621,7 +621,7 @@ impl App {
         let Some(b) = self.edits.get_mut(&key).filter(|b| b.saving.is_none()) else { return };
         b.saving = Some(key.clone());
         b.seal();
-        self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: None, serial: b.serial() });
+        self.saves.ask(Save { path: key.clone(), bytes: b.bytes(), base: None, mode: b.mode, serial: b.serial() });
     }
 
     /// The editor's last row, `width` cells: where the caret is and whether the file is saved, and the two keys that
@@ -889,7 +889,7 @@ impl App {
     pub(super) fn save_all(&mut self, next: Option<Box<Pending>>) {
         let mut failed = Vec::new();
         for b in self.edits.values_mut().filter(|b| b.dirty() && b.saving.is_none()) {
-            let s = Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() };
+            let s = Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), mode: b.mode, serial: b.serial() };
             match crate::edit::save(&s) {
                 Ok(stamp) => b.saved_as(s.serial, stamp),
                 Err(e) => {

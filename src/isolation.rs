@@ -486,9 +486,10 @@ fn text(p: &Places, files: &Files, network: &Network, cwd: &Path, msock: &Path, 
     let root = canon(&p.root);
     let tmp = canon(&p.tmp);
     let msock = quote(&canon(msock))?;
-    let esock = p.esock.as_ref().map(|e| quote(&canon(e)).map(|e| format!(" (literal {e})"))).transpose()?.unwrap_or_default();
-    // Only its folder is resolved: a link planted at the mux path must not become what the allows name.
-    let mux = p.mux.as_ref().map(|m| quote(&canon(m.parent().unwrap_or(Path::new("/"))).join(m.file_name().unwrap_or_default()))).transpose()?;
+    // Only its folder is resolved: a link planted at the editor socket's or the mux path must not become what the allows name.
+    let in_folder = |s: &PathBuf| quote(&canon(s.parent().unwrap_or(Path::new("/"))).join(s.file_name().unwrap_or_default()));
+    let esock = p.esock.as_ref().map(|e| in_folder(e).map(|e| format!(" (literal {e})"))).transpose()?.unwrap_or_default();
+    let mux = p.mux.as_ref().map(in_folder).transpose()?;
     let mux_allow = |op: &str| mux.as_ref().map_or(String::new(), |m| format!("(allow {op} (subpath {m}))\n"));
     let tmp_re = crate::plugins::regex_escape(&tmp.to_string_lossy());
     // Where tmux, Zellij, screen and shared daemons (Codex's) keep sockets other programs trust: a pane may neither plant nor reach one there.
@@ -1948,6 +1949,19 @@ mod tests {
         assert!(!d.join("home/.ssh/x").exists());
         let none = text(&Places { mux: None, ..places(&d) }, &Files::Folder, &Network::Open, &d.join("work"), Path::new("/tmp/none.msock"), None).unwrap();
         assert!(!none.contains("/nm2"), "no folder made, no allow: {none}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_link_at_the_editor_socket_path_is_not_what_the_profile_opens() {
+        let d = scratch("esocklink");
+        std::fs::create_dir_all(d.join("tmp")).unwrap();
+        std::fs::write(d.join("tmp/other.sock"), "").unwrap();
+        std::os::unix::fs::symlink(d.join("tmp/other.sock"), d.join("tmp/e.sock")).unwrap();
+        for network in [Network::Open, Network::None] {
+            let profile = text(&Places { esock: Some(d.join("tmp/e.sock")), ..places(&d) }, &Files::Folder, &network, &d.join("work"), Path::new("/tmp/none.msock"), None).unwrap();
+            assert!(profile.contains(&format!(" (literal {})", quote(&canon(&d.join("tmp")).join("e.sock")).unwrap())) && !profile.contains("other.sock"), "{profile}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

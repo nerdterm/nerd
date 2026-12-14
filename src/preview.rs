@@ -949,12 +949,14 @@ pub fn is_text(head: &[u8], path: &Path) -> bool {
 /// `is_text` for the file at `path`, read here: a folder, something not a regular file, one that cannot be read or
 /// one over `TEXT_MAX` is not.
 pub fn file_is_text(path: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(path) else { return false };
-    if !md.is_file() || md.len() > TEXT_MAX {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Opened without waiting, and judged by what was opened: a pane may swap the file for a pipe after a check by name.
+    let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK).open(path) else { return false };
+    if !f.metadata().is_ok_and(|md| md.is_file() && md.len() <= TEXT_MAX) {
         return false;
     }
     let mut head = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(SNIFF as u64).read_to_end(&mut head)).is_ok() && is_text(&head, path)
+    f.take(SNIFF as u64).read_to_end(&mut head).is_ok() && is_text(&head, path)
 }
 
 /// A path that names an SVG file.
@@ -1473,6 +1475,9 @@ mod tests {
         assert!(!file_is_text(&huge), "over 10 MB stays in the preview");
         assert!(!file_is_text(&d), "a folder");
         assert!(!file_is_text(&d.join("gone.txt")), "a file that is not there");
+        let pipe = d.join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(!file_is_text(&pipe), "a pipe with no writer is not waited on");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -26,6 +26,7 @@ pub const TAB: usize = 4;
 pub const TOO_LARGE: &str = "too large to edit in nerd: 4 MiB is the limit; choose nvim or vim in Settings → Editor";
 pub const NOT_TEXT: &str = "not UTF-8 text";
 pub const READ_ONLY: &str = "read-only file";
+pub const MOVED: &str = "its folder is not where it was";
 
 /// How a line ends; the last line of a buffer ends in `None`, which is a file with no final newline when it is not empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +82,12 @@ impl Stamp {
     /// The file at `path` now, and its bytes; it must be a regular file no larger than `MAX`, else the error is
     /// `FileTooLarge`: every buffer is built or read again through here, so none ever holds part of a file.
     pub fn read(path: &Path) -> std::io::Result<(Stamp, Vec<u8>)> {
-        let mut f = std::fs::File::open(path)?;
+        let (dir, name) = home(path)?;
+        Stamp::read_in(&dir, &name)
+    }
+
+    fn read_in(dir: &std::fs::File, name: &std::ffi::CStr) -> std::io::Result<(Stamp, Vec<u8>)> {
+        let mut f = open_in(dir, name, nix::libc::O_RDONLY, 0)?;
         let md = f.metadata()?;
         if !md.is_file() {
             return Err(std::io::Error::other("not a regular file"));
@@ -93,6 +99,37 @@ impl Stamp {
         }
         Ok((Stamp::of(&md, &bytes), bytes))
     }
+}
+
+/// The folder of the canonical `path`, opened, and the file's name in it. Every read and write of a buffer's file goes
+/// through this handle, so a link put where the folder was, or the folder moved, is refused (`MOVED`, as not found)
+/// and never followed out of the project.
+fn home(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::CString)> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let moved = || std::io::Error::new(std::io::ErrorKind::NotFound, MOVED);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Err(moved()) };
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| moved())?;
+    let d = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY).open(dir)?;
+    let mut real = [0u8; nix::libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included, into the buffer.
+    if unsafe { nix::libc::fcntl(d.as_raw_fd(), nix::libc::F_GETPATH, real.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let real = std::ffi::CStr::from_bytes_until_nul(&real).map_err(|_| moved())?;
+    if real.to_bytes() != dir.as_os_str().as_bytes() {
+        return Err(moved());
+    }
+    Ok((d, name))
+}
+
+/// `name` in the opened folder `dir`: never through a link at the name, and never waiting on a pipe put there.
+fn open_in(dir: &std::fs::File, name: &std::ffi::CStr, flags: i32, mode: u32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let flags = flags | nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY;
+    // SAFETY: both arguments live for the call; the new descriptor is owned by the File.
+    let fd = unsafe { nix::libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode as nix::libc::c_uint) };
+    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { std::fs::File::from_raw_fd(fd) }) }
 }
 
 /// FNV-1a: the same in every build, so a stamp written to unsaved.json compares after an update.
@@ -256,7 +293,7 @@ struct Step {
 
 impl Step {
     fn size(&self) -> usize {
-        self.removed.iter().chain(&self.inserted).map(|l| l.text.len() + 8).sum::<usize>() + 64
+        self.removed.iter().chain(&self.inserted).map(|l| l.text.len() + std::mem::size_of::<Line>()).sum::<usize>() + 64
     }
 }
 
@@ -289,6 +326,8 @@ pub struct Buffer {
     pub bar: Option<Bar>,
     /// The file as last read while it differed from `disk`: the next look reads it again only once it moved on.
     checked: Option<Stamp>,
+    /// The file's permission bits when it was opened, for Save again; owner-only when not known.
+    pub mode: u32,
 }
 
 /// What the bar over an unsaved buffer says happened to its file on disk.
@@ -319,7 +358,8 @@ impl Buffer {
         if nix::unistd::access(&real, nix::unistd::AccessFlags::W_OK).is_err() {
             return Err(READ_ONLY.into());
         }
-        Buffer::from_bytes(real, &bytes, stamp).map_err(String::from)
+        let mode = std::fs::metadata(&real).map_or(0o600, |m| m.mode() & 0o777);
+        Buffer::from_bytes(real, &bytes, stamp).map(|b| Buffer { mode, ..b }).map_err(String::from)
     }
 
     /// A buffer of `bytes`, the file at `path` as `disk` saw it.
@@ -331,7 +371,7 @@ impl Buffer {
     pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
         let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
         let base = serial();
-        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None };
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None, mode: 0o600 };
         b.rescan(0);
         b
     }
@@ -349,7 +389,7 @@ impl Buffer {
             return Looked::Same;
         }
         let had = self.bar;
-        let md = match std::fs::metadata(&self.path) {
+        let md = match home(&self.path).and_then(|(dir, name)| open_in(&dir, &name, nix::libc::O_RDONLY, 0)).and_then(|f| f.metadata()) {
             Ok(md) => md,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !self.dirty() {
@@ -742,9 +782,16 @@ fn byte_at(s: &str, ch: usize) -> usize {
     s.char_indices().nth(ch).map_or(s.len(), |(i, _)| i)
 }
 
-/// A character's columns on screen, at column `x`: a tab to the next stop, a control character one.
+/// A character's columns on screen, at column `x`: a tab to the next stop; a control character or one that does not
+/// show (a zero-width space, a direction mark) one, drawn as a dot, so no text is edited or saved unseen.
 pub fn width(c: char, x: usize) -> usize {
-    if c == '\t' { TAB - x % TAB } else { unicode_width::UnicodeWidthChar::width(c).unwrap_or(1) }
+    if c == '\t' {
+        TAB - x % TAB
+    } else if crate::render::is_spoofing(c) {
+        1
+    } else {
+        unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+    }
 }
 
 /// The columns before character `ch` of `text`.
@@ -814,7 +861,7 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
                     if k == '\t' || !whole {
                         let n = (x + wd).min(c.left + cols) - x.max(c.left);
                         cells.set_stringn(at, y, " ".repeat(n), n, st);
-                    } else if k.is_control() {
+                    } else if crate::render::is_spoofing(k) {
                         cells.set_stringn(at, y, "·", 1, st.fg(theme.faint));
                     } else {
                         let mut tmp = [0u8; 4];
@@ -864,6 +911,8 @@ pub struct Save {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub base: Option<Stamp>,
+    /// The permission bits a file written anew gets.
+    pub mode: u32,
     /// The serial of the text the bytes are.
     pub serial: u64,
 }
@@ -874,31 +923,32 @@ pub fn save(s: &Save) -> Result<Stamp, Refused> {
     if s.bytes.len() as u64 > MAX {
         return Err(Refused::Failed(TOO_LARGE.into()));
     }
-    match s.base {
-        Some(base) => match Stamp::read(&s.path) {
-            Ok((now, _)) if now == base => {}
-            Ok(_) => return Err(Refused::Changed),
-            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => return Err(Refused::Changed),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Deleted),
-            Err(e) => return Err(Refused::Failed(e.to_string())),
-        },
-        None => {
-            if s.path.exists() {
-                return Err(Refused::Changed);
-            }
-            let dir = s.path.parent().unwrap_or(Path::new("/"));
-            if !dir.is_dir() {
-                return Err(Refused::Failed("its folder is gone".into()));
-            }
-            return create(&s.path, &s.bytes).map_err(|e| Refused::Failed(e.to_string()));
-        }
+    let failed = |e: std::io::Error| Refused::Failed(e.to_string());
+    // one handle on the folder for the check and the write: the path is not resolved a second time between them
+    let (dir, name) = match home(&s.path) {
+        Ok(h) => h,
+        Err(e) if s.base.is_some() && e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Deleted),
+        Err(e) => return Err(failed(e)),
+    };
+    let Some(base) = s.base else {
+        return match create(&dir, &name, &s.bytes, s.mode) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Refused::Changed),
+            done => done.map_err(failed),
+        };
+    };
+    match Stamp::read_in(&dir, &name) {
+        Ok((now, _)) if now == base => {}
+        Ok(_) => return Err(Refused::Changed),
+        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => return Err(Refused::Changed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refused::Deleted),
+        Err(e) => return Err(failed(e)),
     }
-    write(&s.path, &s.bytes).map_err(|e| Refused::Failed(e.to_string()))
+    write_in(&dir, &name, &s.bytes).map_err(failed)
 }
 
-/// The file at `path` anew, for Save again after it was deleted.
-fn create(path: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(path)?;
+/// The file anew in its folder, for Save again after it was deleted; never over a file or a link that is there.
+fn create(dir: &std::fs::File, name: &std::ffi::CStr, bytes: &[u8], mode: u32) -> std::io::Result<Stamp> {
+    let mut f = open_in(dir, name, nix::libc::O_WRONLY | nix::libc::O_CREAT | nix::libc::O_EXCL, mode & 0o777)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(Stamp::of(&f.metadata()?, bytes))
@@ -914,16 +964,33 @@ pub fn in_place(nlink: u64, owner: u32, me: u32, dir_writable: bool) -> bool {
 /// extended attributes), renamed over it; or in place when `in_place` says so or the metadata cannot be copied.
 /// The stamp is the written file's own, never a read of the path after.
 // ceiling: a rename gives the file a new inode, so a `tail -f` or an editor watching the old one sees nothing new; in place can leave half a file on power loss.
-pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
-    let md = std::fs::metadata(path)?;
-    let dir = path.parent().unwrap_or(Path::new("/"));
-    let dir_ok = nix::unistd::access(dir, nix::unistd::AccessFlags::W_OK).is_ok();
+#[cfg(test)]
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::io::Result<Stamp> {
+    let (dir, name) = home(path)?;
+    write_in(&dir, &name, bytes)
+}
+
+fn write_in(dir: &std::fs::File, name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<Stamp> {
+    use std::os::fd::AsRawFd as _;
+    let src = open_in(dir, name, nix::libc::O_RDONLY, 0)?;
+    let md = src.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    // SAFETY: the descriptor is open and the name is a NUL-terminated literal.
+    let dir_ok = unsafe { nix::libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), nix::libc::W_OK, 0) } == 0;
     if !in_place(md.nlink(), md.uid(), crate::policy::owner_uid(), dir_ok)
-        && let Some(done) = atomic(path, dir, bytes)?
+        && let Some(done) = atomic(dir, name, &src, bytes)?
     {
         return Ok(done);
     }
-    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+    // opened without cutting it, and cut only once it is seen to be the file that was read
+    let mut f = open_in(dir, name, nix::libc::O_WRONLY, 0)?;
+    let now = f.metadata()?;
+    if (now.dev(), now.ino()) != (md.dev(), md.ino()) {
+        return Err(std::io::Error::other("the file was replaced while it was saved"));
+    }
+    f.set_len(0)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(Stamp::of(&f.metadata()?, bytes))
@@ -939,13 +1006,11 @@ thread_local! {
 
 /// The rename write; None when the metadata could not be copied, so the caller writes in place. The temp file never
 /// outlives a failure.
-fn atomic(path: &Path, dir: &Path, bytes: &[u8]) -> std::io::Result<Option<Stamp>> {
+fn atomic(dir: &std::fs::File, name: &std::ffi::CStr, src: &std::fs::File, bytes: &[u8]) -> std::io::Result<Option<Stamp>> {
     use std::os::fd::AsRawFd;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let n = TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.nerd-tmp-{}-{n}", std::process::id()));
-    let src = std::fs::File::open(path)?;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(&tmp)?;
+    let tmp = std::ffi::CString::new(format!(".{}.nerd-tmp-{}-{n}", name.to_string_lossy(), std::process::id())).map_err(std::io::Error::other)?;
+    let mut f = open_in(dir, &tmp, nix::libc::O_WRONLY | nix::libc::O_CREAT | nix::libc::O_EXCL, 0o600)?;
     let done = (|| {
         // SAFETY: both descriptors are open for the call; a null state is allowed.
         let copied = unsafe { nix::libc::fcopyfile(src.as_raw_fd(), f.as_raw_fd(), std::ptr::null_mut(), nix::libc::COPYFILE_METADATA) };
@@ -958,11 +1023,18 @@ fn atomic(path: &Path, dir: &Path, bytes: &[u8]) -> std::io::Result<Option<Stamp
         }
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+        // SAFETY: the folder is open and both names are NUL-terminated.
+        if unsafe { nix::libc::renameat(dir.as_raw_fd(), tmp.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(Some(Stamp::of(&f.metadata()?, bytes)))
     })();
     if !matches!(done, Ok(Some(_))) {
-        let _ = std::fs::remove_file(&tmp);
+        // SAFETY: as above. The flags go first: a copied "locked" flag would keep the temp file from being removed.
+        unsafe {
+            nix::libc::fchflags(f.as_raw_fd(), 0);
+            nix::libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0);
+        }
     }
     if matches!(done, Ok(None)) {
         crate::log::warn("save: the file's metadata could not be copied; written in place");
@@ -1195,7 +1267,7 @@ pub(crate) mod tests {
         let f = d.join("a.txt");
         std::fs::write(&f, "a\n").unwrap();
         let b = Buffer::open(&f).unwrap();
-        let big = Save { path: f.clone(), bytes: vec![b'a'; MAX as usize + 1], base: Some(b.disk), serial: b.serial() };
+        let big = Save { path: f.clone(), bytes: vec![b'a'; MAX as usize + 1], base: Some(b.disk), mode: b.mode, serial: b.serial() };
         assert_eq!(save(&big).map(|_| ()), Err(Refused::Failed(TOO_LARGE.into())));
         assert_eq!(std::fs::read(&f).unwrap(), b"a\n", "the file stays as it was");
         let _ = std::fs::remove_dir_all(&d);
@@ -1239,8 +1311,93 @@ pub(crate) mod tests {
         assert!(b.dirty(), "a typing step that grew after its save is not what was written");
     }
 
+    fn typed(f: &Path) -> Buffer {
+        let mut b = Buffer::open(f).unwrap();
+        b.edit(Pos::default(), Pos::default(), "x", Pos::default(), true);
+        b
+    }
+
+    #[test]
+    fn a_character_that_does_not_show_takes_a_cell() {
+        assert_eq!(col_of("a\u{200b}\u{202e}b", 3), 3, "a zero-width space and a direction mark, one cell each");
+        assert_eq!(col_of("a\u{7}b", 2), 2);
+    }
+
+    #[test]
+    fn a_pipe_put_where_the_file_was_is_never_waited_on() {
+        let d = tmp("pipe");
+        let f = d.join("a.txt");
+        std::fs::write(&f, "a\n").unwrap();
+        let mut b = typed(&f);
+        std::fs::remove_file(&f).unwrap();
+        nix::unistd::mkfifo(&f, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // each of these would hang this test if the open waited for a writer
+        assert_eq!(b.look(Pos::default()), Looked::Same);
+        assert!(Stamp::read(&f).is_err());
+        assert!(matches!(save(&job(&b)), Err(Refused::Failed(_))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_link_put_where_the_folder_was_is_never_followed_out() {
+        let d = tmp("swap");
+        let (inside, outside) = (d.join("p"), d.join("outside"));
+        for dir in [&inside, &outside] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let f = inside.join("a.txt");
+        std::fs::write(&f, "mine\n").unwrap();
+        std::fs::write(outside.join("a.txt"), "theirs\n").unwrap();
+        let mut clean = Buffer::open(&f).unwrap();
+        let mut b = typed(&f);
+        std::fs::rename(&inside, d.join("away")).unwrap();
+        std::os::unix::fs::symlink(&outside, &inside).unwrap();
+        assert_eq!(clean.look(Pos::default()), Looked::Gone, "a clean buffer goes; it never takes the other file's text");
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Deleted)), "to the buffer its file is gone");
+        assert_eq!(Stamp::read(&f).unwrap_err().to_string(), MOVED, "Keep mine has nothing to keep over");
+        assert_eq!(save(&job(&b)), Err(Refused::Deleted));
+        std::fs::remove_file(outside.join("a.txt")).unwrap();
+        assert_eq!(save(&Save { base: None, ..job(&b) }), Err(Refused::Failed(MOVED.into())), "Save again writes nothing through the link");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing was made outside");
+        // a link at the file's own name is not followed either
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::rename(d.join("away"), &inside).unwrap();
+        std::fs::write(outside.join("o.txt"), "theirs\n").unwrap();
+        std::fs::remove_file(&f).unwrap();
+        std::os::unix::fs::symlink(outside.join("o.txt"), &f).unwrap();
+        assert!(matches!(save(&job(&b)), Err(Refused::Failed(_))));
+        assert_eq!(save(&Save { base: None, ..job(&b) }), Err(Refused::Changed), "Save again never writes over what is there");
+        assert_eq!(std::fs::read(outside.join("o.txt")).unwrap(), b"theirs\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_again_keeps_the_mode_and_a_locked_file_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tmp("mode");
+        let f = d.join("key.txt");
+        std::fs::write(&f, "k=v\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let b = typed(&f);
+        std::fs::remove_file(&f).unwrap();
+        save(&Save { base: None, ..job(&b) }).unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o600, "a closed file comes back as closed as it was");
+        let mut b = typed(&f);
+        let c = std::ffi::CString::new(f.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { nix::libc::chflags(c.as_ptr(), nix::libc::UF_IMMUTABLE) }, 0);
+        let (now, _) = Stamp::read(&f).unwrap();
+        b.rebase(now);
+        assert!(save(&job(&b)).is_err(), "a locked file is not written");
+        // SAFETY: as above.
+        assert_eq!(unsafe { nix::libc::chflags(c.as_ptr(), 0) }, 0);
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("key.txt")], "no temp file with the unsaved text stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn job(b: &Buffer) -> Save {
-        Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() }
+        Save { path: b.path.clone(), bytes: b.bytes(), base: Some(b.disk), mode: b.mode, serial: b.serial() }
     }
 
     #[test]
@@ -1366,7 +1523,7 @@ pub(crate) mod tests {
         assert_eq!(b.bytes(), b"mine one\ntwo\n", "the unsaved text stays");
         let (now, _) = Stamp::read(&f).unwrap();
         b.rebase(now);
-        assert_eq!(save(&Save { path: f.clone(), bytes: b.bytes(), base: Some(b.disk), serial: b.serial() }).map(|_| ()), Ok(()), "Keep mine: the next save writes");
+        assert_eq!(save(&Save { path: f.clone(), bytes: b.bytes(), base: Some(b.disk), mode: b.mode, serial: b.serial() }).map(|_| ()), Ok(()), "Keep mine: the next save writes");
         std::fs::remove_file(&f).unwrap();
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Deleted)));
         let mut clean = Buffer::from_bytes(f.clone(), b"x", Stamp::default()).unwrap();

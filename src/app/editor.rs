@@ -67,6 +67,12 @@ fn link_file(link: &crate::links::Link, cwd: &Path) -> Option<(PathBuf, Option<u
     crate::preview::file_is_text(&file).then_some((file, *line))
 }
 
+/// Whether the path still names the socket nerd bound there, not a link or another socket put in its place.
+fn same_node((path, dev, ino): &(PathBuf, u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (*dev, *ino))
+}
+
 /// The editors nerd starts: nvim, and vim, which vi is on macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EditorKind {
@@ -263,6 +269,8 @@ pub(super) struct Editors {
     rx: Receiver<Said>,
     /// The editor socket listens: editors started now are told to connect.
     on: bool,
+    /// The socket's path with its device and inode as bound: an editor is sent there only while that is what the path names.
+    node: Option<(PathBuf, u64, u64)>,
     /// Why it does not: the line on top of the preview.
     off: Option<String>,
     /// The notice that an editor is not supported was shown.
@@ -299,6 +307,7 @@ impl Editors {
             tx,
             rx,
             on: false,
+            node: None,
             off: None,
             told: false,
             since: crate::hook::now(),
@@ -361,6 +370,9 @@ impl App {
 
     /// Editors connect to `listener` from now on.
     pub fn listen_editors(&mut self, listener: std::os::unix::net::UnixListener) {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = listener.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
+        self.editors.node = path.and_then(|p| std::fs::symlink_metadata(&p).ok().map(|m| (p, m.dev(), m.ino())));
         crate::esock::listen(listener, self.editors.tx.clone(), self.bell.clone());
         self.editors.on = true;
     }
@@ -567,7 +579,9 @@ impl App {
             return None;
         }
         let (setting, unsupported) = editor_setting(&self.cfg.editor, found);
-        let argv = editor_argv(&user_shell(), &setting, line, path, self.editors.on);
+        // A pane that may write the state folder can put its own socket at the path: that editor gets no channel.
+        let ours = self.editors.on && self.editors.node.as_ref().is_none_or(same_node);
+        let argv = editor_argv(&user_shell(), &setting, line, path, ours);
         let pane = self.spawn_pane(cwd, argv, iso)?;
         let id = pane.id;
         let e = &mut self.spaces[si].files.editors;
@@ -576,8 +590,10 @@ impl App {
         e.shown.insert(id, PathBuf::from(path));
         let now = Instant::now();
         self.editors.started.insert(id, now);
-        if self.editors.on {
+        if ours {
             self.editors.waiting.insert(id, now);
+        } else if self.editors.on {
+            crate::log::warn(&format!("pane {id}: its editor gets no channel: the editor socket's path no longer names nerd's socket"));
         } else {
             crate::log::warn(&format!("pane {id}: its editor gets no channel: the editor socket is off"));
         }
@@ -1328,6 +1344,24 @@ mod tests {
             assert_eq!(app.block_target(Path::new("/d/a.txt")), Some(3), "none fits: the focused one, which says why");
             assert_eq!(app.unreachable(3).as_deref(), Some(WIDER));
         });
+    }
+
+    #[test]
+    fn an_editor_is_sent_to_the_socket_only_while_the_path_names_the_one_nerd_bound() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = short_dir();
+        let sock = dir.join("e.sock");
+        let _ours = crate::esock::bind(&sock).unwrap();
+        let m = std::fs::symlink_metadata(&sock).unwrap();
+        let node = (sock.clone(), m.dev(), m.ino());
+        assert!(same_node(&node));
+        let _theirs = std::os::unix::net::UnixListener::bind(dir.join("x.sock")).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        std::os::unix::fs::symlink(dir.join("x.sock"), &sock).unwrap();
+        assert!(!same_node(&node), "a link put in its place");
+        std::fs::remove_file(&sock).unwrap();
+        assert!(!same_node(&node), "gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
