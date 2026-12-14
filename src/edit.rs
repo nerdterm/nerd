@@ -851,9 +851,21 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
         let plain = Style::default().fg(theme.text);
         let runs = if line.text.len() > LONG { vec![(line.text.as_str(), plain)] } else { crate::preview::runs(&line.text, b.lang(), b.carry(i), theme) };
         let (mut x, mut ch) = (0usize, 0usize);
+        // Where the last character was drawn whole: a combining mark after it joins its cell.
+        let mut last = None;
         for (seg, st) in runs {
             for k in seg.chars() {
                 let wd = width(k, x);
+                if wd == 0 {
+                    // ceiling: a cell holds its character and marks up to 32 bytes; more marks on one character are not drawn.
+                    if let Some(cell) = last.and_then(|at| cells.cell_mut((at, y))).filter(|cell| cell.symbol().len() + k.len_utf8() <= 32) {
+                        let joined = format!("{}{k}", cell.symbol());
+                        cell.set_symbol(&joined);
+                    }
+                    ch += 1;
+                    continue;
+                }
+                last = None;
                 let st = if chosen(Pos::new(i, ch)) { picked(st) } else { st };
                 if x + wd > c.left && x < c.left + cols {
                     let at = x0 + x.saturating_sub(c.left) as u16;
@@ -866,6 +878,7 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
                     } else {
                         let mut tmp = [0u8; 4];
                         cells.set_stringn(at, y, k.encode_utf8(&mut tmp), wd, st);
+                        last = Some(at);
                     }
                 }
                 x += wd;
@@ -1315,6 +1328,16 @@ pub(crate) mod tests {
         let mut b = Buffer::open(f).unwrap();
         b.edit(Pos::default(), Pos::default(), "x", Pos::default(), true);
         b
+    }
+
+    #[test]
+    fn a_combining_mark_is_drawn_on_the_character_before_it_and_one_that_does_not_show_as_a_dot() {
+        let b = Buffer::from_bytes(PathBuf::from("/x/a.txt"), "e\u{301}a\u{200b}b".as_bytes(), Stamp::default()).unwrap();
+        let area = ratatui::layout::Rect::new(0, 0, 20, 3);
+        let mut cells = ratatui::buffer::Buffer::empty(area);
+        draw(&mut cells, area, &b, &Caret::default(), false, "", &crate::render::Theme::dark());
+        let row: Vec<&str> = (2..6).map(|x| cells[(x, 0)].symbol()).collect();
+        assert_eq!(row, ["e\u{301}", "a", "·", "b"]);
     }
 
     #[test]
