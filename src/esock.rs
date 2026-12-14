@@ -145,12 +145,22 @@ pub enum Said {
     Gone { pane: PaneId, conn: u64, why: Option<String> },
 }
 
+/// The editor socket as bound: its listener, and its path with the device and inode it had right after the bind.
+#[derive(Debug)]
+pub struct Bound {
+    pub listener: UnixListener,
+    pub node: Option<(std::path::PathBuf, u64, u64)>,
+}
+
 /// Binds the editor socket, chmod 0600; refused when its path does not fit a unix socket.
-pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+pub fn bind(path: &Path) -> std::io::Result<Bound> {
+    use std::os::unix::fs::MetadataExt as _;
     if path.as_os_str().len() >= SUN_PATH {
         return Err(std::io::Error::other(format!("its path is {} bytes, {SUN_PATH} or more", path.as_os_str().len())));
     }
-    crate::plugins::bind(path)
+    let listener = crate::plugins::bind(path)?;
+    let node = std::fs::symlink_metadata(path).ok().map(|m| (path.to_path_buf(), m.dev(), m.ino()));
+    Ok(Bound { listener, node })
 }
 
 /// Hands every connection of the owner's to the loop, with its peer's pid, at most `WAITING` at a time; the loop decides.
@@ -735,7 +745,7 @@ mod tests {
         let _removed = Removed(dir.clone());
         let sock = dir.join("e.sock");
         let (tx, rx) = std::sync::mpsc::channel();
-        listen(bind(&sock).unwrap(), tx, crate::bell::new().0);
+        listen(bind(&sock).unwrap().listener, tx, crate::bell::new().0);
         let peers: Vec<UnixStream> = (0..100).map(|_| UnixStream::connect(&sock).unwrap()).collect();
         let until = Instant::now() + Duration::from_secs(2);
         let mut closed = 0;

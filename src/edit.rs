@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -110,13 +110,23 @@ fn home(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::CString)> {
     let moved = || std::io::Error::new(std::io::ErrorKind::NotFound, MOVED);
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Err(moved()) };
     let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| moved())?;
-    let d = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_DIRECTORY).open(dir)?;
+    use std::os::fd::FromRawFd as _;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| moved())?;
+    // Opened to search, not to list: a folder without its read bit holds files that can be edited.
+    // SAFETY: a NUL-terminated path; the new descriptor is owned by the File.
+    let fd = unsafe { nix::libc::open(c.as_ptr(), nix::libc::O_SEARCH | nix::libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let d = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut real = [0u8; nix::libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included, into the buffer.
     if unsafe { nix::libc::fcntl(d.as_raw_fd(), nix::libc::F_GETPATH, real.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     let real = std::ffi::CStr::from_bytes_until_nul(&real).map_err(|_| moved())?;
+    // The data volume's own prefix names the same folder: realpath keeps it, F_GETPATH drops it.
+    let dir = dir.strip_prefix("/System/Volumes/Data").map_or(dir.to_path_buf(), |d| Path::new("/").join(d));
     if real.to_bytes() != dir.as_os_str().as_bytes() {
         return Err(moved());
     }
@@ -390,7 +400,13 @@ impl Buffer {
         }
         let had = self.bar;
         let md = match home(&self.path).and_then(|(dir, name)| open_in(&dir, &name, nix::libc::O_RDONLY, 0)).and_then(|f| f.metadata()) {
-            Ok(md) => md,
+            // a link or a pipe put at the file's name: the file is no longer what was read
+            Ok(md) if !md.is_file() => return self.replaced(had),
+            Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => return self.replaced(had),
+            Ok(md) => {
+                self.mode = md.mode() & 0o777;
+                md
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !self.dirty() {
                     return Looked::Gone;
@@ -434,6 +450,14 @@ impl Buffer {
             return Looked::Gone;
         }
         Looked::Reloaded
+    }
+
+    fn replaced(&mut self, had: Option<Bar>) -> Looked {
+        if !self.dirty() {
+            return Looked::Gone;
+        }
+        self.bar = Some(Bar::Changed);
+        if had == self.bar { Looked::Same } else { Looked::Bar }
     }
 
     pub fn lang(&self) -> Lang {
@@ -1043,6 +1067,8 @@ fn atomic(dir: &std::fs::File, name: &std::ffi::CStr, src: &std::fs::File, bytes
         Ok(Some(Stamp::of(&f.metadata()?, bytes)))
     })();
     if !matches!(done, Ok(Some(_))) {
+        // Emptied first: where a copied access list forbids removing it, no unsaved text stays in it.
+        let _ = f.set_len(0);
         // SAFETY: as above. The flags go first: a copied "locked" flag would keep the temp file from being removed.
         unsafe {
             nix::libc::fchflags(f.as_raw_fd(), 0);
@@ -1355,7 +1381,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&f).unwrap();
         nix::unistd::mkfifo(&f, nix::sys::stat::Mode::S_IRWXU).unwrap();
         // each of these would hang this test if the open waited for a writer
-        assert_eq!(b.look(Pos::default()), Looked::Same);
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Changed)), "the file is no longer what was read");
         assert!(Stamp::read(&f).is_err());
         assert!(matches!(save(&job(&b)), Err(Refused::Failed(_))));
         let _ = std::fs::remove_dir_all(&d);
@@ -1395,13 +1421,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_listed_and_the_data_volume_s_own_path_are_still_the_file_s_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tmp("search");
+        let f = d.join("in").join("a.txt");
+        std::fs::create_dir(d.join("in")).unwrap();
+        std::fs::write(&f, "a\n").unwrap();
+        std::fs::set_permissions(d.join("in"), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let b = typed(&f);
+        assert!(save(&job(&b)).is_ok(), "searched, not listed");
+        std::fs::set_permissions(d.join("in"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data = Path::new("/System/Volumes/Data").join(f.strip_prefix("/").unwrap());
+        if data.exists() {
+            assert!(Stamp::read(&data).is_ok(), "the same folder under the data volume's prefix");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn save_again_keeps_the_mode_and_a_locked_file_leaves_no_temp_file() {
         use std::os::unix::fs::PermissionsExt as _;
         let d = tmp("mode");
         let f = d.join("key.txt");
         std::fs::write(&f, "k=v\n").unwrap();
+        let mut b = typed(&f);
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let b = typed(&f);
+        b.look(Pos::default());
         std::fs::remove_file(&f).unwrap();
         save(&Save { base: None, ..job(&b) }).unwrap();
         assert_eq!(std::fs::metadata(&f).unwrap().mode() & 0o777, 0o600, "a closed file comes back as closed as it was");

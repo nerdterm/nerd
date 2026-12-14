@@ -370,11 +370,9 @@ impl App {
     }
 
     /// Editors connect to `listener` from now on.
-    pub fn listen_editors(&mut self, listener: std::os::unix::net::UnixListener) {
-        use std::os::unix::fs::MetadataExt as _;
-        let path = listener.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
-        self.editors.node = path.and_then(|p| std::fs::symlink_metadata(&p).ok().map(|m| (p, m.dev(), m.ino())));
-        crate::esock::listen(listener, self.editors.tx.clone(), self.bell.clone());
+    pub fn listen_editors(&mut self, bound: crate::esock::Bound) {
+        self.editors.node = bound.node;
+        crate::esock::listen(bound.listener, self.editors.tx.clone(), self.bell.clone());
         self.editors.on = true;
     }
 
@@ -581,7 +579,8 @@ impl App {
         }
         let (setting, unsupported) = editor_setting(&self.cfg.editor, found);
         // A pane that may write the state folder can put its own socket at the path: that editor gets no channel.
-        let ours = self.editors.on && self.editors.node.as_ref().is_none_or(same_node);
+        // ceiling: checked when the editor starts; a socket swapped in before it connects is not seen. The way past is a descriptor handed to the editor.
+        let ours = self.editors.on && (self.editors.node.as_ref().is_some_and(same_node) || cfg!(test) && self.editors.node.is_none());
         let argv = editor_argv(&user_shell(), &setting, line, path, ours);
         let pane = self.spawn_pane(cwd, argv, iso)?;
         let id = pane.id;
@@ -1355,12 +1354,9 @@ mod tests {
 
     #[test]
     fn an_editor_is_sent_to_the_socket_only_while_the_path_names_the_one_nerd_bound() {
-        use std::os::unix::fs::MetadataExt as _;
         let dir = short_dir();
         let sock = dir.join("e.sock");
-        let _ours = crate::esock::bind(&sock).unwrap();
-        let m = std::fs::symlink_metadata(&sock).unwrap();
-        let node = (sock.clone(), m.dev(), m.ino());
+        let node = crate::esock::bind(&sock).unwrap().node.unwrap();
         assert!(same_node(&node));
         let _theirs = std::os::unix::net::UnixListener::bind(dir.join("x.sock")).unwrap();
         std::fs::remove_file(&sock).unwrap();

@@ -211,8 +211,10 @@ impl Preview {
             return note("not a regular file".to_string());
         }
 
-        let mut f = match std::fs::File::open(path) {
-            Ok(f) => f,
+        // Judged again on what was opened: a pane may swap the file for a pipe after the check by name.
+        let mut f = match open_file(path) {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+            Ok(_) => return note("not a regular file".to_string()),
             Err(e) => return note(format!("failed to read: {e}")),
         };
         let mut head = Vec::new();
@@ -535,7 +537,7 @@ pub fn to_png(path: &Path) -> Option<Arc<Vec<u8>>> {
 /// With the size the page was drawn at, read from the JPEG: a `/MediaBox` read before the real one can understate it.
 fn paper(path: &Path) -> Option<(PathBuf, Option<(u32, u32)>)> {
     let mut head = Vec::new();
-    let mut f = std::fs::File::open(path).ok()?.take(IMAGE_LIMIT);
+    let mut f = open_file(path).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?.take(IMAGE_LIMIT);
     f.by_ref().take(5).read_to_end(&mut head).ok()?;
     if head != b"%PDF-" {
         return None;
@@ -946,12 +948,17 @@ pub fn is_text(head: &[u8], path: &Path) -> bool {
     ImageFormat::sniff(head).is_none() && !is_svg(path) && !head.contains(&0)
 }
 
+/// `path` opened for reading without waiting on a pipe put there, or taking a terminal put there as the server's own.
+pub(crate) fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY).open(path)
+}
+
 /// `is_text` for the file at `path`, read here: a folder, something not a regular file, one that cannot be read or
 /// one over `TEXT_MAX` is not.
 pub fn file_is_text(path: &Path) -> bool {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    // Opened without waiting, and judged by what was opened: a pane may swap the file for a pipe after a check by name.
-    let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK).open(path) else { return false };
+    // Judged by what was opened: a pane may swap the file for a pipe after a check by name.
+    let Ok(f) = open_file(path) else { return false };
     if !f.metadata().is_ok_and(|md| md.is_file() && md.len() <= TEXT_MAX) {
         return false;
     }
