@@ -6814,9 +6814,7 @@ mod tests {
         app.key(alt('z'));
         assert!(!app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed());
 
-        let Overlay::Isolation(mut w) = app.run_action(Action::Isolation, &MenuCtx::Pane(6)) else { panic!("its Isolation window") };
-        assert!(!w.restart, "a block editor is never restarted into a shell");
-        assert_eq!(w.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)), crate::isolation_ui::Out::None);
+        assert!(matches!(app.run_action(Action::Isolation, &MenuCtx::Pane(6)), Overlay::None), "a block editor keeps the isolation it started with");
         let Overlay::Isolation(w) = app.run_action(Action::Isolation, &MenuCtx::Pane(1)) else { panic!("its Isolation window") };
         assert!(w.restart, "a tab's pane keeps its restart");
         app.overlay = Overlay::None;
@@ -7120,6 +7118,20 @@ mod tests {
         assert!(app.tree().is_some(), "the closed block opens");
         assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_click_in_a_narrowed_pane_never_reaches_an_editor_wider_than_that_pane() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-narrow");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/x.rs"), "fn main() {}\n").unwrap();
+        let mut vim = app.fake_vim(5);
+        app.focus = Focus::Panes;
+        app.pane_mut(1).unwrap().isolation = crate::policy::Isolation { files: crate::policy::Files::Folder, network: crate::policy::Network::None };
+        ctrl_click(&mut app, &dir, "error at src/x.rs:12: here", 12);
+        assert!(vim_calls(&mut vim).is_empty(), "the open editor, started with the tab's wider access, is told nothing");
+        assert!(app.notice.as_deref().is_some_and(|n| n.starts_with("Not opened: the editor has wider access")), "{:?}", app.notice);
+        assert!(app.chosen().is_empty());
     }
 
     #[test]
@@ -7712,7 +7724,7 @@ mod tests {
             assert!(["Send message…", "Show inbox…", "Pane thing"].iter().all(|l| has(&tab, l)), "a tab's pane keeps them: {tab:?}");
             let block = rows(app.pane_menu(5, (1, 1)));
             assert!(mail.iter().all(|l| !has(&block, l)), "{block:?}");
-            assert!(has(&block, "Isolation…") && has(&block, "Rename pane…") && has(&block, "Close pane…"), "{block:?}");
+            assert!(!has(&block, "Isolation…") && has(&block, "Rename pane…") && has(&block, "Close pane…"), "{block:?}");
             let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(5)) else { panic!("a prompt") };
             assert!(p.note.is_empty(), "no promise of messages");
             let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(1)) else { panic!("a prompt") };

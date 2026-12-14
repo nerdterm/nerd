@@ -1049,9 +1049,9 @@ impl App {
             // Ctrl+click: a text file under the cursor opens in the block's editor, another link or path in the system;
             // nothing found behaves like a plain click.
             Action::OpenLink { id, row, col } => {
-                let found = self.shown_pane(id).and_then(|p| crate::links::link_at(p.term.screen(), row, col).map(|l| (l, p.cwd.clone())));
+                let found = self.shown_pane(id).and_then(|p| crate::links::link_at(p.term.screen(), row, col).map(|l| (l, p.cwd.clone(), p.isolation.clone())));
                 match found {
-                    Some((link, cwd)) => self.open_link(link, &cwd),
+                    Some((link, cwd, from)) => self.open_link(link, &cwd, &from),
                     None => {
                         self.word_anchor = None;
                         self.line_anchor = None;

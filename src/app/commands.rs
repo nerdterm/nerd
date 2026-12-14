@@ -1165,7 +1165,8 @@ impl App {
             ],
             view,
             mail,
-            vec![Item::new("Isolation…", Action::Isolation)],
+            // A block editor keeps the isolation it started with: a window that only changed the label would lie.
+            if tab_pane { vec![Item::new("Isolation…", Action::Isolation)] } else { Vec::new() },
             if tab_pane { plugin_group(crate::agents::Place::Pane, self.builtins) } else { Vec::new() },
             vec![
                 Item::new("Rename pane…", Action::RenamePane),
@@ -1468,7 +1469,7 @@ impl App {
             (Action::ShowInbox, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::inbox(*id, self.address(*id))),
             (Action::WhoCanWrite, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::on(self.address(*id), true)),
             (Action::WhereCanWrite, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::on(self.address(*id), false)),
-            (Action::Isolation, MenuCtx::Pane(id)) => return self.isolation_overlay(IsolationTarget::Pane(*id)),
+            (Action::Isolation, MenuCtx::Pane(id)) if !self.in_block(*id) => return self.isolation_overlay(IsolationTarget::Pane(*id)),
             (Action::IsolationNew, MenuCtx::Tab(i)) => return self.isolation_overlay(IsolationTarget::Tab(self.active, *i)),
             (Action::IsolationNew, MenuCtx::Space(i)) => return self.isolation_overlay(IsolationTarget::Space(*i)),
             (Action::NewWorktree, MenuCtx::Space(i)) => {

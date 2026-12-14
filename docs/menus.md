@@ -216,7 +216,7 @@ from (turning a plugin on, removing, installing, updating).
 - Pane menu, a group after the view group: **Send message…** (greyed for a pane with no address-shaped name),
   **Show inbox…**, **Who can write here…**, **Where it can write…**, and the greyed note "Install the hook for
   exact delivery" when the pane's agent delivers through a hook that is not this build's. Then **Isolation…** as
-  the pane's own tool. **Rename pane…** refuses a name another pane holds and asks keep or drop for a name with
+  the pane's own tool; an editor in the file block has none, as it keeps the isolation it started with. **Rename pane…** refuses a name another pane holds and asks keep or drop for a name with
   routes or waiting messages from before.
 - Space menu of a space with one pane: **Rename pane…** after **Rename space…**. The sidebar folds a lone pane into its
   space's row, so that row names the pane too; with two panes or more each has its own row and menu.

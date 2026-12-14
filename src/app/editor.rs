@@ -26,6 +26,7 @@ const STATUS: Duration = Duration::from_secs(1);
 const HELD: usize = 8;
 pub(super) const ACCOUNT: &str = "Open in editor: not in a tab set to another account";
 const WIDER: &str = "Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.";
+const NARROWER: &str = "Not opened: the editor has wider access than the pane this path is in. Open the file from the tree.";
 const READ_ONLY: &str = "opened read-only: it has a swap file (another vim, or one that crashed)";
 /// Where nvim and vim are looked for in place of an editor nerd does not support.
 const DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
@@ -866,11 +867,17 @@ impl App {
 
     /// Ctrl+click on a link in a pane whose folder is `cwd`: a text file opens in the active space's block editor at its
     /// line, as the tree's explicit opens do, the block opened if it is closed; anything else opens in the system.
-    pub(super) fn open_link(&mut self, link: crate::links::Link, cwd: &Path) {
+    pub(super) fn open_link(&mut self, link: crate::links::Link, cwd: &Path, from: &crate::policy::Isolation) {
         if let Some((path, line)) = link_file(&link, cwd) {
             let abs = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
             if let Some(no) = self.refused(&abs.to_string_lossy(), false) {
                 self.notice = Some(no.into());
+                return;
+            }
+            // A path a narrowed pane printed never reaches an editor with wider access than that pane's own.
+            let takes = self.block_target(&abs).and_then(|id| self.pane(id)).map_or_else(|| self.block_isolation(self.active), |p| p.isolation.clone());
+            if !self.nerd_editor() && !no_wider(&takes, from) {
+                self.notice = Some(NARROWER.into());
                 return;
             }
             if self.tree().is_none() {
