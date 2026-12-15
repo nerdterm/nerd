@@ -1197,17 +1197,17 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_faces_the_panes_and_the_content_the_outer_edge_on_either_side() {
+    fn the_tree_is_left_of_the_content_on_either_side_of_the_panes() {
         let body = Rect::new(10, 2, 100, 30);
         let shape = |side, folded| Shape { side, folded, ..Shape::default() };
         let s = slots(body, 34, shape(Side::Right, false), true);
         assert_eq!((s.tree, s.seam, s.content), (Rect::new(10, 2, 34, 30), Some(45), Some(Rect::new(47, 2, 63, 30))), "the block right of the panes");
         let s = slots(body, 34, shape(Side::Left, false), true);
-        assert_eq!((s.tree, s.seam, s.content), (Rect::new(76, 2, 34, 30), Some(74), Some(Rect::new(10, 2, 63, 30))), "mirrored left of them");
+        assert_eq!((s.tree, s.seam, s.content), (Rect::new(10, 2, 34, 30), Some(45), Some(Rect::new(47, 2, 63, 30))), "and the same left of them");
         let s = slots(body, 34, shape(Side::Right, true), true);
         assert_eq!((s.tree, s.content, s.seam, s.folded), (Rect::new(10, 2, 1, 30), Some(Rect::new(12, 2, 98, 30)), None, true), "folded: the strip, a gap, the content");
         let s = slots(body, 34, shape(Side::Left, true), true);
-        assert_eq!((s.tree, s.content), (Rect::new(109, 2, 1, 30), Some(Rect::new(10, 2, 98, 30))));
+        assert_eq!((s.tree, s.content), (Rect::new(10, 2, 1, 30), Some(Rect::new(12, 2, 98, 30))));
         let s = slots(body, 34, shape(Side::Right, true), false);
         assert_eq!((s.tree, s.content, s.folded), (body, None, false), "with no content the tree never folds away");
         let s = slots(Rect::new(0, 0, 40, 30), 34, shape(Side::Left, false), true);

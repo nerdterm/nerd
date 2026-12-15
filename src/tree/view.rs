@@ -533,20 +533,17 @@ pub fn frame_inner(area: Rect) -> Option<Rect> {
     (inner.width >= 3 && inner.height > 0).then_some(Rect { x: inner.x + 1, width: inner.width - 2, ..inner })
 }
 
-/// Where the block's parts go in `body`: the tree faces the panes, the content the outer edge. `content`: the
-/// block has a content part (the preview is on, or it shows an editor).
+/// Where the block's parts go in `body`: the tree left of the content, whichever side of the panes the block
+/// takes. `content`: the block has a content part (the preview is on, or it shows an editor).
 pub fn slots(body: Rect, tree_w: u16, shape: Shape, content: bool) -> Slots {
-    let right = shape.side == Side::Right;
     if content && shape.folded && body.width >= 3 {
-        let (strip, at) = if right { (body.x, body.x + 2) } else { (body.right() - 1, body.x) };
-        let content = Rect { x: at, width: body.width - 2, ..body };
-        return Slots { tree: Rect { x: strip, width: 1, ..body }, content: Some(content), folded: true, ..Slots::default() };
+        let content = Rect { x: body.x + 2, width: body.width - 2, ..body };
+        return Slots { tree: Rect { width: 1, ..body }, content: Some(content), folded: true, ..Slots::default() };
     }
     // one column of padding on each side of the seam, as inside the frame itself
     if content && body.width >= tree_w + 25 {
-        let (tree, seam, at) = if right { (body.x, body.x + tree_w + 1, body.x + tree_w + 3) } else { (body.right() - tree_w, body.right() - tree_w - 2, body.x) };
-        let content = Rect { x: at, width: body.width - tree_w - 3, ..body };
-        return Slots { tree: Rect { x: tree, width: tree_w, ..body }, content: Some(content), seam: Some(seam), ..Slots::default() };
+        let content = Rect { x: body.x + tree_w + 3, width: body.width - tree_w - 3, ..body };
+        return Slots { tree: Rect { width: tree_w, ..body }, content: Some(content), seam: Some(body.x + tree_w + 1), ..Slots::default() };
     }
     if !content || body.height < 8 {
         return Slots { tree: body, ..Slots::default() };

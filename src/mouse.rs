@@ -35,7 +35,7 @@ pub struct Hits {
     /// Border between sidebar blocks: dragging it resizes the height.
     /// Sidebar's right edge: dragging it resizes the width.
     pub sidebar_divider: Option<Rect>,
-    /// The file block's edge facing the panes: dragging it resizes the tree, or the content while the tree is folded.
+    /// The file block's edge facing the panes: dragging it resizes the half beside it, or the content while the tree is folded.
     pub tree_divider: Option<Rect>,
     /// The seam between the tree and the preview beside it: dragging it trades their widths.
     pub preview_divider: Option<Rect>,

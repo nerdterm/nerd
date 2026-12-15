@@ -7523,31 +7523,37 @@ mod tests {
             screen(&mut app);
             let (out, back) = if files_first { (KeyCode::Left, KeyCode::Right) } else { (KeyCode::Right, KeyCode::Left) };
             let rows_have_keys = |app: &App| app.focus == Focus::Tree && !app.tree().unwrap().in_preview();
+            // The rows are left of the content on either side, so left of the panes the content comes first.
+            let near_is_rows = |app: &App, near: bool| (near != files_first) == rows_have_keys(app);
             app.focus = Focus::Panes;
             app.key(shift_alt(out));
-            assert!(rows_have_keys(&app), "{files_first}: the rows face the panes");
+            assert!(near_is_rows(&app, true) && (!files_first || app.focus == Focus::Content), "{files_first}: the half beside the panes");
             app.key(shift_alt(out));
-            assert_eq!(app.focus, Focus::Content, "{files_first}: the content at the outer edge");
+            assert!(near_is_rows(&app, false) && (files_first || app.focus == Focus::Content), "{files_first}: the half at the outer edge");
             app.key(shift_alt(back));
-            assert!(rows_have_keys(&app), "{files_first}: back to the rows");
+            assert!(near_is_rows(&app, true), "{files_first}: back to the half beside the panes");
             app.key(shift_alt(back));
             assert_eq!(app.focus, Focus::Panes, "{files_first}");
             app.focus = Focus::Content;
+            if files_first {
+                app.tree_mut().unwrap().show_rows();
+                app.focus = Focus::Tree;
+            }
             app.key(shift_alt(out));
-            assert_eq!(app.focus, if files_first { Focus::Sidebar } else { Focus::Content }, "{files_first}: the sidebar, or the screen's edge");
+            assert!(if files_first { app.focus == Focus::Sidebar } else { app.focus == Focus::Content }, "{files_first}: the sidebar, or the screen's edge");
             app.key(shift_alt(KeyCode::Right));
-            assert_eq!(app.focus, Focus::Content, "{files_first}: from the sidebar, the block beside it, or the edge again");
+            assert!(if files_first { rows_have_keys(&app) } else { app.focus == Focus::Content }, "{files_first}: from the sidebar, the rows beside it, or the edge again");
 
             // The preview in place of the editor: the same order, the rows' arrows no longer the wrong way round.
             app.spaces[0].files.editors.remove(5);
             screen(&mut app);
             app.focus = Focus::Panes;
             app.key(shift_alt(out));
-            assert!(rows_have_keys(&app), "{files_first}: the rows");
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, true), "{files_first}: the half beside the panes");
             app.key(shift_alt(out));
-            assert!(app.focus == Focus::Tree && app.tree().unwrap().in_preview(), "{files_first}: the preview");
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, false), "{files_first}: the half at the outer edge");
             app.key(shift_alt(back));
-            assert!(rows_have_keys(&app), "{files_first}: and back");
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, true), "{files_first}: and back");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -7564,7 +7570,7 @@ mod tests {
         let shown = screen(&mut app);
         let pair = app.view.tree_frame.unwrap();
         let x = pair.x + 2;
-        assert!(shown.lines().any(|l| l.chars().nth(x as usize) == Some('\u{203a}')), "the strip at the edge facing the panes: {shown}");
+        assert!(shown.lines().any(|l| l.chars().nth(x as usize) == Some('\u{203a}')), "the strip at the block's left: {shown}");
         assert!(app.view.tree_rect.is_none() && app.view.preview_rect.is_some_and(|p| p.x == x + 2 && p.right() + 2 == pair.right()), "the content takes the block");
         assert_eq!(app.pointer_at(app.screen, x, pair.y + 2), crate::pointer::POINTER, "the whole strip answers a click");
         assert!(rows(app.tree_menu(file.clone(), false, (1, 1))).contains(&"Unfold file tree".to_string()));
@@ -7618,7 +7624,7 @@ mod tests {
             if files_first {
                 assert!(pair.x == a.main.x && panes.x == pair.right() + 1 && panes.right() == a.main.right(), "{pair:?} {panes:?}");
                 let tree = app.view.tree_rect.unwrap();
-                assert!(tree.right() + 2 == pair.right() && app.view.content_rect.unwrap().x == pair.x + 2, "the tree faces the panes");
+                assert!(tree.x == pair.x + 2 && app.view.content_rect.unwrap().right() + 2 == pair.right(), "the tree is left of the content here too");
                 assert_eq!(app.view.hits.tree_divider.map(|d| d.x), Some(pair.right() - 1), "the edge facing the panes drags");
             } else {
                 assert!(pair.right() == a.main.right() && panes.x == a.main.x && panes.right() + 1 == pair.x);
@@ -7756,10 +7762,10 @@ mod tests {
         };
         let edge = app.view.hits.tree_divider.unwrap();
         drag(&mut app, edge.x, edge.x + 6, edge.y + 3);
-        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (40, 60), "outward, the tree grows and the content keeps its width");
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (34, 66), "outward, the content beside the edge grows and the tree keeps its width");
         let seam = app.view.hits.preview_divider.unwrap();
         drag(&mut app, seam.x, seam.x - 4, seam.y + 3);
-        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (44, 56), "the seam trades the halves' widths");
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (30, 70), "the seam trades the halves' widths");
         app.cfg_save_pending = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

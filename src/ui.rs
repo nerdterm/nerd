@@ -103,7 +103,7 @@ pub fn areas(app: &App, full: Rect) -> Areas {
     } else {
         (None, None, body)
     };
-    // One frame holds the tree and its content: the tree on the side facing the panes, the content at the outer edge.
+    // One frame holds the tree and its content: the tree left of the content, on either side of the panes.
     let (tw, pw) = (app.cfg.tree_width, app.cfg.content_width);
     let side = if app.cfg.layout.files_first { crate::tree::Side::Left } else { crate::tree::Side::Right };
     let editor = app.block_shows_editor();
@@ -384,8 +384,8 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
                 edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused, r.width as usize), &theme);
                 view.edit_rect = Some(r);
             }
-            // The border facing the panes drags the tree's width (the content's while the tree is folded), the
-            // seam the ratio between its halves. Full screen has no width of its own to give, so only the seam answers there.
+            // The border facing the panes drags the width of the half beside it (the content's while the tree is
+            // folded), the seam the ratio between its halves. Full screen has no width of its own to give, so only the seam answers there.
             let edge = if a.shape.side == crate::tree::Side::Right { pair_area.x } else { pair_area.right() - 1 };
             view.hits.tree_divider = (!zoom).then_some(Rect { x: edge, width: 1, ..pair_area });
             view.hits.preview_divider = pair.seam.map(|x| Rect { x, width: 1, ..pair_area });

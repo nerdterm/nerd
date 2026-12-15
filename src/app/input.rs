@@ -420,17 +420,16 @@ impl App {
     }
 
     /// The areas under the top bar from left to right, as the last frame drew them: the sidebar, then the panes
-    /// and the file block in their order, the block's tree facing the panes and its content at the outer edge.
+    /// and the file block in their order, the block's tree left of its content.
     fn spots(&self) -> Vec<Spot> {
         let open = self.tree().is_some();
-        let mut block: Vec<Spot> = [(Spot::Rows, self.view.tree_rect), (Spot::Content, self.view.content_rect.or(self.view.preview_rect))]
+        let block: Vec<Spot> = [(Spot::Rows, self.view.tree_rect), (Spot::Content, self.view.content_rect.or(self.view.preview_rect))]
             .into_iter()
             .filter(|(_, r)| open && r.is_some())
             .map(|(s, _)| s)
             .collect();
         let mut row: Vec<Spot> = self.sidebar.then_some(Spot::Sidebar).into_iter().collect();
         if self.cfg.layout.files_first {
-            block.reverse();
             row.extend(block);
             row.push(Spot::Panes);
         } else {
@@ -946,14 +945,19 @@ impl App {
                 use crate::config::{CONTENT_WIDTH, TREE_WIDTH};
                 // The frame's border facing the panes: the half beside it grows toward it, the other keeps its width.
                 let right = !self.cfg.layout.files_first;
-                if let Some(r) = self.view.tree_rect {
+                let content = self.view.content_rect.or(self.view.preview_rect);
+                // Left of the panes the content lies at that border, unless it is under the tree or there is none.
+                let beside = content.filter(|c| !right && self.view.tree_rect.is_none_or(|r| c.y == r.y));
+                if let Some(c) = beside {
+                    self.cfg.content_width = x.saturating_sub(c.x + 1).clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
+                    self.save_cfg_soon();
+                } else if let Some(r) = self.view.tree_rect {
                     let w = if right { r.right().saturating_sub(x + 2) } else { x.saturating_sub(r.x + 1) };
                     self.cfg.tree_width = w.clamp(TREE_WIDTH.0, TREE_WIDTH.1);
                     self.save_cfg_soon();
-                } else if let Some(c) = self.view.content_rect.or(self.view.preview_rect) {
+                } else if let Some(c) = content {
                     // folded: the strip and its gap lie between the border and the content
-                    let w = if right { c.right().saturating_sub(x + 4) } else { x.saturating_sub(c.x + 3) };
-                    self.cfg.content_width = w.clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
+                    self.cfg.content_width = c.right().saturating_sub(x + 4).clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
                     self.save_cfg_soon();
                 }
             }
@@ -964,8 +968,7 @@ impl App {
                 // the ordinary layout is not spent on it.
                 if let Some(r) = self.view.tree_rect {
                     let total = self.cfg.tree_width + self.cfg.content_width;
-                    let tree = if self.cfg.layout.files_first { r.right().saturating_sub(x + 2) } else { x.saturating_sub(r.x) };
-                    let tree = tree.clamp(TREE_WIDTH.0, TREE_WIDTH.1);
+                    let tree = x.saturating_sub(r.x + 1).clamp(TREE_WIDTH.0, TREE_WIDTH.1);
                     self.cfg.tree_width = tree;
                     if !self.tree_zoom() {
                         self.cfg.content_width = total.saturating_sub(tree).clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
