@@ -831,7 +831,8 @@ fn byte_at(s: &str, ch: usize) -> usize {
 }
 
 /// A character's columns on screen, at column `x`: a tab to the next stop; a control character or one that does not
-/// show (a zero-width space, a direction mark) one, drawn as a dot, so no text is edited or saved unseen.
+/// show (a zero-width space, a direction mark) one, drawn as a dot. A joiner and a variation selector take none and
+/// are not drawn.
 pub fn width(c: char, x: usize) -> usize {
     if c == '\t' {
         TAB - x % TAB

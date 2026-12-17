@@ -222,6 +222,7 @@ fn unreachable_line(off: Option<&str>, connected: bool, waiting: bool, lost: Opt
 
 /// Whether a pane under `iso` reaches nothing one under `tab` cannot: the same files or this folder only under
 /// everything, and the same network, none, anything under open, or providers that `tab` lists entry by entry.
+// ceiling: two panes kept to a folder count as equal whatever their folders; the way past is to keep the folder a pane was confined to.
 fn no_wider(iso: &crate::policy::Isolation, tab: &crate::policy::Isolation) -> bool {
     use crate::policy::{Files, Network};
     let files = iso.files == tab.files || (iso.files == Files::Folder && tab.files == Files::Everything);
@@ -874,7 +875,6 @@ impl App {
                 return;
             }
             // A path a narrowed pane printed never reaches an editor with a wider kind of access than that pane's own.
-            // ceiling: two panes kept to a folder count as equal whatever their folders; the way past is to keep the folder a pane was confined to.
             let takes = self.block_target(&abs).and_then(|id| self.pane(id)).map_or_else(|| self.block_isolation(self.active), |p| p.isolation.clone());
             if !self.nerd_editor() && !no_wider(&takes, from) {
                 self.notice = Some(NARROWER.into());
