@@ -27,6 +27,8 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
         sink.say(&crate::proto::stopped_marker(reason.split(':').next().unwrap_or(reason)));
     }
     app.plugins.stop_all();
+    // No way the server ends drops an unsaved edit: the next start on this instance brings it back.
+    app.keep_unsaved();
     app.dump_screens();
     save_now(app);
     sink.drain(Duration::from_secs(1));
@@ -35,6 +37,7 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(crate::session::plugin_socket_path());
     let _ = std::fs::remove_file(crate::session::msock_path());
+    let _ = std::fs::remove_file(crate::session::esock_path());
     crate::isolation::remove_shared();
 }
 
@@ -158,10 +161,12 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     crate::policy::init();
     let plugin_listener;
     let msock_listener;
+    let esock_listener;
     let listener = match &handover {
         Some(h) => {
             plugin_listener = crate::plugins::bind(&crate::session::plugin_socket_path());
             msock_listener = crate::msock::bind(&crate::session::msock_path());
+            esock_listener = crate::esock::bind(&crate::session::esock_path());
             let l = unsafe { UnixListener::from_raw_fd(h.listener_fd) };
             nix::fcntl::fcntl(h.listener_fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))?;
             l
@@ -173,6 +178,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             // The plugin socket first: whoever sees the main socket may already look for it.
             plugin_listener = crate::plugins::bind(&crate::session::plugin_socket_path());
             msock_listener = crate::msock::bind(&crate::session::msock_path());
+            esock_listener = crate::esock::bind(&crate::session::esock_path());
             let _ = std::fs::remove_file(&path);
             let l = UnixListener::bind(&path)?;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -247,6 +253,13 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     }
 
     let mut app = App::with_bell(cfg, bell.clone());
+    match esock_listener {
+        Ok(l) => app.listen_editors(l),
+        Err(e) => {
+            error(&format!("editor socket failed: {e}; editors nerd starts open only the file they start with"));
+            app.editors_off(&crate::session::esock_path(), &e);
+        }
+    }
     app.waiting = waiting.clone();
     app.plugins.autostart = true;
     if broken {
@@ -277,6 +290,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             }
         }
     }
+    app.adopt_unsaved();
     app.tell_changed_resume();
     app.mail = crate::app::MailState::open(&crate::mail::path());
 
@@ -335,6 +349,9 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
         if app.caps.bye {
             sink.say(crate::proto::ARMED);
         }
+        if app.caps.command_keys {
+            sink.say(crate::proto::COMMAND_KEYS);
+        }
         lose_on_error(resize(&mut tui, &mut app, cols, rows), &mut app, &sink, id);
         app.screen = Rect::new(0, 0, cols, rows);
         app.toast_with_more(format!("Updated to {}", crate::changes::short_version()), crate::app::More::Updated);
@@ -343,7 +360,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             app.to_client.extend_from_slice(crate::proto::RELOAD_KEYS);
         }
         first = true;
-        let panes: usize = app.spaces.iter().flat_map(|s| s.tabs.iter()).map(|t| t.panes.len()).sum();
+        let panes = app.all_panes().count();
         info(&format!("handover: client {id} carried over, {panes} panes, graphics={}, {peer}", app.graphics));
         // A window of a build that switches becomes `nerd --resume` of this server again, so it runs the installed build too.
         if app.caps.connects && app.caps.switches && crate::client::can_switch() {
@@ -455,6 +472,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
                     sink.set(Some(stream));
                     if app.caps.bye {
                         sink.say(crate::proto::ARMED);
+                    }
+                    // Every SUPER key stops short of a pane here (`keys::encode_key`), so the client may send them.
+                    if app.caps.command_keys {
+                        sink.say(crate::proto::COMMAND_KEYS);
                     }
                     // Not tui.clear(): it queries the cursor position, and the daemon has no
                     // tty to answer, so it would hang forever. resize() clears the buffer instead.
@@ -622,6 +643,8 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             redraw |= app.tick_battery();
             redraw |= app.tick_opening();
             redraw |= app.tick_spawns();
+            redraw |= app.tick_editor();
+            redraw |= app.tick_edit();
             redraw |= app.tick_remote();
             app.tick_cfg();
             app.plugins.tick();
@@ -664,7 +687,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             app.settle_exits();
             save_now(&mut app);
             app.plugins.stop_all();
+            app.keep_unsaved();
             let e = handover_exec(&mut app, &sink, listener_fd, current);
+            app.handover_failed();
+            app.unkeep_unsaved();
             error(&format!("update failed: {e}"));
             app.notice = Some(format!("update failed: {e}"));
             app.update_available = false;
@@ -735,7 +761,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             }
         }
         if had_window && !sink.attached() {
-            let panes: usize = app.spaces.iter().flat_map(|s| s.tabs.iter()).map(|t| t.panes.len()).sum();
+            let panes = app.all_panes().count();
             info(&format!("no window now; {panes} panes keep running"));
             alone_since = Some(crate::clients::now());
         }
@@ -785,9 +811,13 @@ fn keep(untouched: &mut bool, id: &str, why: &str) {
 }
 
 fn keep_if_touched(untouched: &mut bool, app: &App, id: &str) {
-    let agent = app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values()).any(|p| p.agent.is_some());
+    let agent = app.all_panes().any(|p| p.agent.is_some());
     if crate::servers::touched(&app.snapshot(), agent) {
         keep(untouched, id, "something was done in it");
+    }
+    // Buffers are not in the snapshot: an unsaved edit keeps the server.
+    if app.unsaved_count() > 0 {
+        keep(untouched, id, "nerd's editor holds unsaved edits");
     }
 }
 
@@ -812,14 +842,30 @@ fn discardable(untouched: &mut bool, app: &App, id: &str) -> bool {
         return kept("a window it opened is still on its way");
     }
     let Some(procs) = crate::detect::procs() else { return kept("the process table could not be read") };
-    for p in app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values()) {
+    match pane_keeps(app, &procs) {
+        Some(why) => kept(why),
+        None => true,
+    }
+}
+
+/// Why its panes keep the server, the file block's editors included: one still starting, or a program below a pane's shell.
+fn pane_keeps(app: &App, procs: &[crate::detect::Proc]) -> Option<&'static str> {
+    for p in app.all_panes() {
         match p.pty.shell_pid() {
-            None => return kept("a pane is still starting"),
-            Some(shell) if !crate::detect::descendants(&procs, shell as i32).is_empty() => return kept("a program runs in a pane"),
+            None if p.pty.gave_up() => return Some("a pane whose shell did not start is kept for its space's editors"),
+            None => return Some("a pane is still starting"),
+            Some(shell) if !crate::detect::descendants(procs, shell as i32).is_empty() => return Some("a program runs in a pane"),
             Some(_) => {}
         }
     }
-    true
+    None
+}
+
+/// Every pane's process, the file block's editors included, goes to `kill`.
+fn end_panes(app: &App, mut kill: impl FnMut(crate::layout::PaneId)) {
+    for p in app.all_panes() {
+        kill(p.id);
+    }
 }
 
 /// Ends a server nothing was done in and leaves nothing of it: no screen dump, no snapshot, no folder.
@@ -830,9 +876,7 @@ fn discard(app: &mut App, id: &str) -> bool {
         return false;
     }
     if let Some(b) = crate::broker::handle() {
-        for p in app.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.keys()) {
-            b.kill(*p);
-        }
+        end_panes(app, |id| b.kill(id));
     }
     app.plugins.stop_all();
     crate::isolation::remove_shared();
@@ -869,7 +913,7 @@ fn gap(secs: u64) -> String {
 /// Sizes the panes to the frame's areas, then draws it; what it returns goes out right after the frame.
 fn draw_turn<B: ratatui::backend::Backend>(tui: &mut ratatui::Terminal<B>, app: &mut App) -> Result<crate::ui::Effects, B::Error> {
     app.sync_tree();
-    app.sync_sizes(crate::ui::areas(app, app.screen).panes);
+    app.sync_sizes(&crate::ui::areas(app, app.screen));
     let mut fx = crate::ui::Effects::default();
     tui.draw(|f| fx = crate::ui::frame(f, app))?;
     Ok(fx)
@@ -1012,7 +1056,7 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
         let broker_fd = broker.export_fd()?;
         nix::fcntl::fcntl(listener_fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()))?;
         let client = sink.export_fd().map(|fd| (current, fd, app.screen.width, app.screen.height, app.caps.mux));
-        inherited.extend(panes.iter().map(|p| p.fd).chain([broker_fd, listener_fd]).chain(client.map(|c| c.1)));
+        inherited.extend(panes.iter().map(|p| p.fd).chain(panes.iter().filter_map(|p| p.channel)).chain([broker_fd, listener_fd]).chain(client.map(|c| c.1)));
         let h = crate::session::Handover {
             snapshot: app.snapshot(),
             panes,
@@ -1025,9 +1069,14 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
             clients: app.clients.clone(),
             next_id: app.next_id,
             from: crate::version_line(),
+            hooks_since: app.hooks_since(),
         };
         crate::session::write_handover(&h)?;
         info(&format!("handover: {} panes, exec {}", h.panes.len(), std::env::current_exe()?.display()));
+        // The build on disk may be one that types Command keys into panes: it says so itself if it does not.
+        if app.caps.command_keys {
+            sink.say(crate::proto::COMMAND_KEYS_OFF);
+        }
         // The writer keeps going, so a failed exec keeps the client; one still behind may get a sequence cut, which ARMED and the full paint repair.
         sink.drain(Duration::from_secs(1));
         use std::os::unix::process::CommandExt as _;
@@ -1040,6 +1089,9 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
     // The exec failed: later children (git, `nerd --version`) must not inherit what was opened for the new build.
     for fd in inherited {
         let _ = nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC));
+    }
+    if app.caps.command_keys {
+        sink.say(crate::proto::COMMAND_KEYS);
     }
     e
 }
@@ -1090,6 +1142,45 @@ fn sandbox_notice(status: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unsaved_edit_keeps_a_server_nothing_else_was_done_in() {
+        crate::session::tests::with_temp_state_dir("unsaved-touched", || {
+            let mut app = crate::app::App::new(crate::config::Config::default());
+            let mut untouched = true;
+            super::keep_if_touched(&mut untouched, &app, "1");
+            assert!(untouched, "an empty server is untouched");
+            let b = crate::edit::Buffer::from_bytes("/nowhere/a.txt".into(), b"x", Default::default()).unwrap().unsaved();
+            app.edits.insert(b.path.clone(), b);
+            super::keep_if_touched(&mut untouched, &app, "1");
+            assert!(!untouched, "a dirty buffer is not in the snapshot, and still keeps the server");
+        });
+    }
+
+    #[test]
+    fn a_block_editor_keeps_an_untouched_server_and_is_ended_with_a_discarded_one() {
+        use crate::app::{App, Pane, Space, Tab};
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut app = App::new(crate::config::Config::default());
+        let pane = |id, pty| Pane::new(id, crate::term::Term::new(80, 24, 100), pty, "/".into(), Vec::new());
+        let (mut pty, _tx) = crate::pty::Pty::fake(1, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
+        pty.child_pid = Some(sleeper.id());
+        let tab = Tab { name: None, layout: crate::layout::Layout::new(1), panes: [(1, pane(1, pty))].into(), isolation_new: None };
+        app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
+        let procs = crate::detect::procs().unwrap();
+        assert_eq!(super::pane_keeps(&app, &procs), None, "a shell with nothing below it keeps nothing");
+        app.spaces[0].files.editors.panes.insert(5, pane(5, crate::pty::Pty::waiting(5, 80, 24, app.bell.clone())));
+        assert_eq!(super::pane_keeps(&app, &procs), Some("a pane is still starting"), "the block's editor counts");
+        app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty = crate::pty::Pty::waiting(1, 80, 24, app.bell.clone());
+        app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty.give_up().unwrap();
+        assert_eq!(super::pane_keeps(&app, &procs), Some("a pane whose shell did not start is kept for its space's editors"), "the true reason");
+        let mut ended = Vec::new();
+        super::end_panes(&app, |id| ended.push(id));
+        ended.sort();
+        assert_eq!(ended, [1, 5], "a discard ends the block's editor too");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
     #[test]
     fn a_sandbox_warning_at_attach_does_not_lose_the_resume_notice() {
         crate::config::tests::with_temp_home(|| {
@@ -1314,7 +1405,7 @@ mod tests {
         use std::time::{Duration, Instant};
         crate::session::tests::with_temp_state_dir("rename-saved", || {
             let mut app = crate::app::App::new(crate::config::Config::default());
-            app.spaces.push(crate::app::Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(crate::app::Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
             let mut unsaved = false;
             // Generous bounds: the saver is a thread, and a loaded machine may be slow to run it.
             let within = |what: &str, done: &mut dyn FnMut() -> bool| {

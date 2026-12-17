@@ -20,7 +20,7 @@ fi
 # The tests' HOME is inside it: a test build takes HOME only from its temp folder (paths::home).
 # Daemon tests' socket paths fit macOS's 104 bytes only while it is no longer than the system's; a longer one uses the system's.
 # ceiling: inside a pane, another isolated pane reaches this run through the shared temp folder; a per-pane temp folder is the way past.
-# ceiling: tests naming /tmp directly (tests/mailcli.rs, plugins_git.rs, pane_exec.rs, daemon.rs) stay there; a short exclusive folder under temp_dir() in them is the way past.
+# ceiling: tests naming /tmp directly (tests/mailcli.rs, plugins_git.rs, pane_exec.rs, daemon.rs, src/app/editor.rs) stay there; a short exclusive folder under temp_dir() in them is the way past.
 make_work() {
     # Unset, the system's temp folder is /tmp.
     sys=${TMPDIR:-/tmp}

@@ -608,7 +608,8 @@ fn an_update_shows_at_its_end_or_150_ms_after_it_began() {
     let since = t.held_since;
     t.feed(b"\x1b[?2026hmore");
     assert_eq!(t.held_since, since, "a second begin does not re-arm it");
-    assert!(t.release_stale(now + std::time::Duration::from_millis(151)));
+    // From the hold's own start: the feed above may begin well after `now` on a loaded machine.
+    assert!(t.release_stale(since.unwrap() + std::time::Duration::from_millis(150)));
     t.parse(None);
     assert_eq!(t.parser.sync_bytes_count(), 0, "vte never buffers an update itself");
     assert!(t.screen().contents().contains("aftermore"));

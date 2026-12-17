@@ -18,7 +18,7 @@ taste.
    screen, ends with the one character "…" (U+2026). An item without it acts at once. A plugin's "Install …" and
    "Update …" start their fetch at once and end in the window that asks.
 6. **A switch names what it will do:** "Hide file tree" while it shows. Pairs: Show/Hide, Collapse/Expand,
-   Wrap/Don't wrap, Full screen/Leave full screen.
+   Wrap/Don't wrap, Full screen/Leave full screen, Fold/Unfold.
 7. **Groups, then order.** Separators split a menu into groups of related items, at most six each: make or open,
    view, the object's own tools, plugins, rename and move, then what destroys. Destroying is always last. Two
    exceptions: the plugins' group lists every command and panel plugins put in that menu, and the tree's menu ends
@@ -57,6 +57,14 @@ taste.
     or space: not for another agent, another folder or a setting that is off. Faint is information; warn is a risk the
     person should act on, and at most one warn line per group (Isolation's Network group has one for each saved entry that no longer applies). The last column is wrapped before the first is cut; a
     window too narrow for two columns stacks them (the how under the what, indented).
+17. **A settings row shows its values by what they are:** a row whose values are found on the Mac (the Editor row's
+    editors), may be long (a path), or are more than four opens a list under the row, like a context menu, with ● on
+    the current one: a click on a line chooses it, the arrows and Enter too, Esc closes the list and not the window,
+    and a click anywhere else only closes the list, acting on nothing under it. Any other row with two to four short
+    values shows them all in the row, joined by " · ", the current one in bold and each a click away (rule 15). A
+    value in use that the list does not hold is added to it. On/off rows and number rows stay as they are; a number
+    that is also dragged (Content width) says so in its docs. A window too narrow for all the values beside the
+    label shows the current one, and a click steps to the next.
 
 ## Windows
 
@@ -156,6 +164,20 @@ from (turning a plugin on, removing, installing, updating).
 - With the sidebar collapsed, the top row names the server this session shows at the right, beside the machine
   badge, cut short when narrow.
 
+## nerd's editor
+
+- Right click on the text nerd's own editor shows: **Undo** ⌃+Z, **Redo** ⌃+Y; **Cut** ⌃+X, **Copy** ⌃+C, **Paste**
+  ⌃+V, **Select all** ⌘+A; **Save** ⌃+S, **Discard changes**. Undo, Redo
+  and Copy are greyed while there is nothing to undo, redo or copy; Save and Discard changes while the file is saved.
+- The file block's menu (right click on the tree or its frame) has **Save** and **Discard changes** for the file the
+  editor shows, first, greyed while it is saved. **Open in new editor pane** is not there while the editor is nerd's.
+- While the file changed on disk under unsaved edits, a bar over the text says so with **Take from disk** and **Keep
+  mine**; while it was deleted, with **Save again** and **Discard**. The editor's menu holds **Take from disk** and **Keep
+  mine**, or **Save again**, in a group of their own; the bar's **Discard** is the menu's **Discard changes**.
+- Main menu: **Unsaved files (N)…**, while nerd's editor holds any, before Detach…; it opens "Unsaved files: N", the
+  files listed, with `[Enter] save all`, `[Esc] cancel` and `[d] discard`. **Update…** and **Stop this server…** open
+  the same window first while there are unsaved files, and their own window after Save all or Discard.
+
 ## Messages, isolation and accounts
 
 - Main menu, server group: **Messages…** opens the Messages window: the mode and what it means for a pair with no
@@ -194,7 +216,7 @@ from (turning a plugin on, removing, installing, updating).
 - Pane menu, a group after the view group: **Send message…** (greyed for a pane with no address-shaped name),
   **Show inbox…**, **Who can write here…**, **Where it can write…**, and the greyed note "Install the hook for
   exact delivery" when the pane's agent delivers through a hook that is not this build's. Then **Isolation…** as
-  the pane's own tool. **Rename pane…** refuses a name another pane holds and asks keep or drop for a name with
+  the pane's own tool; an editor in the file block has none, as it keeps the isolation it started with. **Rename pane…** refuses a name another pane holds and asks keep or drop for a name with
   routes or waiting messages from before.
 - Space menu of a space with one pane: **Rename pane…** after **Rename space…**. The sidebar folds a lone pane into its
   space's row, so that row names the pane too; with two panes or more each has its own row and menu.
@@ -238,7 +260,7 @@ from (turning a plugin on, removing, installing, updating).
 
 ## Settings
 
-Only what a person changes often is on the Settings screen. The security switch `sandbox`, `mouse` and structured
+Only what a person changes often is on the Settings screen (its rows follow rule 17). The security switch `sandbox`, `mouse` and structured
 values (`colors`, `remotes`, `plugins`) stay in config.json on purpose;
 "Edit config.json…" opens it. A config.json that does not parse is never overwritten: nerd keeps the last good
 settings and writes nothing until the file parses again. The Messages rows (Messaging, Programs in panes may stop

@@ -102,17 +102,27 @@ impl Tree {
         }
     }
 
-    /// The tree and its preview in one frame: they are one thing, and the frame says so. The
-    /// halves are split by a seam, and one hint strip runs under both — in a single column it
-    /// only ever had room for its first group.
+    /// The tree and its preview in one frame, laid out as the block right of the panes.
+    #[cfg(test)]
     pub fn draw_pair(&self, v: &mut TreeView, buf: &mut Buffer, area: Rect, theme: &Theme, tree_w: u16) -> Pair {
+        self.draw_block(v, buf, area, theme, tree_w, Shape::default())
+    }
+
+    /// The tree and its content in one frame: they are one thing, and the frame says so. The
+    /// halves are split by a seam, and one hint strip runs under both — in a single column it
+    /// only ever had room for its first group. While the content holds the block's editor, the
+    /// app draws the editor into `Pair::editor`, and the strip runs under the tree alone.
+    pub fn draw_block(&self, v: &mut TreeView, buf: &mut Buffer, area: Rect, theme: &Theme, tree_w: u16, shape: Shape) -> Pair {
         v.hits.clear();
         v.tree_area = Rect::ZERO;
         v.prev_area = Rect::ZERO;
         v.btn_close = Rect::ZERO;
         v.btn_zoom = Rect::ZERO;
+        v.btn_fold = Rect::ZERO;
         v.list_h = 0;
-        let Some(inner) = panel(buf, area, theme, "", self.active) else {
+        v.text_area = None;
+        let lit = self.active || shape.editor_keys;
+        let Some(inner) = panel(buf, area, theme, "", lit) else {
             return Pair::default();
         };
         let frame = area;
@@ -143,7 +153,7 @@ impl Tree {
             let w = word.chars().count() as u16;
             // the view in hand is chosen, so bold; its colour follows the frame like any title
             let st = match (on, i < 2) {
-                (true, true) => Style::default().fg(if self.active { theme.accent } else { theme.text }).add_modifier(Modifier::BOLD),
+                (true, true) => Style::default().fg(if lit { theme.accent } else { theme.text }).add_modifier(Modifier::BOLD),
                 (true, false) => Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 _ => Style::default().fg(theme.muted),
             };
@@ -176,59 +186,63 @@ impl Tree {
         }
 
         // The strip belongs to the pair, and names the keys of the half that holds them.
+        let table = if self.focus == Focus::Preview { PREVIEW } else { COMMAND };
+        let keys = self.active && inner.height >= 3;
         let mut body = inner;
-        if self.active && body.height >= 3 {
-            let table = if self.focus == Focus::Preview { PREVIEW } else { COMMAND };
+        if keys && !shape.editor {
             // The second row comes out of the list, so it is taken only where the list can
             // spare it - a panel with four rows left is a panel that stops being a tree.
             let rows = if body.height >= 8 { strip_rows(inner.width, table) } else { 1 };
             body.height -= rows;
             strip(buf, inner.x, inner.bottom() - rows, inner.width, rows, table, theme);
         }
+        let s = slots(body, tree_w, shape, self.preview_on || shape.editor);
+        let mut tree = s.tree;
+        // The editor keeps its rows whoever has the keys: the strip comes off the tree alone.
+        if keys && shape.editor && !s.folded && tree.height >= 3 {
+            let rows = if tree.height >= 8 { strip_rows(tree.width, table) } else { 1 };
+            tree.height -= rows;
+            strip(buf, tree.x, tree.bottom(), tree.width, rows, table, theme);
+        }
 
         let seam_style = Style::default().fg(theme.border).bg(theme.ground);
-        if self.preview_on && body.width >= tree_w + 25 {
-            // one column of padding on each side of the seam, as inside the frame itself
-            let seam = body.x + tree_w + 1;
-            // The frame's own line is never overwritten: a junction drawn into it reads as a
-            // break in one object, and leaves a grey notch when the frame is lit.
+        // The frame's own line is never overwritten: a junction drawn into it reads as a
+        // break in one object, and leaves a grey notch when the frame is lit.
+        if let Some(seam) = s.seam {
             for y in body.y..body.bottom() {
                 buf.set_string(seam, y, "\u{2502}", seam_style);
             }
-            let tree = Rect { width: tree_w, ..body };
-            let preview = Rect { x: seam + 2, width: body.right() - seam - 2, ..body };
-            self.draw_rows(v, buf, tree, theme);
-            self.draw_preview_body(v, buf, preview, theme);
-            v.tree_area = tree;
-            v.prev_area = preview;
-            return Pair { frame, tree, preview: Some(preview), seam: Some(seam) };
-        }
-
-        if !self.preview_on || body.height < 8 {
-            self.draw_rows(v, buf, body, theme);
-            v.tree_area = body;
-            return Pair { frame, tree: body, preview: None, seam: None };
         }
         // Too narrow for two columns: the seam lies down instead, and the frame stays one.
-        let th = (body.height * 3 / 5).max(3);
-        let rule = body.y + th;
-        for x in body.x..body.right() {
-            buf.set_string(x, rule, "\u{2500}", seam_style);
+        if let Some(rule) = s.rule {
+            for x in body.x..body.right() {
+                buf.set_string(x, rule, "\u{2500}", seam_style);
+            }
         }
-        let tree = Rect { height: th, ..body };
-        let preview = Rect { y: rule + 1, height: body.bottom() - rule - 1, ..body };
-        self.draw_rows(v, buf, tree, theme);
-        self.draw_preview_body(v, buf, preview, theme);
-        v.tree_area = tree;
-        v.prev_area = preview;
-        Pair { frame, tree, preview: Some(preview), seam: None }
+        let fold = s.folded.then_some(tree);
+        if s.folded {
+            buf.set_string(tree.x, tree.y + tree.height / 2, "\u{203a}", Style::default().fg(theme.muted));
+            v.btn_fold = tree;
+        } else {
+            self.draw_rows(v, buf, tree, theme);
+            v.tree_area = tree;
+        }
+        let (preview, editor) = match s.content {
+            Some(c) if shape.editor => (None, Some(c)),
+            Some(c) => {
+                self.draw_preview_body(v, buf, c, theme);
+                v.prev_area = c;
+                (Some(c), None)
+            }
+            None => (None, None),
+        };
+        Pair { frame, tree: if s.folded { Rect::ZERO } else { tree }, preview, seam: s.seam, fold, editor }
     }
 
     /// The preview half: header with path and kind, the content, and the line it sits on.
     fn draw_preview_body(&self, v: &mut TreeView, buf: &mut Buffer, inner: Rect, theme: &Theme) {
         let focused = self.focus == Focus::Preview && self.active;
-        let Some((path, line, size)) = self.rows.get(self.selected).map(|r| (r.path.clone(), r.line, r.size))
-        else {
+        let Some((path, line, size)) = self.target() else {
             let y = inner.y + inner.height / 2;
             let x = inner.x + inner.width.saturating_sub(13) / 2;
             buf.set_stringn(x, y, "select a file", inner.width as usize, Style::default().fg(theme.faint));
@@ -268,6 +282,23 @@ impl Tree {
                 }
                 x += cells;
             }
+        }
+
+        // Why the editor did not take this file comes first, taking at most half the rows.
+        let mut content = content;
+        if let Some(b) = self.banner.as_deref() {
+            let lines = crate::menu::wrap(b, w);
+            let n = (lines.len() as u16).min(content.height / 2);
+            for (i, l) in lines.iter().take(n as usize).enumerate() {
+                buf.set_stringn(inner.x, content.y + i as u16, l, w, Style::default().fg(theme.warn));
+            }
+            content = Rect { y: content.y + n, height: content.height - n, ..content };
+        }
+        // nerd's own editor draws the text and its status line in the footer's row.
+        if self.edit_text {
+            v.text_area = Some(Rect { height: inner.bottom() - content.y, ..content });
+            v.hide_image();
+            return;
         }
 
         // Until the new one is loaded, the previous preview stays.
@@ -431,6 +462,11 @@ impl Tree {
                 line.push_str(" →");
                 at
             });
+            let editing = (!row.is_dir && !row.up && self.editing.contains(&row.path)).then(|| {
+                let at = crate::slots::cells(&line) + 1;
+                line.push_str(" ✎");
+                at
+            });
             if row.err {
                 line.push_str(" ⚠");
             }
@@ -449,6 +485,9 @@ impl Tree {
             }
             if let Some(at) = arrow.filter(|&at| at < w) {
                 buf.set_stringn(area.x + at as u16, y, "→", 1, Style::default().fg(theme.faint));
+            }
+            if let Some(at) = editing.filter(|&at| at < w) {
+                buf.set_stringn(area.x + at as u16, y, "✎", 1, Style::default().fg(theme.muted));
             }
             let lw = crate::slots::cells(&line);
             let mut at = lw + 1;
@@ -486,6 +525,33 @@ impl Tree {
             y += 1;
         }
     }
+}
+
+/// Inside a frame of `area`: its border and a column of padding off each side; None where nothing fits.
+pub fn frame_inner(area: Rect) -> Option<Rect> {
+    let inner = area.inner(Margin::new(1, 1));
+    (inner.width >= 3 && inner.height > 0).then_some(Rect { x: inner.x + 1, width: inner.width - 2, ..inner })
+}
+
+/// Where the block's parts go in `body`: the tree left of the content, whichever side of the panes the block
+/// takes. `content`: the block has a content part (the preview is on, or it shows an editor).
+pub fn slots(body: Rect, tree_w: u16, shape: Shape, content: bool) -> Slots {
+    if content && shape.folded && body.width >= 3 {
+        let content = Rect { x: body.x + 2, width: body.width - 2, ..body };
+        return Slots { tree: Rect { width: 1, ..body }, content: Some(content), folded: true, ..Slots::default() };
+    }
+    // one column of padding on each side of the seam, as inside the frame itself
+    if content && body.width >= tree_w + 25 {
+        let content = Rect { x: body.x + tree_w + 3, width: body.width - tree_w - 3, ..body };
+        return Slots { tree: Rect { width: tree_w, ..body }, content: Some(content), seam: Some(body.x + tree_w + 1), ..Slots::default() };
+    }
+    if !content || body.height < 8 {
+        return Slots { tree: body, ..Slots::default() };
+    }
+    let th = (body.height * 3 / 5).max(3);
+    let rule = body.y + th;
+    let content = Rect { y: rule + 1, height: body.bottom() - rule - 1, ..body };
+    Slots { tree: Rect { height: th, ..body }, content: Some(content), rule: Some(rule), ..Slots::default() }
 }
 
 /// What the tree cannot say about a directory: how much is in it, and what was touched
@@ -651,17 +717,22 @@ fn human(n: u64) -> String {
 }
 
 impl TreeView {
-    /// A row, a title button or a view in the preview's header a click acts on is under (x, y).
+    /// A row, a title button, a view in the preview's header or the folded tree's strip a click acts on is under (x, y).
     pub fn clickable(&self, x: u16, y: u16) -> bool {
         let at = (x, y).into();
         self.hits.iter().chain(&self.views).any(|(r, _)| r.contains(at))
-            || [self.btn_zoom, self.btn_close, self.btn_files, self.btn_changes, self.btn_shape].iter().any(|r| r.contains(at))
+            || [self.btn_zoom, self.btn_close, self.btn_files, self.btn_changes, self.btn_shape, self.btn_fold].iter().any(|r| r.contains(at))
     }
 
     /// The preview's room for content, in cells, as the last frame drew it.
     pub fn preview_size(&self) -> (u16, u16) {
         let r = preview_content(self.prev_area);
         (r.width, r.height)
+    }
+
+    /// Where the last frame left room for nerd's own editor: its text and its status line.
+    pub fn text_area(&self) -> Option<Rect> {
+        self.text_area
     }
 
     /// The text of a finished selection, once. The app puts it on the clipboard.

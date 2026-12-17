@@ -20,6 +20,8 @@ pub const CFG_BROKEN: &str = "config.json does not parse; nerd keeps the last go
 
 mod commands;
 mod deliver;
+mod editor;
+mod editing;
 mod find;
 mod input;
 mod lifecycle;
@@ -36,6 +38,7 @@ pub use mail::*;
 pub use model::*;
 pub use release::*;
 pub use remote::*;
+pub(crate) use editing::EDIT_KEYS;
 
 /// Where the keys go. Panes are the default; the rest are reached with control and an arrow,
 /// and `esc` comes back. Overlays and the search bar sit on top of this rather than in it:
@@ -48,6 +51,10 @@ pub enum Focus {
     Tabs,
     /// The file tree, or its preview; which of the two is the tree's own business.
     Tree,
+    /// The editor the file block shows: keys, paste and the pane's search reach it as they reach a pane.
+    Content,
+    /// nerd's own editor, in the block's content part: keys and pastes go to its text and never to a pane.
+    Edit,
 }
 
 /// A row of the sidebar the keys can sit on. Spaces and panes are drawn in one list, so the
@@ -121,16 +128,16 @@ pub struct App {
     plugins_asked: HashSet<String>,
     /// config.json did not parse: the last good settings stay and nothing writes the file.
     pub cfg_broken: bool,
-    /// Right-hand file tree panel; None means hidden.
-    pub tree: Option<crate::tree::Tree>,
     /// Which area has the keys. The tree is visible even when it does not.
     pub focus: Focus,
     /// The prefix chord was pressed and the next key is its second half; the top row says so.
     pub prefix: bool,
     /// The sidebar row the keys are on, while the sidebar has them.
     pub sidebar_sel: Option<SidebarSel>,
-    /// The tree and its preview take the whole screen; panes are not drawn.
-    pub tree_zoom: bool,
+    /// The editors nerd started and their channels.
+    editors: editor::Editors,
+    /// Shells put in place of a space's last pane, and when: one that leaves at once is not replaced again.
+    shells_in_place: HashMap<PaneId, Instant>,
     /// What the last frame drew where; draw writes it, the mouse and the keys read it.
     pub view: ViewState,
     /// What git says about each space's folder; the draw only reads it.
@@ -243,10 +250,9 @@ pub struct App {
     pub battery_hover: Option<Instant>,
     /// The critical charge was told once; told again only after the battery left it.
     battery_warned: bool,
-    /// The preview last asked of a plugin or a public built-in, and the number the next request takes.
-    preview_asked: Option<Asked>,
     /// The view of its previews the user chose last, per plugin: asked for again with every file.
     preview_modes: HashMap<String, String>,
+    /// The number the next preview request of a plugin or a public built-in takes.
     preview_req: u64,
     /// Comments of Review changes not sent yet, per pane: they outlive the window, not the server.
     pub(crate) reviews: HashMap<PaneId, Vec<crate::review::Comment>>,
@@ -257,6 +263,19 @@ pub struct App {
     pub mail: MailState,
     /// A window attached from inside one of this server's panes.
     pub client_inside: bool,
+    /// The files nerd's own editor holds, by their resolved path: one per file, whatever shows it.
+    pub(crate) edits: HashMap<PathBuf, crate::edit::Buffer>,
+    /// Writes those files off the loop.
+    saves: crate::worker::Worker<crate::edit::Save, editing::Saved>,
+    /// What the editor's status line says of a file for now: a save's outcome, until when (None: until the next act).
+    edit_said: Option<(PathBuf, String, Option<Instant>)>,
+    /// The editor's last click, for a double and a triple one, and a drag it began.
+    edit_click: Option<(crate::edit::Pos, Instant, u8)>,
+    edit_drag: bool,
+    /// When the shown file was last looked at on disk.
+    edit_looked: Instant,
+    /// The window that follows the dialog just answered, as Update's follows the unsaved files' Save all.
+    then: Option<Overlay>,
 }
 
 /// A space's folder as git sees it: the group key never changes for a folder, the branch does.
@@ -275,13 +294,21 @@ pub struct ViewState {
     pub hits: crate::mouse::Hits,
     /// Where the logo image stands on the client's screen, in which theme and from which raster: (x, y, dark, height). None: not shown.
     pub logo_at: Option<(u16, u16, bool, u16)>,
-    /// Where the tree was in the last frame, for mouse routing.
+    /// Where the tree's rows were in the last frame, for mouse routing; None while it is folded.
     pub tree_rect: Option<Rect>,
     /// The frame around both halves: the title row carries □ and ×, so the mouse is routed by it.
     pub tree_frame: Option<Rect>,
-    /// Preview column to the left of the tree, if it fit.
+    /// The preview, beside the tree on its outer side or under it, if it fit.
     pub preview_rect: Option<Rect>,
+    /// The block's content part while it shows an editor: inside the frame, yet the editor's, not the tree's.
+    pub content_rect: Option<Rect>,
+    /// nerd's own editor in the preview's place: its text rows and its status line.
+    pub edit_rect: Option<Rect>,
+    /// The buttons of the bar over its text, while its file changed or went on disk.
+    pub edit_bar: Vec<(Rect, Action)>,
     pub tree: crate::tree::TreeView,
+    /// The shown space as (index, number of spaces) when `tree` last synced: another one drops the preview's selection.
+    pub tree_space: (usize, usize),
     /// The subagent section's place and buttons.
     pub run: crate::run::RunView,
     /// Where the open dialog put its rows and buttons.
@@ -360,10 +387,10 @@ impl App {
             servers: crate::worker::Worker::spawn("servers", bell.clone(), crate::server_list::work, crate::server_list::failed),
             plugin_job: None,
             cfg_broken: false,
-            tree: None,
             focus: Focus::default(),
             sidebar_sel: None,
-            tree_zoom: false,
+            editors: editor::Editors::new(),
+            shells_in_place: HashMap::new(),
             view: ViewState::default(),
             repos: HashMap::new(),
             router: Router::new(),
@@ -377,6 +404,7 @@ impl App {
             transcripts: crate::worker::Worker::spawn("transcript", bell.clone(), crate::transcript::work, |_| None),
             git: crate::worker::Worker::spawn("git", bell.clone(), git_work, git_failed),
             preview: crate::worker::Worker::spawn("preview", bell.clone(), preview_work(), preview_failed),
+            saves: crate::worker::Worker::spawn("save", bell.clone(), editing::save_work, editing::save_failed),
             plugins: crate::plugins::Plugins::default(),
             builtins: true,
             clock: String::new(),
@@ -384,7 +412,6 @@ impl App {
             battery: None,
             battery_hover: None,
             battery_warned: false,
-            preview_asked: None,
             preview_modes: HashMap::new(),
             preview_req: 0,
             reviews: HashMap::new(),
@@ -427,20 +454,44 @@ impl App {
             remote_ask: None,
             mail: MailState::default(),
             client_inside: false,
+            edits: HashMap::new(),
+            edit_said: None,
+            edit_click: None,
+            edit_drag: false,
+            edit_looked: Instant::now(),
+            then: None,
         }
     }
 
     /// Brings pty sizes in line with the layout; the process redraws itself, so no replay is needed.
-    pub fn sync_sizes(&mut self, area: Rect) {
-        let geometry = self.pane_geometry(area);
-        let Some(tab) = self.space_mut().and_then(Space::tab_mut) else { return };
+    pub fn sync_sizes(&mut self, a: &crate::ui::Areas) {
+        let mut geometry = self.pane_geometry(a.panes);
+        geometry.extend(self.block_geometry(a.content));
         for g in geometry {
-            if let Some(p) = tab.panes.get_mut(&g.id)
+            if let Some(p) = self.shown_pane_mut(g.id)
                 && (g.text.width != p.pty.cols || g.text.height != p.pty.rows) {
                     p.pty.resize(g.text.width, g.text.height);
                     p.term.resize(g.text.width, g.text.height);
                 }
         }
+    }
+
+    /// Where the block's editors are in its content part `slot`, and how much text space each has. Apart from
+    /// `pane_geometry`: they have no frames, and the work panes' borders and sizes never count them.
+    pub fn block_geometry(&mut self, slot: Option<Rect>) -> Vec<PaneGeometry> {
+        let scrollbar = self.cfg.scrollbar;
+        let (Some(slot), Some(files)) = (slot, self.files_mut()) else { return Vec::new() };
+        let Some(layout) = files.editors.layout.as_ref() else { return Vec::new() };
+        layout
+            .panes(slot, 1)
+            .into_iter()
+            .filter_map(|pr| {
+                let p = files.editors.panes.get_mut(&pr.id)?;
+                let (offset, above, alt) = p.term.history();
+                let show = scrollbar && crate::render::has_scrollback(offset, above, alt);
+                Some(PaneGeometry { id: pr.id, rect: pr.rect, inner: pr.rect, text: crate::render::content_area(pr.rect, scrollbar), scrollbar: show.then_some((offset, above)) })
+            })
+            .collect()
     }
 
     /// Where each pane is and how much text space it has. Sizing and drawing share
@@ -471,19 +522,11 @@ impl App {
             .collect()
     }
 
-    /// Where the panes are drawn: the screen less the sidebar and whatever the tree took.
+    /// Where the panes are drawn: the screen less the sidebar and whatever the file block took, on either side.
     /// Navigation between panes is relative, so only the proportions matter.
     fn pane_area(&self) -> Rect {
-        let a = crate::ui::areas(self, self.screen);
-        let left = a.sidebar.or(a.rail).map_or(0, |r| r.width);
-        let right = self
-            .view
-            .tree_frame
-            .or(self.view.preview_rect)
-            .or(self.view.tree_rect)
-            .map_or(self.screen.width, |r| r.x)
-            .max(left);
-        Rect::new(left, 0, right.saturating_sub(left).max(1), self.screen.height.max(1))
+        let p = crate::ui::areas(self, self.screen).panes;
+        Rect { width: p.width.max(1), height: p.height.max(1), ..p }
     }
 
     /// The theme follows the setting, and in auto mode the appearance the client reported.
@@ -493,7 +536,7 @@ impl App {
         // programs that asked (mode 2031) hear that the theme turned, and ask again for its colours
         if was != self.theme_dark {
             let report = crate::term::theme_report(self.theme_dark);
-            for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+            for p in self.all_panes_mut() {
                 if p.term.theme_notify {
                     p.pty.reply(&report);
                 }
@@ -512,9 +555,7 @@ impl App {
         if self.view.logo_at.take().is_some() {
             self.to_client.extend(crate::preview::clear_image_bytes(crate::ui::LOGO_ID));
         }
-        if self.tree.is_some() {
-            self.view.tree.forget_image();
-        }
+        self.view.tree.forget_image();
     }
 }
 
@@ -1140,6 +1181,7 @@ mod tests {
             ],
             active_tab: 0,
             isolation_new: None,
+            files: Default::default(),
         });
         app.screen = Rect::new(0, 0, 120, 40);
         app
@@ -1729,7 +1771,7 @@ mod tests {
             ("no sidebar", 28, |a| a.sidebar = false),
             ("tree zoom", 120, |a| {
                 a.toggle_tree();
-                a.tree_zoom = true;
+                a.set_tree_zoom(true);
             }),
         ];
         for (tag, w, set) in layouts {
@@ -1781,7 +1823,7 @@ mod tests {
         for c in ['t', 'е'] {
             let mut app = with_one_space();
             app.key(alt(c));
-            assert!(app.tree.is_some(), "⌥+T opened the tree, pressed as {c:?}");
+            assert!(app.tree().is_some(), "⌥+T opened the tree, pressed as {c:?}");
         }
         for c in ['k', 'л'] {
             let mut app = with_one_space();
@@ -1800,7 +1842,7 @@ mod tests {
 
         let mut app = with_one_space();
         app.key(alt('y'));
-        assert!(app.tree.is_none() && matches!(app.overlay, Overlay::None), "a letter bound to nothing does nothing");
+        assert!(app.tree().is_none() && matches!(app.overlay, Overlay::None), "a letter bound to nothing does nothing");
     }
 
     #[test]
@@ -1894,7 +1936,7 @@ mod tests {
         std::fs::remove_file(dir.join("a.ppm")).unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.caps.mux = true;
         app.toggle_tree();
@@ -1916,6 +1958,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&out).contains("a=d,d=i,i=1"), "the picture goes under the notice card");
         app.notice = None;
         assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it closes");
+        // Another space, with no tree of its own: the picture goes, and comes back with its space.
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        app.active = 1;
+        assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=d,d=i,i=1"), "the picture goes with the space that showed it");
+        app.active = 0;
+        assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it shows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2263,7 +2311,7 @@ mod tests {
         std::fs::write(dir.join("\u{1F469}\u{200D}\u{1F4BB}.txt"), "x").unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
         app.notice = Some("x\u{202E}y\u{200B}z".into());
@@ -2277,8 +2325,8 @@ mod tests {
         let mut paths = Vec::new();
         // Every row, whatever order the names sort in.
         for key in [KeyCode::Home, KeyCode::Down, KeyCode::Down] {
-            app.tree.as_mut().unwrap().key(&view, KeyEvent::new(key, KeyModifiers::NONE));
-            if let crate::tree::Outcome::InsertPath(p) = app.tree.as_mut().unwrap().key(&view, alt_i) {
+            app.tree_mut().unwrap().key(&view, KeyEvent::new(key, KeyModifiers::NONE));
+            if let crate::tree::Outcome::InsertPath(p) = app.tree_mut().unwrap().key(&view, alt_i) {
                 paths.push(p);
             }
         }
@@ -2292,7 +2340,7 @@ mod tests {
         std::fs::write(dir.join("f.txt"), "x").unwrap();
         let mut app = App::new(Config::default());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::new(), isolation_new: None };
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
         until(&mut app, "the file", |a| screen(a).contains("f.txt"));
@@ -2330,11 +2378,11 @@ mod tests {
         std::fs::write(dir.join("README.md"), "test\nchanged\n").unwrap();
         let mut app = App::new(Config::default());
         app.learn_repo(&dir);
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
-        assert!(until(&mut app, "marks", |a| a.tree.as_ref().is_some_and(|t| t.wanted().is_some())), "the marks came back and redraw");
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
+        assert!(until(&mut app, "marks", |a| a.tree().is_some_and(|t| t.wanted().is_some())), "the marks came back and redraw");
         let _ = screen(&mut app);
         until(&mut app, "diff", |a| screen(a).contains("+changed"));
         assert!(app.repos[&dir].branch.as_deref() == Some("main"), "the branch was read when the space opened");
@@ -2375,13 +2423,13 @@ mod tests {
         let mut app = with_one_space();
         app.spaces[0].cwd = dir.clone();
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         let marks: HashMap<PathBuf, char> = [(dir.join("a.txt"), 'N'), (dir.join("b.txt"), 'N')].into();
         app.apply_git(GitFound::Marks(dir.clone(), marks));
         let asked = recording_preview(&mut app);
-        let stale = app.tree.as_ref().unwrap().wanted().unwrap();
-        app.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        let now = app.tree.as_ref().unwrap().wanted().unwrap();
+        let stale = app.tree().unwrap().wanted().unwrap();
+        app.spaces[0].files.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let now = app.tree().unwrap().wanted().unwrap();
         assert_ne!(stale.path, now.path);
         app.apply_git(GitFound::Diff(stale, String::new()));
         app.apply_git(GitFound::Diff(now.clone(), String::new()));
@@ -2401,12 +2449,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "a").unwrap();
         let mut app = App::new(Config::default());
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         app.preview = crate::worker::Worker::spawn("failing", app.bell.clone(), |_: Vec<PreviewAsk>| -> Vec<PreviewFound> { panic!("boom") }, preview_failed);
         app.toggle_tree();
         until(&mut app, "the failure", |a| screen(a).contains("the preview failed"));
-        assert!(app.tree.as_mut().unwrap().next_ask().is_none(), "answered: nothing is asked again");
+        assert!(app.tree_mut().unwrap().next_ask().is_none(), "answered: nothing is asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2420,14 +2468,106 @@ mod tests {
         }
         let dir = dir.canonicalize().unwrap();
         let mut app = App::new(Config::default());
-        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.screen = Rect::new(0, 0, 160, 30);
         (app, dir)
     }
 
     fn select(app: &mut App, p: &std::path::Path) {
-        app.tree.as_mut().unwrap().select_path(p);
+        app.tree_mut().unwrap().select_path(p);
         screen(app);
+    }
+
+    #[test]
+    fn a_selection_in_the_preview_stays_with_its_space() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, a) = tree_on("preview-selection-space", &[("one.txt", "first line of the file\nsecond line\n")]);
+        app.cfg.editor = "vim".into();
+        app.spaces.push(Space { name: None, cwd: a.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        app.toggle_tree();
+        until(&mut app, "the preview", |a| screen(a).contains("first line of the file"));
+        let r = app.view.preview_rect.expect("the preview is drawn");
+        mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 4, r.y + 3));
+        mouse_at(&mut app, MouseEventKind::Drag(MouseButton::Left), (r.x + 10, r.y + 3));
+        screen(&mut app);
+        assert!(app.view.tree.selecting(), "a selection is being made in a's preview");
+        app.active = 1;
+        app.toggle_tree();
+        screen(&mut app);
+        assert!(!app.view.tree.selecting(), "b's preview shows none of it");
+        app.active = 0;
+        screen(&mut app);
+        assert!(!app.view.tree.selecting(), "and it is gone when a shows again");
+        let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[test]
+    fn each_space_shows_its_own_tree_and_a_hidden_one_drops_its_answers_and_asks_again_when_shown() {
+        let (mut app, a) = tree_on("tree-per-space-a", &[("one.txt", "first file"), ("two.txt", "second file")]);
+        let b = a.with_file_name(format!("{}-b", a.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("three.txt"), "third file").unwrap();
+        app.spaces.push(Space { name: None, cwd: b.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        // Loads wait for the test's word, so an answer can arrive while its space is hidden.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (asked, mut load) = (loads.clone(), preview_work());
+        app.preview = crate::worker::Worker::spawn(
+            "gated",
+            app.bell.clone(),
+            move |jobs: Vec<PreviewAsk>| {
+                asked.fetch_add(jobs.iter().filter(|j| matches!(j, PreviewAsk::Load(..))).count(), std::sync::atomic::Ordering::SeqCst);
+                let _ = gate.recv();
+                load(jobs)
+            },
+            preview_failed,
+        );
+        let loaded = |n| {
+            let t = Instant::now();
+            while loads.load(std::sync::atomic::Ordering::SeqCst) < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "load {n} was never asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.toggle_tree();
+        screen(&mut app);
+        loaded(1);
+        go.send(()).unwrap();
+        until(&mut app, "a's first preview", |a| screen(a).contains("first file"));
+        select(&mut app, &a.join("two.txt"));
+        loaded(2);
+
+        app.active = 1;
+        assert!(!screen(&mut app).contains("two.txt"), "space b shows no tree");
+        assert!(app.tree().is_none() && app.focus == Focus::Panes, "the keys left the tree b does not have");
+        go.send(()).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(300) {
+            app.take_results();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hidden = app.spaces[0].files.tree.as_ref().unwrap();
+        assert!(hidden.shown_preview().is_some_and(|p| p.path == a.join("one.txt")), "a's answer came while a was hidden: dropped");
+
+        app.toggle_tree();
+        screen(&mut app);
+        loaded(3);
+        go.send(()).unwrap();
+        until(&mut app, "b's own tree", |a| screen(a).contains("third file"));
+        assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(b.join("three.txt").as_path()));
+
+        app.active = 0;
+        screen(&mut app);
+        loaded(4);
+        assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(a.join("two.txt").as_path()), "a's tree is as a left it");
+        go.send(()).unwrap();
+        until(&mut app, "a asked again once shown", |a| screen(a).contains("second file"));
+        assert!(app.spaces[1].files.tree.is_some(), "b's tree stays open while a shows");
+        app.close_tree();
+        assert!(app.tree().is_none() && app.spaces[1].files.tree.is_some(), "closing a's tree leaves b's");
+        drop(go);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
@@ -2437,14 +2577,14 @@ mod tests {
         app.builtins = true;
         app.toggle_tree();
         select(&mut app, &dir.join("folder.csv"));
-        assert!(app.preview_asked.is_none(), "a folder is never asked about");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "a folder is never asked about");
         select(&mut app, &dir.join("a.csv"));
         until(&mut app, "the table", |a| screen(a).contains("a.rs │ 12"));
         assert!(screen(&mut app).contains("a.csv · 15B · csv table"), "{}", screen(&mut app));
         // A search hit shows its line in the plain preview: nothing is asked.
         {
             let view = std::mem::take(&mut app.view.tree);
-            let t = app.tree.as_mut().unwrap();
+            let t = app.tree_mut().unwrap();
             t.key(&view, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
             for c in "a.rs".chars() {
                 t.key(&view, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -2453,17 +2593,17 @@ mod tests {
             app.view.tree = view;
         }
         screen(&mut app);
-        assert!(!app.tree.as_ref().unwrap().whole_file() && app.tree.as_ref().unwrap().selected_path() == Some(dir.join("a.csv").as_path()), "a hit is selected");
-        assert!(app.preview_asked.is_none(), "a search hit is never asked about");
-        app.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.tree().unwrap().whole_file() && app.tree().unwrap().selected_path() == Some(dir.join("a.csv").as_path()), "a hit is selected");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "a search hit is never asked about");
+        app.spaces[0].files.tree.as_mut().unwrap().key(&app.view.tree, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         select(&mut app, &dir.join("b.txt"));
-        assert!(app.preview_asked.is_none(), "no source previews .txt");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "no source previews .txt");
         until(&mut app, "the text", |a| screen(a).contains("plain words"));
         select(&mut app, &dir.join("c.CSV"));
         until(&mut app, "the upper-case one", |a| screen(a).contains("x │ y"));
         app.builtins = false;
         select(&mut app, &dir.join("a.csv"));
-        assert!(app.preview_asked.is_none(), "with the built-ins off, master's preview");
+        assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "with the built-ins off, master's preview");
         until(&mut app, "the plain csv", |a| screen(a).contains("name,n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2523,7 +2663,7 @@ mod tests {
                 modes: views(),
                 mode: mode.into(),
             };
-            let req = app.preview_asked.as_ref().unwrap().req;
+            let req = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             app.plugins.slot("viewer", answer(req, "as a chat", "chat"));
             let s = screen(&mut app);
             assert!(s.contains("as a chat") && s.contains("viewer · conversation · records"), "the views are named in the header: {s}");
@@ -2532,7 +2672,7 @@ mod tests {
             // The menu item and v run the same; the key's mapping is checked in the tree's own test.
             app.run_action(Action::NextView, &MenuCtx::Global);
             assert_eq!(app.preview_modes.get("viewer").map(String::as_str), Some("raw"), "remembered for the plugin");
-            let again = app.preview_asked.as_ref().unwrap().req;
+            let again = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             assert!(again > req, "the file is asked for again, in that view");
             app.plugins.slot("viewer", answer(again, "as records", "raw"));
             let s = screen(&mut app);
@@ -2541,7 +2681,7 @@ mod tests {
             let r = app.view.tree.views.iter().find(|(_, i)| *i == 0).expect("Conversation is clickable").0;
             mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (r.x, r.y));
             assert_eq!(app.preview_modes.get("viewer").map(String::as_str), Some("chat"));
-            let again = app.preview_asked.as_ref().unwrap().req;
+            let again = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
 
             // A plugin that names a view it does not offer is refused, and an answer with one view shows no view at all.
             assert!(crate::slots::over_cap(&answer(again, "x", "table")).is_some());
@@ -2580,7 +2720,7 @@ mod tests {
             let t = Instant::now();
             select(&mut app, &dir.join("a.xyz"));
             assert!(t.elapsed() < Duration::from_millis(250), "the loop asked and went on: {:?}", t.elapsed());
-            let asked = app.preview_asked.as_ref().expect("asked");
+            let asked = app.files().and_then(|f| f.asked.as_ref()).expect("asked");
             let req = asked.req;
             assert_eq!(asked.by, (true, "viewer".to_string()));
             let answer = |req, text: &str| crate::proto::PluginMsg::Preview { req, lines: vec![vec![crate::proto::TextSpan { text: text.into(), role: "ok".into() }]], cut: false, modes: vec![], mode: String::new() };
@@ -2598,7 +2738,7 @@ mod tests {
             assert!(screen(&mut app).contains("from the plugin"));
 
             select(&mut app, &dir.join("b.xyz"));
-            let req2 = app.preview_asked.as_ref().unwrap().req;
+            let req2 = app.files().and_then(|f| f.asked.as_ref()).unwrap().req;
             assert!(req2 > req);
             app.plugins.slot("viewer", answer(req, "late"));
             until(&mut app, "b's plain preview", |a| screen(a).contains("beta plain"));
@@ -2609,14 +2749,14 @@ mod tests {
             // A plugin that never answers: the plain preview comes, and nothing waits on it.
             select(&mut app, &dir.join("a.xyz"));
             until(&mut app, "a's plain preview", |a| screen(a).contains("alpha plain"));
-            assert!(app.preview_asked.as_ref().is_some_and(|a| !a.shown));
+            assert!(app.files().and_then(|f| f.asked.as_ref()).is_some_and(|a| !a.shown));
 
             // The Changes view shows the diff, or the file when it has none; a plugin is never asked there.
-            app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+            app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
             app.apply_git(GitFound::Marks(dir.clone(), [(dir.join("a.xyz"), 'N'), (dir.join("b.xyz"), 'N')].into()));
             screen(&mut app);
-            assert!(app.tree.as_ref().unwrap().wanted().is_some_and(|w| w.diff));
-            assert!(app.preview_asked.is_none(), "no request in Changes");
+            assert!(app.tree().unwrap().wanted().is_some_and(|w| w.diff));
+            assert!(app.files().and_then(|f| f.asked.as_ref()).is_none(), "no request in Changes");
             until(&mut app, "the file, its diff being empty", |a| screen(a).contains("alpha plain") || screen(a).contains("beta plain"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::remove_dir_all(&pdir).unwrap();
@@ -2631,7 +2771,7 @@ mod tests {
         let mut app = App::new(Config::default());
         for _ in 0..2 {
             app.learn_repo(&dir);
-            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         }
         app.repos.get_mut(&dir).unwrap().branch = Some("main".into());
         app.perform(Pending::RemoveWorktree(0));
@@ -2805,6 +2945,41 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_values_and_the_editor_list_show_the_hand_and_a_click_writes_config_json() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        crate::config::tests::with_temp_home(|| {
+            let path = crate::paths::config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut app = with_one_space();
+            app.cfg.editor = "nvim".into();
+            app.screen = Rect::new(0, 0, 160, 40);
+            app.overlay = Overlay::Settings(crate::settings::Settings::new(&app.cfg));
+            let at = |app: &mut App, row: &str, word: &str| {
+                let shown = screen(app);
+                let (y, line) = shown.lines().enumerate().find(|(_, l)| l.contains(row)).expect("the row drawn");
+                (line[..line.find(word).expect("the word in the row")].chars().count() as u16 + 1, y as u16)
+            };
+            let (x, y) = at(&mut app, "Order", "files, panes");
+            assert_eq!(app.pointer_at(app.screen, x, y), crate::pointer::POINTER, "a value in a row shows the hand");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            assert!(app.cfg.layout.files_first);
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"files\""), "config.json follows the click");
+
+            let (x, y) = at(&mut app, "Editor", "nvim");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            // the list's first line, under the row: nerd's own editor
+            let shown = screen(&mut app);
+            let row = shown.lines().position(|l| l.contains("Editor")).expect("the row drawn") + 1;
+            let line = shown.lines().nth(row).unwrap();
+            let (x, y) = (line[..line.find("nerd").expect("nerd under the row")].chars().count() as u16 + 1, row as u16);
+            assert_eq!(app.pointer_at(app.screen, x, y), crate::pointer::POINTER, "a row of the list shows the hand");
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (x, y));
+            assert_eq!(app.cfg.editor, "");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"editor\": \"\""));
+        });
+    }
+
+    #[test]
     fn a_plugin_turned_off_and_on_through_search_outside_a_pane_shows_its_new_value() {
         with_policy("search-plugin-toggle", || {
             let mut app = with_one_space();
@@ -2973,10 +3148,10 @@ mod tests {
             screen(&mut app);
             assert_eq!(app.focus, Focus::Tree);
             app.paste("main.rs\nmore");
-            assert_eq!(app.tree.as_ref().map(|t| t.query()), Some("main.rs"), "the tree's filter");
+            assert_eq!(app.tree().map(|t| t.query()), Some("main.rs"), "the tree's filter");
             app.focus = Focus::Sidebar;
             app.paste("dropped");
-            assert_eq!(app.tree.as_ref().map(|t| t.query()), Some("main.rs"), "the sidebar takes none");
+            assert_eq!(app.tree().map(|t| t.query()), Some("main.rs"), "the sidebar takes none");
         });
     }
 
@@ -3009,14 +3184,14 @@ mod tests {
             assert!(!app.overlay.is_open());
             assert_eq!(app.focus, Focus::Tree);
             let want = std::fs::canonicalize(dir.join("src/needle.rs")).unwrap();
-            assert_eq!(app.tree.as_ref().and_then(|t| t.selected_path()), Some(want.as_path()));
+            assert_eq!(app.tree().and_then(|t| t.selected_path()), Some(want.as_path()));
 
             std::fs::write(dir.join("other.rs"), "").unwrap();
             app.focus = Focus::Panes;
             search_for(&mut app, "other");
             press(&mut app, KeyCode::Enter);
             let want = std::fs::canonicalize(dir.join("other.rs")).unwrap();
-            assert_eq!((app.focus, app.tree.as_ref().and_then(|t| t.selected_path())), (Focus::Tree, Some(want.as_path())), "the tree already open");
+            assert_eq!((app.focus, app.tree().and_then(|t| t.selected_path())), (Focus::Tree, Some(want.as_path())), "the tree already open");
         });
     }
 
@@ -3176,8 +3351,8 @@ mod tests {
         let research = Tab { name: None, layout: Layout::new(3), panes: HashMap::from([(3, pane(&app, 3, Some("reader")))]), isolation_new: None };
         // A folder that is not there: Search walks nothing for these spaces, not the real `/`.
         let cwd = std::env::temp_dir().join("nerd-test-no-such-folder");
-        app.spaces.push(Space { name: Some("work".into()), cwd: cwd.clone(), tabs: vec![main, two], active_tab: 0, isolation_new: None });
-        app.spaces.push(Space { name: Some("research".into()), cwd, tabs: vec![research], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: Some("work".into()), cwd: cwd.clone(), tabs: vec![main, two], active_tab: 0, isolation_new: None, files: Default::default() });
+        app.spaces.push(Space { name: Some("research".into()), cwd, tabs: vec![research], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 5;
         // tall enough for the whole Messages window at its 80 columns
         app.screen = Rect::new(0, 0, 160, 40);
@@ -4179,12 +4354,12 @@ mod tests {
         let mut app = with_one_space();
         app.spaces[0].cwd = dir.clone();
         app.toggle_tree();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         let marks: HashMap<PathBuf, char> = [(dir.join("a.txt"), 'M')].into();
         assert!(!app.apply_git(GitFound::Marks(PathBuf::from("/elsewhere"), marks.clone())), "another space's marks");
-        assert!(app.tree.as_ref().unwrap().wanted().is_none(), "nothing listed from them");
+        assert!(app.tree().unwrap().wanted().is_none(), "nothing listed from them");
         assert!(app.apply_git(GitFound::Marks(dir.clone(), marks)), "the active space's marks");
-        assert!(app.tree.as_ref().unwrap().wanted().is_some());
+        assert!(app.tree().unwrap().wanted().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4194,7 +4369,7 @@ mod tests {
         let pane = agent_pane(&app, 1, Default::default());
         app.spaces[0].tabs[0].panes.insert(1, pane);
         let shell = crate::detect::Foreground { pid: 9, command: "zsh".into(), argv: vec!["-zsh".into()], agent: None };
-        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, cwd: None };
+        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: Vec::new() };
         assert!(app.apply_foregrounds(vec![found(1, Some(shell.clone()))]), "the agent left");
         assert_eq!(app.pane(1).map(|p| p.label()), Some("zsh".into()));
         assert!(!app.apply_foregrounds(vec![found(1, Some(shell)), found(99, None)]), "nothing new, and a pane gone is skipped");
@@ -4317,13 +4492,13 @@ mod tests {
         assert!(app.prefix, "control and the B key arms it on a Russian layout");
         app.key(ctrl('и'));
         assert_eq!(written(&mut pane), [0x02], "and twice reaches the pane there too");
-        let tree = app.tree.is_some();
+        let tree = app.tree().is_some();
         app.key(ctrl('и'));
         app.key(bare('е'));
-        assert_eq!(app.tree.is_some(), !tree, "then the T key, printing е, is option+T");
+        assert_eq!(app.tree().is_some(), !tree, "then the T key, printing е, is option+T");
         app.key(ctrl('b'));
         app.key(bare('T'));
-        assert_eq!(app.tree.is_some(), tree, "and its case does not matter");
+        assert_eq!(app.tree().is_some(), tree, "and its case does not matter");
         app.key(ctrl('b'));
         app.key(bare('s'));
         assert_eq!(app.sidebar, !sidebar, "on: then s is option+S");
@@ -4398,6 +4573,7 @@ mod tests {
             main: Some(call("Agent", "Find the callers", Outcome::Running)),
             subs: vec![Sub { id: "a1".into(), kind: "Explore".into(), task: "Find the callers".into(), started: now, last: now, stopped: None, calls: vec![call("Read", "src/client.rs", Outcome::Ok)], alone: false }],
             cut: false,
+            wrote: Vec::new(),
         }
     }
 
@@ -5103,7 +5279,7 @@ mod tests {
         std::fs::write(linked.join(".git"), "gitdir: x").unwrap();
         let mut app = App::new(Config::default());
         for (i, d) in [&plain, &main, &linked, &other].into_iter().enumerate() {
-            app.spaces.push(Space { name: None, cwd: d.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: d.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
             app.view.hits.sidebar_spaces.push((Rect::new(0, i as u16, 10, 1), i));
         }
         let menu = |app: &App, i| rows(app.space_menu(i, (1, 1)).unwrap());
@@ -5136,7 +5312,7 @@ mod tests {
     #[test]
     fn a_new_tab_from_the_space_menu_is_started_in_that_space() {
         let mut app = with_one_space();
-        app.spaces.push(Space { name: None, cwd: std::env::temp_dir(), tabs: Vec::new(), active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: std::env::temp_dir(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.run_action(Action::NewTab, &MenuCtx::Space(1));
         // No broker in a unit test: the launch is tried and refused, and only the named space could have grown.
         assert!(app.notice.as_deref().is_some_and(|n| n.starts_with("failed to launch")), "{:?}", app.notice);
@@ -5153,8 +5329,8 @@ mod tests {
         let menu = |app: &App, path: &std::path::Path| rows(app.tree_menu(path.to_path_buf(), path.is_dir(), (1, 1)));
         let file = ["Open in editor [⌥+E]", "Open in its app [⌥+J]", "Insert path into pane [⌥+I]", "Copy path [⌥+Y]"];
         let folder = ["Go to this folder in the pane [⌥+D]", "Open as a space [⌥+P]", "Make it the root [⌥+=]", "New file or folder… [⌥+A]", "Open in Finder [⌥+J]", "Copy path [⌥+Y]"];
-        let on = ["Full screen [z]", "~Next view [v]", "Wrap long lines [w]"];
-        let off = ["~Full screen [z]", "~Next view [v]", "~Wrap long lines [w]"];
+        let on = ["Full screen [z]", "Fold file tree", "~Next view [v]", "Wrap long lines [w]"];
+        let off = ["~Full screen [z]", "~Fold file tree", "~Next view [v]", "~Wrap long lines [w]"];
         let expect = |what: &[&str], view: &str, shape: &str, hidden: &str, zoom: &[&str]| -> Vec<String> {
             let mut v = strings(what);
             v.extend(strings(&["—", view, hidden, "Filter names…", "Search contents… [⌥+G]", shape, "—", "Root one level up [⌫]", "Reload [⌥+R]", "—"]));
@@ -5167,8 +5343,8 @@ mod tests {
         assert_eq!(menu(&app, &dir.join("sub")), expect(&folder, "Show changes", "~Changes as a list", show, &on), "a folder");
         app.cfg.preview = false;
         assert_eq!(menu(&app, &dir.join("a.txt")), expect(&file, "Show changes", "~Changes as a list", show, &off), "preview off greys both");
-        app.tree.as_mut().unwrap().toggle_hidden();
-        app.tree.as_mut().unwrap().set_view(crate::tree::View::Changes);
+        app.tree_mut().unwrap().toggle_hidden();
+        app.tree_mut().unwrap().set_view(crate::tree::View::Changes);
         assert_eq!(menu(&app, &dir.join("a.txt")), expect(&file, "Show files", "Changes as a list", "Hide hidden files [⌥+H]", &off), "changes view");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5180,11 +5356,16 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, "{}").unwrap();
             let (mut app, dir) = tree_on("tree-hidden-live", &[(".dot", "x"), ("a.txt", "x")]);
+            app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+            app.active = 1;
+            app.toggle_tree();
+            app.active = 0;
             app.toggle_tree();
             assert!(screen(&mut app).contains(".dot"));
             std::fs::write(&path, r#"{"tree_hidden": false}"#).unwrap();
             app.reload_cfg();
             assert!(!screen(&mut app).contains(".dot"), "the changed value reaches the open tree");
+            assert!(app.spaces[1].files.tree.as_ref().is_some_and(|t| !t.hidden()), "and a hidden space's tree too");
             app.run_action(Action::TreeHidden, &MenuCtx::Tree(dir.join("a.txt")));
             assert!(screen(&mut app).contains(".dot"));
             std::fs::write(&path, r#"{"tree_hidden": false, "pane_gap": 2}"#).unwrap();
@@ -5219,7 +5400,7 @@ mod tests {
     fn a_tree_opens_with_hidden_files_as_tree_hidden_says() {
         let (mut only, dot_dir) = tree_on("tree-hidden-only", &[(".first", "x"), (".second", "x")]);
         only.toggle_tree();
-        let t = only.tree.as_ref().unwrap();
+        let t = only.tree().unwrap();
         assert_eq!(t.selected_path().map(|p| p.file_name().unwrap().to_owned()), Some(".first".into()), "the cursor is on the first dot entry, not ../");
         let _ = std::fs::remove_dir_all(&dot_dir);
         let (mut app, dir) = tree_on("tree-hidden-cfg", &[(".dot", "x"), ("a.txt", "x")]);
@@ -5252,7 +5433,7 @@ mod tests {
         app.toggle_tree();
         let ctx = MenuCtx::Tree(dir.join("sub"));
         app.run_action(Action::TreeHidden, &ctx);
-        assert!(app.tree.as_ref().unwrap().hidden());
+        assert!(app.tree().unwrap().hidden());
         std::fs::write(dir.join("new.txt"), "x").unwrap();
         app.run_action(Action::TreeReload, &ctx);
         assert!(screen(&mut app).contains("new.txt"), "reread from disk");
@@ -5317,7 +5498,7 @@ mod tests {
     #[test]
     fn from_the_tab_bar_shift_option_and_an_arrow_reaches_the_areas_beside_it() {
         let mut app = with_one_space();
-        app.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
+        app.spaces[0].files.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
         app.view.tree_rect = Some(Rect::new(80, 1, 40, 30));
 
         app.focus = Focus::Tabs;
@@ -5344,7 +5525,7 @@ mod tests {
     #[test]
     fn shift_option_and_an_arrow_leaves_the_tree_and_never_walks_it() {
         let mut app = with_one_space();
-        app.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
+        app.spaces[0].files.tree = Some(crate::tree::Tree::new(PathBuf::from("/"), false));
         app.view.tree_rect = Some(Rect::new(80, 1, 40, 30));
         app.focus = Focus::Tree;
 
@@ -5358,7 +5539,7 @@ mod tests {
             assert_eq!(app.focus, Focus::Tree, "option+{code:?} stays put");
         }
         // and the tree never saw those arrows: they are the modifier's, not its own
-        assert!(app.tree.is_some(), "the tree is still open and still holds the keys");
+        assert!(app.tree().is_some(), "the tree is still open and still holds the keys");
     }
 
     #[test]
@@ -5391,7 +5572,7 @@ mod tests {
         for n in 1..=12 {
             app.key(KeyEvent::new(KeyCode::F(n), KeyModifiers::NONE));
         }
-        assert!(app.tree.is_none(), "no F key opens anything");
+        assert!(app.tree().is_none(), "no F key opens anything");
         assert!(matches!(app.overlay, Overlay::None), "and none of them opens an overlay");
     }
 
@@ -5826,7 +6007,9 @@ mod tests {
             }
         }
         let t = &app.pane(2).unwrap().term;
-        assert!(!t.holding() && !t.queued(), "the ended update was parsed whole in the turn that took its end");
+        // The turn is promised whole only within the frame allowance (wall-clock): a frame cut sooner than 8 ms is a defect.
+        assert!(!t.holding(), "the ended update was released in the turn that took its end");
+        assert!(!t.queued() || t.cut_after.is_some_and(|d| d >= PUMP_BUDGET * 2), "the ended update was parsed whole, or cut only after its allowance: {:?}", t.cut_after);
         assert!(t.screen().contents().contains("0123456789abcdef"));
         assert!(app.pane(1).unwrap().term.queued(), "the flood still gave way after one slice");
     }
@@ -5899,6 +6082,360 @@ mod tests {
         assert!(!app.settle_exits_at(t0 + Duration::from_millis(1900)));
         assert!(app.settle_exits_at(t0 + Duration::from_millis(2100)), "2 s after the exit the rest goes");
         assert!(app.pane(2).is_none());
+    }
+
+    #[test]
+    fn a_block_editor_is_pumped_and_closes_with_its_editor_while_its_space_stays() {
+        let mut app = with_one_space();
+        let (shell, _shell_tx) = fed_pane(&app, 1, None);
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        for id in [5, 6] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].files.editors.add(pane);
+        }
+        let (pane, tx) = fed_pane(&app, 7, None);
+        app.spaces[0].files.editors.add(pane);
+        tx.send(b"block editor here".to_vec()).unwrap();
+        app.pump_pty(Duration::from_millis(50));
+        assert!(app.pane(7).unwrap().term.screen().live_contents().contains("block editor here"), "pumped like a tab pane");
+        assert_eq!(app.locate(7), Some(Place::Files(0)));
+        assert!(!app.tab_panes().any(|p| p.id == 7) && app.all_panes().any(|p| p.id == 7), "no one reaches it, nerd runs it");
+        app.exited((7, Some("code 0".into())));
+        drop(tx);
+        while app.pump_pty(Duration::from_millis(50)).1 {}
+        assert!(app.settle_exits_at(Instant::now() + Duration::from_secs(1)), "its exit closes it");
+        assert!(app.pane(7).is_none() && app.spaces.len() == 1 && app.spaces[0].tabs.len() == 2, "the space and its tabs stay");
+        let e = &app.spaces[0].files.editors;
+        assert_eq!(e.layout.as_ref().map(|l| l.pane_ids().len()), Some(2), "its place in the block goes");
+        for id in [5, 6] {
+            app.drop_pane(id, None);
+        }
+        assert!(app.spaces[0].files.editors.layout.is_none() && app.pane(1).is_some(), "the last editor leaves no layout; the shell stays");
+    }
+
+    #[test]
+    fn a_block_editor_gets_its_spawn_answer_and_a_failed_one_closes_it_alone() {
+        let mut app = with_one_space();
+        let (shell, _tx) = fed_pane(&app, 1, None);
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let pane = starting_pane(&app, 5, &["/bin/sh"]);
+        app.spaces[0].files.editors.add(pane);
+        assert!(app.spawn_wait().is_some(), "an Update waits for it too");
+        app.pane_mut(5).unwrap().pty.overdue();
+        let pane = starting_pane(&app, 2, &["/bin/sh"]);
+        app.spaces[0].tabs[1].panes.insert(2, pane);
+        assert!(!app.spawned((2, Ok((None, master().0)))));
+        assert!(!app.tick_spawns() && app.pane(5).is_some(), "any answer from the broker resets the block editor's wait too");
+        assert!(!app.spawned((5, Ok((None, master().0)))));
+        assert!(app.pane(5).is_some_and(|p| !p.pty.starting()), "attached");
+        let pane = starting_pane(&app, 6, &["/bin/sh"]);
+        app.spaces[0].files.editors.add(pane);
+        app.pane_mut(6).unwrap().pty.overdue();
+        assert!(app.tick_spawns());
+        assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only the failed one closed");
+        let next = app.next_id;
+        assert!(!app.restart_pane(5), "a block editor is never given a shell");
+        assert_eq!(app.next_id, next, "not even tried: no id was taken for one");
+        assert!(app.spaces[0].files.editors.panes.get(&5).is_some_and(|p| p.argv == ["/bin/sh"]), "pane 5 is as it was");
+    }
+
+    #[test]
+    fn a_block_editor_is_probed_and_ticked_like_a_tab_pane() {
+        crate::session::tests::with_temp_state_dir("block-probe", || {
+            let mut app = with_one_space();
+            let (mut pane, _tx) = fed_pane(&app, 5, None);
+            // No agent: the probe then leaves the hook's state files alone.
+            (pane.agent, pane.pty.child_pid, pane.cwd) = (None, Some(std::process::id()), PathBuf::from("/nonexistent"));
+            app.spaces[0].files.editors.add(pane);
+            app.pane_mut(5).unwrap().pty.stalled = true;
+            app.probed_at = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+            app.tick_states();
+            assert_eq!(app.notice.as_deref(), Some("pane is not reading input"), "its state is ticked");
+            let here = std::env::current_dir().unwrap();
+            until(&mut app, "the probe's answer for the block editor", |a| a.pane(5).is_some_and(|p| p.cwd == here));
+        });
+    }
+
+    #[test]
+    fn a_stop_dumps_tab_panes_and_never_a_block_editor_s_unsaved_text() {
+        crate::session::tests::with_temp_state_dir("block-dump", || {
+            let mut app = with_one_space();
+            let (shell, _t1) = fed_pane(&app, 1, None);
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            let (ed, _t2) = fed_pane(&app, 5, None);
+            app.spaces[0].files.editors.add(ed);
+            app.dump_screens();
+            assert!(crate::session::screen_path(1).exists());
+            assert!(!crate::session::screen_path(5).exists(), "a restart brings no editor back to show it");
+        });
+    }
+
+    #[test]
+    fn a_block_editor_hears_the_theme_turn() {
+        use std::io::Read;
+        let mut app = with_one_space();
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (pty, _tx) = Pty::fake(5, std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+        let mut pane = Pane::new(5, Term::new(80, 24, 100), pty, PathBuf::from("/"), Vec::new());
+        pane.term.theme_notify = true;
+        app.spaces[0].files.editors.add(pane);
+        app.cfg.theme = crate::config::ThemeMode::Auto;
+        app.caps.dark = Some(!app.theme_dark);
+        app.apply_theme();
+        theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut got = [0u8; 64];
+        let n = theirs.read(&mut got).unwrap();
+        assert_eq!(&got[..n], crate::term::theme_report(app.theme_dark).as_slice());
+    }
+
+    #[test]
+    fn the_last_pane_of_a_space_with_block_editors_leaving_gets_a_shell_and_the_space_stays() {
+        let one_shell = |app: &mut App| {
+            app.spaces[0].tabs.truncate(1);
+            let (mut shell, tx) = fed_pane(app, 1, None);
+            shell.argv = shell_argv();
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            drop(tx);
+        };
+        let leave = |app: &mut App| {
+            app.exited((1, Some("code 0".into())));
+            while app.pump_pty(Duration::from_millis(20)).1 {}
+            app.settle_exits_at(Instant::now() + Duration::from_secs(1));
+        };
+        let mut app = with_one_space();
+        one_shell(&mut app);
+        leave(&mut app);
+        assert!(app.spaces.is_empty(), "with no editor in its block the space closes, as before");
+
+        let mut app = with_one_space();
+        one_shell(&mut app);
+        let (ed, _t) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        let body = match app.confirm_overlay(Pending::ClosePane) {
+            Overlay::Confirm(c, _) => c.body.clone(),
+            _ => panic!("close pane asks"),
+        };
+        assert!(body.starts_with("2 panes will close"), "closing that pane takes the space and its editor: {body}");
+        // No broker in a unit test: no shell starts, and the pane stays rather than the space going.
+        leave(&mut app);
+        assert!(app.pane(1).is_some() && app.pane(5).is_some() && app.spaces.len() == 1, "nothing closed");
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("stays open for its editors")), "{:?}", app.notice);
+        let new = app.next_id;
+        app.shell_in_place(1, |id, _| Ok(Pty::fake(id, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap()).0));
+        let tab = &app.spaces[0].tabs[0];
+        assert_eq!((tab.layout.pane_ids(), tab.panes.get(&new).map(|p| p.argv.clone())), (vec![new], Some(shell_argv())), "a shell took its place");
+        assert!(app.pane(1).is_none() && app.pane(5).is_some(), "the editor stays");
+    }
+
+    /// Space 0 with one tab holding shell pane 1, and editor pane 5 in its block.
+    fn lone_shell_and_an_editor() -> App {
+        let mut app = with_one_space();
+        app.spaces[0].tabs.truncate(1);
+        let (mut shell, _) = fed_pane(&app, 1, None);
+        shell.argv = shell_argv();
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let (ed, _) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        app.next_id = 10;
+        app
+    }
+
+    #[test]
+    fn a_shell_in_place_the_broker_refuses_or_never_answers_keeps_the_space_and_its_editors() {
+        crate::session::tests::with_temp_state_dir("in-place-refused", || {
+            for silent in [false, true] {
+                let mut app = lone_shell_and_an_editor();
+                let bell = app.bell.clone();
+                app.shell_in_place(1, |id, _| Ok(Pty::waiting(id, 80, 24, bell)));
+                assert!(app.pane(10).is_some_and(|p| p.pty.starting()), "the shell is on its way");
+                if silent {
+                    app.pane_mut(10).unwrap().pty.overdue();
+                    assert!(app.tick_spawns());
+                } else {
+                    app.spawned((10, Err("openpty: out of ptys".into())));
+                }
+                assert!(app.spaces.len() == 1 && app.pane(5).is_some(), "silent {silent}: nothing closed");
+                assert!(app.pane(10).is_some_and(|p| !p.pty.starting()), "silent {silent}: the pane stays, ended");
+                assert!(app.notice.as_deref().is_some_and(|n| n.ends_with("the space stays open for its editors")), "{:?}", app.notice);
+                assert!(!app.tick_spawns() && app.spawn_wait().is_none(), "it is not failed again, and nothing waits on it");
+                assert!(app.handover_panes().is_ok_and(|h| h.iter().any(|p| p.id == 10)), "an Update still carries it");
+                app.handover_failed();
+            }
+        });
+    }
+
+    #[test]
+    fn a_late_answer_for_a_pane_given_up_on_is_sent_away_and_the_pane_stays() {
+        use std::io::Read;
+        let mut app = lone_shell_and_an_editor();
+        let bell = app.bell.clone();
+        app.shell_in_place(1, |id, _| Ok(Pty::waiting(id, 80, 24, bell)));
+        app.pane_mut(10).unwrap().pty.overdue();
+        assert!(app.tick_spawns());
+        assert!(app.pane(10).is_some_and(|p| !p.pty.starting() && p.pty.gave_up()), "given up");
+        let (fd, mut theirs) = master();
+        assert!(app.spawned((10, Ok((Some(4242), fd)))), "the shell that came late is killed, not left in the broker");
+        let _ = theirs.set_read_timeout(Some(Duration::from_secs(2)));
+        assert_eq!(theirs.read(&mut [0u8; 8]).unwrap(), 0, "its master was dropped");
+        app.exited((10, Some("signal 1 (SIGHUP)".into())));
+        assert!(!app.settle_exits_at(Instant::now() + Duration::from_secs(1)), "its exit closes nothing");
+        assert!(app.pane(10).is_some_and(|p| p.pty.child_pid.is_none()) && app.pane(5).is_some() && app.next_id == 11, "the pane stays as it was");
+    }
+
+    #[test]
+    fn a_shell_in_place_that_leaves_at_once_is_not_replaced_again() {
+        let mut app = lone_shell_and_an_editor();
+        app.shell_in_place(1, |id, _| Ok(Pty::fake(id, std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap()).0));
+        app.notice = None;
+        app.drop_pane(10, Some("code 1"));
+        assert_eq!(app.next_id, 11, "no second shell was tried");
+        assert!(app.pane(10).is_some() && app.pane(5).is_some() && app.spaces.len() == 1);
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("its shell left at once (code 1)")), "{:?}", app.notice);
+        // One that lived past the start is replaced as usual (no broker here, so that try fails and says so).
+        app.shells_in_place.insert(10, Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+        app.notice = None;
+        app.drop_pane(10, Some("code 0"));
+        assert_eq!(app.next_id, 12, "a new shell was tried");
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("the shell would not start again")), "{:?}", app.notice);
+    }
+
+    #[test]
+    fn closing_the_last_pane_by_hand_closes_its_space_and_a_lone_pane_with_another_tab_closes_only_its_tab() {
+        let mut app = lone_shell_and_an_editor();
+        app.perform(Pending::ClosePane);
+        assert!(app.spaces.is_empty(), "confirmed by hand, with its editors counted: the space closes");
+
+        let mut app = with_one_space();
+        let (mut shell, tx) = fed_pane(&app, 1, None);
+        shell.argv = shell_argv();
+        app.spaces[0].tabs[0].panes.insert(1, shell);
+        let (other, _t) = fed_pane(&app, 2, None);
+        app.spaces[0].tabs[1].panes.insert(2, other);
+        let (ed, _t2) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        let next = app.next_id;
+        drop(tx);
+        app.exited((1, Some("code 0".into())));
+        while app.pump_pty(Duration::from_millis(20)).1 {}
+        assert!(app.settle_exits_at(Instant::now() + Duration::from_secs(1)));
+        assert!(app.spaces[0].tabs.len() == 1 && app.pane(1).is_none() && app.pane(2).is_some() && app.pane(5).is_some(), "only its tab closed");
+        assert!(app.next_id == next && app.notice.is_none(), "no shell was put in its place");
+    }
+
+    #[test]
+    fn a_block_editor_s_held_update_is_drawn_once_it_is_stale() {
+        let mut app = with_one_space();
+        let (ed, tx) = fed_pane(&app, 5, None);
+        app.spaces[0].files.editors.add(ed);
+        tx.send(b"\x1b[?2026hhalf a frame".to_vec()).unwrap();
+        app.pump_pty(Duration::from_millis(50));
+        assert!(app.pane(5).unwrap().term.holding(), "a synchronized update began");
+        std::thread::sleep(Duration::from_millis(200));
+        app.tick_states();
+        assert!(!app.pane(5).unwrap().term.holding(), "it is drawn as it is once it has been open too long");
+    }
+
+    #[test]
+    fn a_space_that_does_not_come_back_ends_the_editors_handed_over_with_it() {
+        let mut app = App::new(Config::default());
+        let ed = PaneSnapshot { id: 5, cwd: "/".into(), argv: editor::editor_argv(&user_shell(), "vim", None, "/x", true), agent_session: None, agent: crate::session::default_agent(), label: None, title: None, cols: 80, rows: 24, isolation: Default::default() };
+        let shell = PaneSnapshot { id: 1, argv: shell_argv(), ..ed.clone() };
+        let tab = TabSnapshot { name: None, layout: crate::layout::Snapshot::Pane(1), panes: vec![shell], focused: 1, isolation_new: None };
+        let files = crate::session::FilesSnapshot { layout: Some(crate::layout::Snapshot::Pane(5)), focused: 5, panes: vec![ed], ..Default::default() };
+        let snap = WorkspaceSnapshot { version: 2, active_space: 0, spaces: vec![SpaceSnapshot { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files }] };
+        let mut made = Vec::new();
+        // The tab's shell did not survive the handover; its editor did.
+        app.rebuild_tabs(&snap, true, |a, ps| {
+            made.push(ps.id);
+            (ps.id == 5).then(|| Pane { argv: ps.argv.clone(), ..fed_pane(a, 5, None).0 })
+        });
+        assert!(app.spaces.is_empty());
+        assert_eq!(made, [1, 5], "the editor's descriptor was taken up, and its pane dropped with the space, not left open");
+    }
+
+    #[test]
+    fn a_restart_brings_no_block_editor_back() {
+        crate::session::tests::with_temp_state_dir("restore-block", || {
+            let mut app = with_one_space();
+            app.spaces[0].tabs.truncate(1);
+            let (shell, _tx) = fed_pane(&app, 1, None);
+            app.spaces[0].tabs[0].panes.insert(1, shell);
+            let (mut ed, _) = fed_pane(&app, 5, None);
+            ed.argv = editor::editor_argv(&user_shell(), "vim", None, "/x", true);
+            app.spaces[0].files.editors.add(ed);
+            app.spaces[0].files.editors.opened.insert(5, [PathBuf::from("/x")].into());
+            crate::session::save(&app.snapshot()).unwrap();
+            // No broker in a unit test: every pane a restore tries fails and is named, so the notice says which were tried.
+            let mut again = App::new(Config::default());
+            again.restore();
+            assert_eq!(again.notice.as_deref().map(|n| n.starts_with("1 pane not restored: ")), Some(true), "only the tab's shell: {:?}", again.notice);
+            let snap = crate::session::load().unwrap();
+            assert_eq!(snap.spaces[0].files.panes.len(), 1, "it is in the snapshot, for an Update");
+            let mut made = Vec::new();
+            let mut back = App::new(Config::default());
+            back.rebuild_tabs(&snap, false, |a, ps| {
+                made.push(ps.id);
+                Some(fed_pane(a, ps.id, None).0)
+            });
+            assert_eq!(made, [1], "no editor, and no shell in its place");
+            let e = &back.spaces[0].files.editors;
+            assert!(e.panes.is_empty() && e.layout.is_none() && e.opened.is_empty());
+        });
+    }
+
+    #[test]
+    fn the_tree_as_each_space_left_it_comes_back_after_a_restart_and_an_update() {
+        let (mut app, a) = tree_on("tree-kept", &[("top.txt", "t")]);
+        std::fs::create_dir_all(a.join("sub/inner")).unwrap();
+        std::fs::write(a.join("sub/inner/deep.txt"), "d").unwrap();
+        app.spaces.push(Space { name: None, cwd: "/".into(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
+        for (si, id) in [(0, 1), (1, 2)] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[si].tabs.push(Tab { name: None, layout: Layout::new(id), panes: HashMap::from([(id, pane)]), isolation_new: None });
+        }
+        app.toggle_tree();
+        let t = app.tree_mut().unwrap();
+        t.goto_root(a.join("sub"));
+        t.select_path(&a.join("sub/inner/deep.txt"));
+        app.spaces[0].files.folded = true;
+        let snap: WorkspaceSnapshot = serde_json::from_slice(&serde_json::to_vec(&app.snapshot()).unwrap()).unwrap();
+        assert!(serde_json::to_value(&snap.spaces[1]).unwrap().get("files").is_none(), "a space with nothing in its block writes nothing for it");
+        for editors in [false, true] {
+            let mut back = App::new(Config::default());
+            back.rebuild_tabs(&snap, editors, |a, ps| Some(fed_pane(a, ps.id, None).0));
+            let f = &back.spaces[0].files;
+            let t = f.tree.as_ref().expect("open in the space it was open in");
+            assert_eq!((t.root(), t.selected_path()), (a.join("sub").as_path(), Some(a.join("sub/inner/deep.txt").as_path())), "update: {editors}");
+            assert!(f.folded && back.spaces[1].files.tree.is_none() && !back.spaces[1].files.folded, "and closed where it was closed");
+        }
+        std::fs::remove_dir_all(a.join("sub")).unwrap();
+        let mut gone = App::new(Config::default());
+        gone.rebuild_tabs(&snap, false, |a, ps| Some(fed_pane(a, ps.id, None).0));
+        assert_eq!(gone.spaces[0].files.tree.as_ref().map(|t| t.root()), Some(a.as_path()), "a folder gone since: the space's own");
+        let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[test]
+    fn closing_a_space_or_its_last_tab_counts_the_block_editors_it_takes() {
+        let mut app = with_one_space();
+        for id in [1, 2] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].tabs[id - 1].panes.insert(id, pane);
+        }
+        for id in [5, 6] {
+            let (pane, _) = fed_pane(&app, id, None);
+            app.spaces[0].files.editors.add(pane);
+        }
+        let body = |app: &mut App, what: Pending| match app.confirm_overlay(what) {
+            Overlay::Confirm(c, _) => c.body.clone(),
+            _ => panic!("a close that does not ask"),
+        };
+        assert!(body(&mut app, Pending::CloseSpace(0)).starts_with("4 panes will close"), "two tab panes and two editors");
+        assert!(body(&mut app, Pending::RemoveWorktree(0)).contains("4 panes will close"));
+        assert!(body(&mut app, Pending::CloseTab(0)).starts_with("1 pane will close"), "the space keeps its block while a tab is left");
+        app.close_tab(0, 1);
+        assert!(body(&mut app, Pending::CloseTab(0)).starts_with("3 panes will close"), "its last tab takes the block with it");
+        assert!(matches!(app.stop_overlay(), Overlay::Confirm(c, _) if c.body.starts_with("3 panes close")), "stopping the server counts them too");
     }
 
     #[test]
@@ -6056,7 +6593,7 @@ mod tests {
     fn a_failed_last_pane_does_not_detach_and_a_fresh_space_is_tried_once() {
         let mut app = App::new(Config::default());
         let pane = starting_pane(&app, 1, &["/bin/sh"]);
-        app.spaces.push(Space { name: None, cwd: PathBuf::from("/nonexistent"), tabs: vec![Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: PathBuf::from("/nonexistent"), tabs: vec![Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 2;
         app.spawned((1, Err("no such directory".into())));
         assert!(app.quit.is_none(), "the client stays");
@@ -6064,7 +6601,7 @@ mod tests {
         assert_eq!((app.fresh, app.next_id), (Some(2), 3), "one fresh space was tried");
         assert!(app.spaces.is_empty());
         let pane = starting_pane(&app, 2, &["/bin/sh"]);
-        app.spaces.push(Space { name: None, cwd: PathBuf::from("/"), tabs: vec![Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: None, cwd: PathBuf::from("/"), tabs: vec![Tab { name: None, layout: Layout::new(2), panes: HashMap::from([(2, pane)]), isolation_new: None }], active_tab: 0, isolation_new: None, files: Default::default() });
         app.spawned((2, Err("again".into())));
         assert_eq!(app.next_id, 3, "the fresh space failing is not tried again");
         assert!(app.quit.is_none());
@@ -6153,6 +6690,1084 @@ mod tests {
             drop(app);
             producer.join().unwrap();
         });
+    }
+
+    /// A pane whose program's input comes out of the stream returned.
+    fn socket_pane(app: &App, id: PaneId) -> (Pane, std::os::unix::net::UnixStream) {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut pane = agent_pane(app, id, Default::default());
+        pane.pty = Pty::adopt(id, theirs.into_raw_fd(), None, 80, 24, app.bell.clone()).unwrap();
+        ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        (pane, ours)
+    }
+
+    /// A 160×40 window: one tab with pane 1, the tree open, and editor 5 in the block; their input comes out of the streams.
+    fn block_with_an_editor(tag: &str) -> (App, PathBuf, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+        let (mut app, dir) = tree_on(tag, &[("a.txt", "x")]);
+        app.cfg.editor = "vim".into();
+        app.screen = Rect::new(0, 0, 160, 40);
+        let (shell, work) = socket_pane(&app, 1);
+        app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
+        let (mut ed, editor) = socket_pane(&app, 5);
+        ed.label = Some("vim".into());
+        app.spaces[0].files.editors.add(ed);
+        app.next_id = 10;
+        app.toggle_tree();
+        (app, dir, work, editor)
+    }
+
+    #[test]
+    fn the_block_s_editor_takes_the_content_part_with_no_frame_and_the_panes_stay_as_they_were() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-geometry");
+        let a = crate::ui::areas(&app, app.screen);
+        let (slot, pair) = (a.content.expect("the block shows its editor"), a.pair.unwrap());
+        assert!(slot.x > pair.x && slot.right() + 2 == pair.right() && slot.y == pair.y + 1 && slot.bottom() + 1 == pair.bottom(), "inside the frame, at its outer edge, every row: {slot:?} in {pair:?}");
+        let block = app.block_geometry(a.content);
+        assert_eq!(block.iter().map(|g| (g.id, g.rect, g.inner)).collect::<Vec<_>>(), [(5, slot, slot)], "no frame of its own");
+        let work = |app: &mut App, a: &crate::ui::Areas| app.pane_geometry(a.panes).iter().map(|g| (g.id, g.rect, g.text)).collect::<Vec<_>>();
+        let with = work(&mut app, &a);
+        let ed = app.spaces[0].files.editors.remove(5).unwrap();
+        let without = crate::ui::areas(&app, app.screen);
+        assert_eq!((without.panes, work(&mut app, &without)), (a.panes, with.clone()), "the work panes neither shrink nor gain a border for it");
+        app.spaces[0].files.editors.add(ed);
+
+        app.sync_sizes(&a);
+        let size = |app: &App, id| app.pane(id).map(|p| (p.pty.cols, p.pty.rows));
+        assert_eq!(size(&app, 5), Some((block[0].text.width, block[0].text.height)), "the editor is sized to its part");
+        assert_eq!(size(&app, 1), Some((with[0].2.width, with[0].2.height)));
+
+        app.pane_mut(5).unwrap().term.feed(b"hello from the editor");
+        let shown = screen(&mut app);
+        let line = shown.lines().nth(slot.y as usize).unwrap();
+        assert_eq!(line.chars().skip(slot.x as usize).take(21).collect::<String>(), "hello from the editor", "{shown}");
+        assert_eq!((app.view.content_rect, app.view.preview_rect), (Some(slot), None), "the content part is the editor's, not the preview's");
+        assert!(app.view.hits.panes.iter().any(|h| h.id == 5 && h.inner == block[0].text), "the mouse reaches it");
+        assert!(app.view.hits.borders.is_empty(), "no border between it and the panes");
+
+        // A click on it gives it the keys; one on the work pane takes them back.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (slot.x + 2, slot.y + 2));
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let pane = app.view.hits.panes.iter().find(|h| h.id == 1).unwrap().inner;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (pane.x + 2, pane.y + 2));
+        assert_eq!((app.focus, app.key_pane()), (Focus::Panes, Some(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_a_paste_and_the_search_reach_the_block_s_editor_while_it_has_the_keys_and_insert_path_the_tab_s_pane() {
+        let (mut app, dir, mut work, mut editor) = block_with_an_editor("block-keys");
+        screen(&mut app);
+        app.focus = Focus::Content;
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!((written(&mut editor), written(&mut work)), (b"x".to_vec(), Vec::new()), "a key");
+        app.paste("pasted");
+        assert!(String::from_utf8_lossy(&written(&mut editor)).contains("pasted") && written(&mut work).is_empty(), "a paste");
+        app.key(alt('/'));
+        assert_eq!(app.search.as_ref().map(|(id, _)| *id), Some(5), "the search in the pane");
+        app.key(alt('/'));
+        assert!(app.search.is_none());
+        app.tree_outcome(crate::tree::Outcome::InsertPath(dir.join("a.txt")));
+        let mut typed = Vec::new();
+        loop {
+            let b = written(&mut work);
+            if b.is_empty() {
+                break;
+            }
+            typed.extend(b);
+        }
+        assert!(String::from_utf8_lossy(&typed).ends_with("a.txt") && written(&mut editor).is_empty(), "a path goes to the tab's pane: {typed:?}");
+        assert_eq!(app.focus, Focus::Panes);
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!((written(&mut work), written(&mut editor)), (b"y".to_vec(), Vec::new()), "back in the panes");
+        app.focus = Focus::Tree;
+        assert_eq!(app.key_pane(), Some(1), "the tree's keys leave the tab's pane where it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_and_full_screen_act_on_the_block_s_editor_split_opens_its_file_in_another_and_restart_does_not() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-actions");
+        let (second, _s) = socket_pane(&app, 6);
+        app.spaces[0].files.editors.add(second);
+        screen(&mut app);
+        app.focus = Focus::Content;
+        assert_eq!(app.key_pane(), Some(6), "the block's focused editor");
+        let menu = rows(app.pane_menu(6, (1, 1)));
+        assert!(menu.iter().any(|r| r.starts_with("Split right")) && menu.iter().any(|r| r.starts_with("Split down")), "{menu:?}");
+        assert!(rows(app.pane_menu(1, (1, 1))).iter().any(|r| r.starts_with("Split right")), "a tab's pane splits as before");
+        app.key(alt('\\'));
+        assert_eq!(app.next_id, 10, "an editor that names no file of its own splits into nothing");
+        app.spaces[0].files.editors.shown.insert(6, dir.join("a.txt"));
+        for (key, next) in [('\\', 11), ('-', 12)] {
+            app.notice = None;
+            app.key(alt(key));
+            let notice = app.notice.clone().unwrap_or_default();
+            // No broker in a unit test: the editor nerd tried to start says what it was.
+            assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("a.txt").to_string_lossy()), "{key}: {notice}");
+            assert_eq!((app.next_id, app.spaces[0].tabs[0].layout.pane_count()), (next, 1), "{key}: an editor on its file, never a shell");
+        }
+        assert_eq!(app.spaces[0].files.editors.panes.len(), 2);
+
+        app.key(alt('z'));
+        assert!(app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed() && !app.spaces[0].tabs[0].layout.is_zoomed(), "full screen in the block");
+        app.key(alt('z'));
+        assert!(!app.spaces[0].files.editors.layout.as_ref().unwrap().is_zoomed());
+
+        assert!(matches!(app.run_action(Action::Isolation, &MenuCtx::Pane(6)), Overlay::None), "a block editor keeps the isolation it started with");
+        let Overlay::Isolation(w) = app.run_action(Action::Isolation, &MenuCtx::Pane(1)) else { panic!("its Isolation window") };
+        assert!(w.restart, "a tab's pane keeps its restart");
+        app.overlay = Overlay::None;
+
+        app.key(alt('w'));
+        let Overlay::Confirm(c, Pending::ClosePane) = &app.overlay else { panic!("close pane asks") };
+        assert!(c.body.starts_with("1 pane will close") && c.about == "claude", "{} / {}", c.body, c.about);
+        app.overlay = Overlay::None;
+        app.perform(Pending::ClosePane);
+        assert!(app.pane(6).is_none() && app.pane(5).is_some() && app.pane(1).is_some(), "only that editor closed");
+        app.sync_tree();
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)), "the block's other editor has the keys");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The open requests a fake vim has been sent so far.
+    fn vim_calls(vim: &mut std::os::unix::net::UnixStream) -> Vec<serde_json::Value> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut b = [0u8; 4096];
+        while let Ok(n @ 1..) = vim.read(&mut b) {
+            bytes.extend_from_slice(&b[..n]);
+        }
+        serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>().map(Result::unwrap).collect()
+    }
+
+    fn vim_call(path: &std::path::Path, line: u32, id: i64) -> serde_json::Value {
+        serde_json::json!(["call", "NerdOpen", [path.to_string_lossy(), line, 0], -id])
+    }
+
+    /// A PNG's signature and header, 640×480: enough to be a picture to the preview and to Kitty's bytes.
+    fn png_head() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(640u32.to_be_bytes());
+        png.extend(480u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0]);
+        png
+    }
+
+    /// The explicit open waiting for the preview worker's word on its file has had it.
+    fn sorted(app: &mut App) {
+        until(app, "the preview worker's word on the file", |a| a.files().is_some_and(|f| f.opening.is_none()));
+    }
+
+    /// The selected file is the one the preview shows.
+    fn previewed(app: &mut App, what: &str) {
+        until(app, what, |a| {
+            a.sync_tree();
+            let t = a.tree().unwrap();
+            t.selected_file().is_some_and(|f| t.shown_preview().is_some_and(|p| p.path == f))
+        });
+    }
+
+    /// Every act of the person's that moves the tree's selection, each checked by `after`: a key, a left click, the
+    /// wheel with the keys in the content part and in the tree, a right click, a paste and typing in the filter.
+    fn acts_that_move_the_selection(app: &mut App, dir: &std::path::Path, mut after: impl FnMut(&mut App, &str)) {
+        for f in ["b", "c", "d", "e", "f", "g", "h"] {
+            std::fs::write(dir.join(format!("{f}.txt")), f).unwrap();
+        }
+        app.tree_mut().unwrap().reload();
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        screen(app);
+        let rows = app.view.tree_rect.expect("the rows are drawn");
+        let selected = |app: &App| app.tree().and_then(|t| t.selected_file()).map(std::path::Path::to_path_buf);
+        let moved = |app: &App, at: &Option<PathBuf>, what: &str| assert!(selected(app).is_some() && selected(app) != *at, "{what} moved the selection");
+        app.focus = Focus::Tree;
+        press(app, KeyCode::Down);
+        assert_eq!(selected(app), Some(dir.join("b.txt")));
+        after(app, "a key");
+        let at = selected(app);
+        let row = row_of(app, "e.txt");
+        mouse_at(app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row);
+        mouse_at(app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), row);
+        moved(app, &at, "a left click");
+        after(app, "a left click on a row");
+        screen(app);
+        app.focus = Focus::Content;
+        let at = selected(app);
+        mouse_at(app, crossterm::event::MouseEventKind::ScrollDown, (rows.x + 2, rows.y + 1));
+        moved(app, &at, "the wheel");
+        after(app, "the wheel, with the keys in the content part");
+        screen(app);
+        app.focus = Focus::Tree;
+        let at = selected(app);
+        mouse_at(app, crossterm::event::MouseEventKind::ScrollUp, (rows.x + 2, rows.y + 1));
+        moved(app, &at, "the wheel");
+        after(app, "the wheel, with the keys in the tree");
+        screen(app);
+        let at = selected(app);
+        let row = row_of(app, "c.txt");
+        mouse_at(app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right), row);
+        assert!(matches!(app.overlay, Overlay::Menu(..)), "the row's menu");
+        app.overlay = Overlay::None;
+        moved(app, &at, "a right click");
+        after(app, "a right click");
+        screen(app);
+        app.focus = Focus::Tree;
+        app.paste("g");
+        assert_eq!(selected(app), Some(dir.join("g.txt")), "the paste moved the selection to its first match");
+        after(app, "a paste into the filter");
+        screen(app);
+        app.focus = Focus::Tree;
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_eq!(selected(app), Some(dir.join("e.txt")), "the filter's first match");
+        after(app, "typing in the filter");
+        app.focus = Focus::Tree;
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        screen(app);
+    }
+
+    #[test]
+    fn a_selection_beside_the_block_s_editor_shows_the_file_over_it_and_sends_it_nothing_and_enter_opens_it_there() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-beside");
+        let mut vim = app.fake_vim(5);
+        let peer = vim.try_clone().unwrap();
+        acts_that_move_the_selection(&mut app, &dir, |app, what| {
+            app.tick_editor();
+            assert_eq!(vim_calls(&mut peer.try_clone().unwrap()), Vec::<serde_json::Value>::new(), "{what}: the editor is sent nothing");
+            assert_eq!((app.next_id, app.notice.as_deref()), (10, None), "{what}: nothing starts");
+            assert!(app.preview_covers_editor() && app.chosen().is_empty(), "{what}: the preview covers the editor, and no file is chosen");
+            previewed(app, what);
+            screen(app);
+            assert!(app.view.content_rect.is_none() && app.view.preview_rect.is_some() && !app.view.hits.panes.iter().any(|h| h.id == 5), "{what}: the preview in the editor's place");
+            app.back_to_editor();
+            screen(app);
+            assert!(app.view.content_rect.is_some() && !app.preview_covers_editor(), "{what}: Back to editor shows it again");
+        });
+        app.focus = Focus::Tree;
+        press(&mut app, KeyCode::Enter);
+        sorted(&mut app);
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, 1)], "Enter on a text file: one open");
+        assert_eq!((app.focus, app.key_pane(), app.next_id), (Focus::Content, Some(5), 10), "the editor has the keys; nothing started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_right_after_a_selection_that_covers_the_editor_goes_to_the_tree_not_the_hidden_editor() {
+        let (mut app, dir, _w, mut editor) = block_with_an_editor("select-then-key");
+        std::fs::write(dir.join("b.txt"), "y").unwrap();
+        std::fs::write(dir.join("c.txt"), "z").unwrap();
+        app.tree_mut().unwrap().reload();
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        screen(&mut app);
+        let rows = app.view.tree_rect.expect("the rows are drawn");
+        app.focus = Focus::Content;
+        // The wheel and the key in one batch: no frame between them.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::ScrollDown, (rows.x + 2, rows.y + 1));
+        let at = app.tree().unwrap().selection();
+        assert_eq!(app.focus, Focus::Tree, "the keys leave the covered editor at once");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(written(&mut editor), Vec::<u8>::new(), "the hidden editor got no key");
+        assert_ne!(app.tree().unwrap().selection(), at, "the tree took it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_result_only_shows_its_file_over_the_block_s_editor() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-search");
+        std::fs::write(dir.join("b.txt"), "the found file").unwrap();
+        let mut vim = app.fake_vim(5);
+        screen(&mut app);
+        app.focus = Focus::Content;
+        let hit = crate::find::Outcome::Act(crate::find::Target::File(dir.join("b.txt")), "b.txt".into());
+        app.overlay = app.find_outcome(crate::find::Find::new(), hit);
+        app.tick_editor();
+        assert_eq!(vim_calls(&mut vim), Vec::<serde_json::Value>::new(), "the editor is sent nothing");
+        assert_eq!((app.next_id, app.focus), (10, Focus::Tree), "nothing starts; the keys are the tree's");
+        assert!(app.preview_covers_editor(), "the preview covers the editor");
+        until(&mut app, "the found file in the preview", |a| screen(a).contains("the found file"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_selection_with_no_editor_in_the_block_starts_none_and_shows_the_file_and_enter_starts_one() {
+        let (mut app, dir) = tree_on("select-alone", &[("a.txt", "x")]);
+        app.cfg.editor = "vim".into();
+        let (shell, _w) = socket_pane(&app, 1);
+        app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, shell)]), isolation_new: None });
+        app.next_id = 10;
+        app.editors_listen();
+        app.toggle_tree();
+        acts_that_move_the_selection(&mut app, &dir, |app, what| {
+            assert_eq!((app.next_id, app.notice.as_deref()), (10, None), "{what}: no editor starts");
+            previewed(app, what);
+        });
+        app.focus = Focus::Tree;
+        press(&mut app, KeyCode::Enter);
+        sorted(&mut app);
+        let notice = app.notice.take().unwrap_or_default();
+        // No broker in a unit test: the editor nerd tried to start says what it was.
+        assert!(notice.starts_with("failed to launch ") && notice.contains("nerd-editor") && notice.contains(&*dir.join("a.txt").to_string_lossy()), "{notice}");
+        assert_eq!(app.next_id, 11, "Enter starts one editor");
+        app.cfg.preview = false;
+        press(&mut app, KeyCode::Down);
+        assert!(!app.files().unwrap().over, "File preview off: a selection shows nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn back_to_editor_and_escape_in_the_preview_over_it_give_the_editor_back_its_place_and_the_keys() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("back-to-editor");
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        app.graphics = true;
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let _vim = app.fake_vim(5);
+        let back = |app: &App| rows(app.tree_menu(dir.join("pic.png"), false, (1, 1))).iter().any(|r| r.starts_with("Back to editor"));
+        screen(&mut app);
+        let slot = app.view.content_rect.expect("the editor shows");
+        assert!(!back(&app), "no item while the editor shows");
+        for by_menu in [false, true] {
+            app.focus = Focus::Tree;
+            app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+            press(&mut app, KeyCode::Down);
+            sorted(&mut app);
+            app.tree_mut().unwrap().show_preview();
+            until(&mut app, "the picture", |a| {
+                a.sync_tree();
+                a.tree().and_then(|t| t.shown_preview()).is_some_and(|p| p.path.ends_with("pic.png"))
+            });
+            let (_, out) = frame(&mut app);
+            assert!(String::from_utf8_lossy(&out).contains("\x1b_Ga=T") && back(&app), "{by_menu}: the picture over the editor, and the item");
+            let item = |app: &App| rows(app.tree_menu(dir.join("pic.png"), false, (1, 1))).into_iter().find(|r| r.starts_with("Back to editor"));
+            assert!(item(&app).is_some_and(|r| r.contains('[')), "the keys in the preview: Escape is shown");
+            app.tree_mut().unwrap().show_rows();
+            assert_eq!(item(&app).as_deref(), Some("Back to editor"), "the keys on the rows: Escape there does not go back");
+            app.tree_mut().unwrap().show_preview();
+            if by_menu {
+                app.run_action(Action::TreeBackToEditor, &MenuCtx::Tree(dir.join("pic.png")));
+            } else {
+                press(&mut app, KeyCode::Esc);
+            }
+            let (_, out) = frame(&mut app);
+            assert_eq!(out, crate::preview::clear_image_bytes(1), "{by_menu}: the picture is deleted");
+            assert_eq!((app.focus, app.key_pane(), app.view.content_rect), (Focus::Content, Some(5), Some(slot)), "{by_menu}: the editor shows, with the keys");
+            assert!(!back(&app));
+        }
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_preview();
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::Panes, "over nothing, Escape in the preview hands the keys to the pane as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_in_editor_sends_a_picture_to_the_preview_and_an_svg_or_text_to_the_editor() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("edit-routes");
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        std::fs::write(dir.join("logo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>").unwrap();
+        let mut vim = app.fake_vim(5);
+        screen(&mut app);
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().select_path(&dir.join("pic.png"));
+        app.key(alt('e'));
+        sorted(&mut app);
+        app.tick_editor();
+        assert_eq!(vim_calls(&mut vim), Vec::<serde_json::Value>::new(), "a picture is not sent");
+        assert!(app.files().unwrap().over && app.next_id == 10 && app.focus == Focus::Tree, "it shows in the preview, the keys stay");
+        app.tree_mut().unwrap().select_path(&dir.join("logo.svg"));
+        app.key(alt('e'));
+        sorted(&mut app);
+        app.tick_editor();
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("logo.svg"), 0, 1)], "an SVG is edited");
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pane 1 shows `text` on its first row, in `dir`; Control + click on its column `col`, with no card over the row.
+    fn ctrl_click(app: &mut App, dir: &std::path::Path, text: &str, col: u16) {
+        app.toast = None;
+        let p = app.pane_mut(1).unwrap();
+        p.cwd = dir.to_path_buf();
+        p.term.feed(format!("\x1b[2J\x1b[H{text}").as_bytes());
+        screen(app);
+        let inner = app.view.hits.panes.iter().find(|h| h.id == 1).expect("pane 1 drawn").inner;        let down = crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left);
+        app.mouse(crossterm::event::MouseEvent { kind: down, column: inner.x + col, row: inner.y, modifiers: KeyModifiers::CONTROL }, app.screen);
+    }
+
+    #[test]
+    fn control_click_on_a_text_file_s_path_and_line_opens_it_in_the_block_s_editor_at_that_line() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/x.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        let mut vim = app.fake_vim(5);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "error at src/x.rs:12: here", 12);
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("src/x.rs"), 12, 1)], "one open, at its line");
+        assert_eq!((app.focus, app.key_pane(), app.tab().map(|t| t.layout.focused())), (Focus::Content, Some(5), Some(1)), "the keys go to the editor, as an explicit open gives them; the tab's focus stays");
+        assert_eq!((app.next_id, app.chosen()), (10, &[dir.join("src/x.rs")][..]), "nothing started; a file chosen, as an explicit open is");
+        assert!(app.to_system().is_empty());
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "see ./pic.png", 6);
+        ctrl_click(&mut app, &dir, "src/gone.rs:3", 2);
+        let path = |p: &str, line| crate::links::Link::Path { path: p.into(), line };
+        assert_eq!(app.to_system(), [path("./pic.png", None), path("src/gone.rs", Some(3))], "a picture and a missing file go to the system, as before");
+        assert_eq!((vim_calls(&mut vim), app.focus), (Vec::new(), Focus::Panes), "the editor gets neither, the keys stay");
+        app.close_tree();
+        ctrl_click(&mut app, &dir, "src/x.rs", 2);
+        assert!(app.tree().is_some(), "the closed block opens");
+        assert_eq!((app.focus, app.key_pane()), (Focus::Content, Some(5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_click_in_a_narrowed_pane_never_reaches_an_editor_wider_than_that_pane() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-narrow");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/x.rs"), "fn main() {}\n").unwrap();
+        let mut vim = app.fake_vim(5);
+        app.focus = Focus::Panes;
+        app.pane_mut(1).unwrap().isolation = crate::policy::Isolation { files: crate::policy::Files::Folder, network: crate::policy::Network::None };
+        ctrl_click(&mut app, &dir, "error at src/x.rs:12: here", 12);
+        assert!(vim_calls(&mut vim).is_empty(), "the open editor, started with the tab's wider access, is told nothing");
+        assert!(app.notice.as_deref().is_some_and(|n| n.starts_with("Not opened: the editor has wider access")), "{:?}", app.notice);
+        assert!(app.chosen().is_empty());
+    }
+
+    #[test]
+    fn control_click_on_a_text_file_gives_an_editor_wider_than_the_tab_nothing_and_the_preview_says_why() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-wider");
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        std::fs::create_dir_all(dir.join(".hid")).unwrap();
+        std::fs::write(dir.join(".hid/b.txt"), "the clicked file\n").unwrap();
+        let away = dir.with_extension("away");
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("c.txt"), "a file outside the tree\n").unwrap();
+        let mut vim = app.fake_vim(5);
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().set_hidden(false);
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./.hid/b.txt:4", 1);
+        assert_eq!((vim_calls(&mut vim), app.next_id), (Vec::new(), 10), "nothing sent, nothing started");
+        let f = app.files().unwrap();
+        assert_eq!((f.over, f.unreachable.as_deref()), (true, Some("Editing here is off: this editor has wider access than this tab. Use Open in new editor pane.")));
+        assert!(app.to_system().is_empty(), "a text file never goes to the system");
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join(".hid/b.txt").as_path()), "the clicked file is selected, hidden or not");
+        until(&mut app, "the clicked file in the preview", |a| screen(a).contains("the clicked file"));
+        let s = screen(&mut app);
+        assert!(s.contains("/.hid/b.txt · 17B · text") && s.contains("Editing here is off") && !s.contains("the tree's own file"), "its path on top, the why-line, its text, not the tree's file:\n{s}");
+        let shared = dir.with_extension("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("x.md"), "a linked file\n").unwrap();
+        std::os::unix::fs::symlink(&shared, dir.join("docs")).unwrap();
+        ctrl_click(&mut app, &dir, "docs/x.md", 1);
+        assert_eq!(app.tree().map(|t| (t.root().to_path_buf(), t.selected_file().map(std::path::Path::to_path_buf))), Some((dir.clone(), Some(dir.join("docs/x.md")))), "a folder linked inside the tree keeps the file inside it");
+        until(&mut app, "the linked file in the preview", |a| screen(a).contains("a linked file"));
+        let _ = std::fs::remove_dir_all(&shared);
+        let outside = format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy());
+        let kept = |app: &App| app.tree().map(|t| (t.root().to_path_buf(), t.selected_file().map(std::path::Path::to_path_buf), t.view()));
+        let tree_before = kept(&app);
+        ctrl_click(&mut app, &dir, &outside, 1);
+        assert_eq!(kept(&app), tree_before, "outside the tree: its root, selection and view stay as they were");
+        until(&mut app, "the file outside the tree in the preview", |a| screen(a).contains("a file outside the tree"));
+        let s = screen(&mut app);
+        assert!(s.contains("/c.txt · 24B · text") && s.contains("Editing here is off") && !s.contains("a linked file"), "its path on top, the why-line, its text:\n{s}");
+        let c = away.canonicalize().unwrap().join("c.txt");
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        app.open_context_menu(p.x + 2, p.y + 3);
+        let menu = std::mem::replace(&mut app.overlay, Overlay::None);
+        let Overlay::Menu(_, MenuCtx::Tree(for_file)) = &menu else { panic!("a menu over the preview") };
+        assert_eq!(for_file, &c, "the menu is for the file the preview shows");
+        let items = rows(menu);
+        for want in ["Back to editor [esc]", "~Open in editor", "Open in new editor pane", "Open in its app", "Insert path into pane", "Copy path"] {
+            assert!(items.iter().any(|i| i == want), "{want} in {items:?}: Open in editor greyed while the editor cannot take it");
+        }
+        assert!(!items.iter().any(|i| i.starts_with("Rename") || i.starts_with("Delete")), "nothing that changes a row of the tree: {items:?}");
+        app.run_action(Action::TreeCopy, &MenuCtx::Tree(c.clone()));
+        assert_eq!(app.toast, Some(format!("copied: {}", c.display())), "Copy path copies the file shown, not the selection");
+        assert_eq!(kept(&app), tree_before, "the menu moved nothing in the tree");
+        assert_eq!((app.focus, app.tree().map(crate::tree::Tree::in_preview)), (Focus::Tree, Some(true)), "the keys are on the preview");
+        app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((kept(&app), vim_calls(&mut vim), app.tree().unwrap().aside() == Some(c.as_path())), (tree_before.clone(), Vec::new(), true), "no key acts on the tree's selected row");
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the selection back after Tab to the rows", |a| !screen(a).contains("a file outside the tree"));
+        press(&mut app, KeyCode::Down);
+        until(&mut app, "the tree's file after a move", |a| screen(a).contains("the tree's own file"));
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file outside the tree again", |a| screen(a).contains("a file outside the tree"));
+        let rows = app.view.tree_rect.expect("the tree is drawn");
+        app.mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::ScrollUp, column: rows.x + 2, row: rows.y + 2, modifiers: KeyModifiers::NONE }, app.screen);
+        until(&mut app, "the tree's file after the wheel moved the selection", |a| !screen(a).contains("a file outside the tree"));
+        ctrl_click(&mut app, &dir, &outside, 1);
+        app.back_to_editor();
+        assert_eq!(app.tree().map(|t| t.wanted() == t.selection()), Some(true), "Back to editor gives the preview back to the selection");
+        ctrl_click(&mut app, &dir, &outside, 1);
+        screen(&mut app);
+        let rows_at = app.view.tree_rect.expect("the tree is drawn");
+        app.open_context_menu(rows_at.x + 4, rows_at.y + 1);
+        assert_eq!(app.tree().map(|t| (t.aside().is_none(), t.wanted() == t.selection())), Some((true, true)), "a right click that selects another row gives the preview back to it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    /// A block whose only editor is wider than the tab, its tree on `a.txt`, and a folder beside the tree's holding `c.txt`
+    /// (101 lines, "a file outside the tree" first), Ctrl+clicked so the preview shows it set aside.
+    fn aside_shown(tag: &str) -> (App, PathBuf, PathBuf, std::os::unix::net::UnixStream, std::os::unix::net::UnixStream) {
+        let (mut app, dir, w, e) = block_with_an_editor(tag);
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "the second file\n").unwrap();
+        let away = dir.with_extension("away");
+        std::fs::create_dir_all(&away).unwrap();
+        let body: String = std::iter::once("a file outside the tree\n".to_string()).chain((2..=101).map(|i| format!("line {i}\n"))).collect();
+        std::fs::write(away.join("c.txt"), body).unwrap();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        assert_eq!((app.focus, app.tree().map(crate::tree::Tree::in_preview)), (Focus::Tree, Some(true)), "the Ctrl+click gave the keys to the preview");
+        until(&mut app, "the file set aside in the preview", |a| screen(a).contains("a file outside the tree"));
+        (app, dir, away.canonicalize().unwrap(), w, e)
+    }
+
+    #[test]
+    fn a_file_set_aside_gives_way_to_a_search_result_and_to_show_changes() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-moves");
+        let hit = crate::find::Outcome::Act(crate::find::Target::File(dir.join("b.txt")), "b.txt".into());
+        app.overlay = app.find_outcome(crate::find::Find::new(), hit);
+        until(&mut app, "the search result in the preview", |a| screen(a).contains("the second file"));
+        assert!(app.tree().unwrap().aside().is_none(), "Search's File result selected b.txt: the preview follows it");
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy()), 1);
+        until(&mut app, "the file set aside again", |a| screen(a).contains("a file outside the tree"));
+        app.run_action(Action::TreeView, &MenuCtx::Tree(dir.join("a.txt")));
+        assert_eq!(app.tree().map(|t| (t.view(), t.aside().is_none())), Some((crate::tree::View::Changes, true)), "Show changes moves the tree: the preview follows it");
+        until(&mut app, "the file set aside gone", |a| !screen(a).contains("a file outside the tree"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn a_file_set_aside_scrolls_and_its_menu_is_only_over_the_preview() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-scroll");
+        assert!(screen(&mut app).contains("line 1 of 102"));
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_preview();
+        press(&mut app, KeyCode::Down);
+        assert!(screen(&mut app).contains("line 2 of 102"), "Down moves it a line");
+        press(&mut app, KeyCode::PageDown);
+        let s = screen(&mut app);
+        assert!(!s.contains("line 2 of 102") && s.contains(" of 102"), "Page Down moves it a page:\n{s}");
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        let before = screen(&mut app);
+        app.mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::ScrollDown, column: p.x + 2, row: p.y + 3, modifiers: KeyModifiers::NONE }, app.screen);
+        let after = screen(&mut app);
+        let foot = |s: &str| s.lines().find(|l| l.contains(" of 102")).map(str::to_string);
+        assert_ne!(foot(&before), foot(&after), "the wheel moves it");
+        let rows_at = app.view.tree_rect.expect("the tree is drawn");
+        app.open_context_menu(rows_at.x + 2, rows_at.bottom() - 1);
+        let Overlay::Menu(_, MenuCtx::Tree(p_for)) = std::mem::replace(&mut app.overlay, Overlay::None) else { panic!("a menu") };
+        assert_ne!(p_for, away.join("c.txt"), "below the rows the menu is the folder's, not the file set aside");
+        assert_eq!(app.tree().unwrap().aside(), Some(away.join("c.txt").as_path()), "and the preview keeps it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    /// Where `name` is drawn in the tree's rows.
+    fn row_of(app: &mut App, name: &str) -> (u16, u16) {
+        let s = screen(app);
+        let r = app.view.tree_rect.expect("the tree is drawn");
+        let y = (r.y..r.bottom()).find(|&y| s.lines().nth(y as usize).is_some_and(|l| l.chars().skip(r.x as usize).take(r.width as usize).collect::<String>().contains(name))).expect("the row");
+        (r.x + 4, y)
+    }
+
+    #[test]
+    fn a_file_set_aside_ends_when_the_keys_go_to_the_rows_and_never_comes_back() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-ends");
+        let outside = format!("../{}/c.txt", away.file_name().unwrap().to_string_lossy());
+        let shows_the_tree_s = |a: &mut App| {
+            let s = screen(a);
+            s.contains("the tree's own file") && !s.contains("a file outside the tree")
+        };
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the tree's file after Tab and Tab back", shows_the_tree_s);
+        assert!(app.tree().unwrap().in_preview());
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside again", |a| screen(a).contains("a file outside the tree"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Tab);
+        until(&mut app, "the tree's file after Enter on it", shows_the_tree_s);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside once more", |a| screen(a).contains("a file outside the tree"));
+        let row = row_of(&mut app, "a.txt");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), row);
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), row);
+        let p = app.view.preview_rect.expect("the preview is drawn");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        until(&mut app, "the tree's file after a click on its row and one in the preview", shows_the_tree_s);
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &outside, 1);
+        until(&mut app, "the file set aside for the right click", |a| screen(a).contains("a file outside the tree"));
+        // No frame between the acts, so the frame's backstop cannot stand in for the right click's own.
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right), row);
+        app.overlay = Overlay::None;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (p.x + 2, p.y + 4));
+        assert!(app.tree().unwrap().aside().is_none(), "a right click on the selected row ends the file set aside");
+        until(&mut app, "the tree's file after a right click on its row and a click in the preview", shows_the_tree_s);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn control_click_on_path_and_line_scrolls_the_preview_to_that_line_inside_the_tree_or_outside_it() {
+        let (mut app, dir, away, _w, _e) = aside_shown("aside-line");
+        let rows: String = (1..=100).map(|i| format!("row {i}\n")).collect();
+        std::fs::write(dir.join("long.txt"), rows).unwrap();
+        app.tree_mut().unwrap().reload();
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, &format!("../{}/c.txt:60", away.file_name().unwrap().to_string_lossy()), 1);
+        until(&mut app, "the file set aside at its line", |a| { let s = screen(a); s.contains("line 60") && !s.contains("line 1 of 102") });
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./long.txt:70", 1);
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join("long.txt").as_path()));
+        until(&mut app, "the tree's file at its line", |a| { let s = screen(a); s.contains("row 70") && !s.contains("line 1 of 101") });
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_rows();
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.tree().unwrap().selected_file(), Some(dir.join("long.txt").as_path()));
+        until(&mut app, "the tree's file from its top once the selection left it", |a| screen(a).contains("line 1 of 101"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    #[test]
+    fn control_click_through_a_linked_folder_and_back_up_takes_the_file_it_really_names() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("aside-dotdot");
+        std::fs::write(dir.join("a.txt"), "the tree's own file\n").unwrap();
+        let shared = dir.with_extension("shared");
+        std::fs::create_dir_all(shared.join("inner")).unwrap();
+        std::fs::write(shared.join("a.txt"), "the shared file\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("inner"), dir.join("docs")).unwrap();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Folder, ..Default::default() });
+        app.tree_mut().unwrap().reload();
+        app.tree_mut().unwrap().select_path(&dir.join("docs"));
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "docs/../a.txt", 1);
+        until(&mut app, "the file docs/.. really names", |a| screen(a).contains("the shared file"));
+        assert_eq!(app.tree().map(|t| (t.selection().map(|w| w.path), t.aside().map(std::path::Path::to_path_buf))), Some((Some(dir.join("docs")), Some(shared.canonicalize().unwrap().join("a.txt")))), "not the tree's a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&shared);
+    }
+
+    #[test]
+    fn a_file_set_aside_gets_its_built_in_view_but_no_plugin_hears_of_it_nor_lists_items_for_it() {
+        crate::session::tests::with_temp_state_dir("aside-plugins", || {
+            let pdir = crate::paths::state_root().join("plugins/viewer");
+            std::fs::create_dir_all(&pdir).unwrap();
+            let m = serde_json::json!({
+                "name": "viewer", "title": "V", "exec": { "command": "sh", "args": ["x.sh"] },
+                "events": ["preview_request", "command"], "previews": [{ "extensions": ["xyz"] }],
+                "commands": [{ "id": "f", "title": "File thing", "where": "file" }]
+            });
+            std::fs::write(pdir.join("plugin.json"), m.to_string()).unwrap();
+            crate::agents::reload();
+            let (mut app, dir) = tree_on("aside-plugins", &[("a.txt", "x")]);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            let away = dir.with_extension("away");
+            std::fs::create_dir_all(&away).unwrap();
+            std::fs::write(away.join("o.xyz"), "plain xyz").unwrap();
+            std::fs::write(away.join("o.md"), "# a heading\n").unwrap();
+            app.builtins = true;
+            app.toggle_tree();
+            app.tree_mut().unwrap().reload();
+            app.tree_mut().unwrap().select_path(&dir.join("sub"));
+            screen(&mut app);
+            let asked = |app: &mut App, file: &std::path::Path| {
+                app.tree_mut().unwrap().set_aside(Some(file.to_path_buf()), None);
+                screen(app);
+                app.files().and_then(|f| f.asked.as_ref()).map(|a| a.by.clone())
+            };
+            assert_eq!(asked(&mut app, &away.join("o.xyz")), None, "no preview_request for a file set aside");
+            assert_eq!(asked(&mut app, &away.join("o.md")), Some((false, "previews".to_string())), "its built-in view still shows");
+            let things = |o: Overlay| rows(o).into_iter().filter(|l| l.ends_with("thing")).collect::<Vec<_>>();
+            assert_eq!(things(app.tree_menu(away.join("o.md"), false, (1, 1))), Vec::<String>::new(), "no plugin items for the file set aside");
+            assert_eq!(things(app.tree_menu(dir.join("a.txt"), false, (1, 1))), ["File thing"], "a row of the tree keeps them");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&away);
+            crate::agents::reload();
+        });
+    }
+
+    #[test]
+    fn control_click_in_a_tab_set_to_another_account_with_no_editor_leaves_the_closed_block_closed_and_says_why() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("ctrl-click-account");
+        app.spaces[0].files.editors.remove(5);
+        app.close_tree();
+        app.spaces[0].tabs[0].isolation_new = Some(crate::policy::Isolation { files: crate::policy::Files::Account("someone".into()), network: crate::policy::Network::None });
+        app.focus = Focus::Panes;
+        ctrl_click(&mut app, &dir, "./a.txt:2", 1);
+        assert!(app.tree().is_none(), "the block stays closed");
+        assert_eq!(app.notice.as_deref(), Some("Open in editor: not in a tab set to another account"));
+        assert_eq!((app.next_id, app.focus, app.to_system().len()), (10, Focus::Panes, 0), "nothing started, the keys stay, nothing went to the system");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enter_on_the_file_the_block_s_editor_shows_gives_it_the_keys_and_starts_nothing() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("open-shown");
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let mut vim = app.fake_vim(5);
+        app.spaces[0].files.editors.shown.insert(5, dir.join("a.txt"));
+        app.set_tree_zoom(true);
+        screen(&mut app);
+        press(&mut app, KeyCode::Enter);
+        sorted(&mut app);
+        assert_eq!((app.focus, app.key_pane(), app.tree_zoom()), (Focus::Content, Some(5), false), "the keys, out of full screen");
+        assert_eq!(app.next_id, 10, "nothing started");
+        assert_eq!(vim_calls(&mut vim), [vim_call(&dir.join("a.txt"), 0, 1)], "the editor only goes to its window");
+        assert_eq!(app.chosen(), [dir.join("a.txt")], "an explicit open is a file chosen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_selected_shows_over_the_block_s_editor_which_keeps_its_size_and_gives_up_keys_and_mouse() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("select-over");
+        std::fs::write(dir.join("pic.png"), png_head()).unwrap();
+        app.graphics = true;
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        let _vim = app.fake_vim(5);
+        screen(&mut app);
+        let slot = app.view.content_rect.expect("the editor shows");
+        let size = app.pane(5).map(|p| (p.pty.cols, p.pty.rows));
+        press(&mut app, KeyCode::Down);
+        assert!(app.files().unwrap().over);
+        app.focus = Focus::Content;
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Tree, "the keys leave an editor no one sees");
+        until(&mut app, "the picture", |a| {
+            a.sync_tree();
+            a.tree().and_then(|t| t.shown_preview()).is_some_and(|p| p.path.ends_with("pic.png"))
+        });
+        let (_, out) = frame(&mut app);
+        assert_eq!((app.focus, app.view.content_rect), (Focus::Tree, None), "the keys leave an editor no one sees");
+        assert!(app.view.preview_rect.is_some_and(|p| p.intersects(slot)), "the preview in its place");
+        assert!(!app.view.hits.panes.iter().any(|h| h.id == 5), "the mouse cannot reach it");
+        assert_eq!(app.pane(5).map(|p| (p.pty.cols, p.pty.rows)), size, "it keeps its size");
+        assert!(String::from_utf8_lossy(&out).contains("\x1b_Ga=T"), "the picture is sent");
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (slot.x + 2, slot.y + 3));
+        assert_ne!(app.key_pane(), Some(5), "a click there is the preview's");
+        app.focus = Focus::Tree;
+        app.tree_mut().unwrap().show_rows();
+        press(&mut app, KeyCode::Up);
+        previewed(&mut app, "the text file selected");
+        let (_, out) = frame(&mut app);
+        assert_eq!(out, crate::preview::clear_image_bytes(1), "a text file in the preview: the picture is deleted");
+        assert_eq!(app.view.content_rect, None, "a text file selected shows in the preview too, over the editor");
+        app.back_to_editor();
+        frame(&mut app);
+        assert_eq!(app.view.content_rect, Some(slot));
+        assert!(app.view.hits.panes.iter().any(|h| h.id == 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_with_unsaved_changes_in_the_block_s_editors_carry_a_pencil_in_the_tree() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("pencil");
+        std::fs::write(dir.join("b.txt"), "y").unwrap();
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.spaces[0].files.editors.opened.insert(5, [dir.join("a.txt"), dir.join("b.txt")].into());
+        assert!(!screen(&mut app).contains('✎'), "open alone is no mark");
+        app.spaces[0].files.editors.modified.insert(5, [dir.join("a.txt")].into());
+        let shown = screen(&mut app);
+        let row = |name: &str| shown.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+        assert!(row("a.txt").contains("a.txt ✎"), "{shown}");
+        assert!(!row("b.txt").contains('✎'), "{shown}");
+        app.spaces[0].files.editors.remove(5);
+        assert!(!screen(&mut app).contains('✎'), "it goes with its editor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_editor_is_in_neither_the_sidebar_nor_search() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-unlisted");
+        let (second, _s) = socket_pane(&app, 2);
+        let t = &mut app.spaces[0].tabs[0];
+        t.layout.split(Dir::Horizontal, 2);
+        t.panes.insert(2, second);
+        app.pane_mut(1).unwrap().label = Some("tabpane".into());
+        app.pane_mut(5).unwrap().label = Some("blockeditor".into());
+        app.sidebar = true;
+        let shown = screen(&mut app);
+        let listed: Vec<PaneId> = app.view.hits.sidebar_rows.iter().map(|(_, id)| *id).collect();
+        assert!(listed.contains(&1) && !listed.contains(&5), "{listed:?}\n{shown}");
+        app.overlay = app.find_overlay();
+        let shown = screen(&mut app);
+        assert!(shown.contains("tabpane") && !shown.contains("blockeditor"), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_option_and_sideways_walk_the_areas_in_their_order_on_either_side() {
+        for files_first in [false, true] {
+            let (mut app, dir, _w, _e) = block_with_an_editor(&format!("block-arrows-{files_first}"));
+            app.cfg.layout = if files_first { crate::config::Order::files_first() } else { Default::default() };
+            screen(&mut app);
+            let (out, back) = if files_first { (KeyCode::Left, KeyCode::Right) } else { (KeyCode::Right, KeyCode::Left) };
+            let rows_have_keys = |app: &App| app.focus == Focus::Tree && !app.tree().unwrap().in_preview();
+            // The rows are left of the content on either side, so left of the panes the content comes first.
+            let near_is_rows = |app: &App, near: bool| (near != files_first) == rows_have_keys(app);
+            app.focus = Focus::Panes;
+            app.key(shift_alt(out));
+            assert!(near_is_rows(&app, true) && (!files_first || app.focus == Focus::Content), "{files_first}: the half beside the panes");
+            app.key(shift_alt(out));
+            assert!(near_is_rows(&app, false) && (files_first || app.focus == Focus::Content), "{files_first}: the half at the outer edge");
+            app.key(shift_alt(back));
+            assert!(near_is_rows(&app, true), "{files_first}: back to the half beside the panes");
+            app.key(shift_alt(back));
+            assert_eq!(app.focus, Focus::Panes, "{files_first}");
+            app.focus = Focus::Content;
+            if files_first {
+                app.tree_mut().unwrap().show_rows();
+                app.focus = Focus::Tree;
+            }
+            app.key(shift_alt(out));
+            assert!(if files_first { app.focus == Focus::Sidebar } else { app.focus == Focus::Content }, "{files_first}: the sidebar, or the screen's edge");
+            app.key(shift_alt(KeyCode::Right));
+            assert!(if files_first { rows_have_keys(&app) } else { app.focus == Focus::Content }, "{files_first}: from the sidebar, the rows beside it, or the edge again");
+
+            // The preview in place of the editor: the same order, the rows' arrows no longer the wrong way round.
+            app.spaces[0].files.editors.remove(5);
+            screen(&mut app);
+            app.focus = Focus::Panes;
+            app.key(shift_alt(out));
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, true), "{files_first}: the half beside the panes");
+            app.key(shift_alt(out));
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, false), "{files_first}: the half at the outer edge");
+            app.key(shift_alt(back));
+            assert!(app.focus == Focus::Tree && near_is_rows(&app, true), "{files_first}: and back");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_tree_folds_to_its_strip_by_its_menu_and_the_strip_shows_the_hand_and_unfolds_it() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-fold");
+        app.spaces[0].files.editors.remove(5);
+        let file = dir.join("a.txt");
+        screen(&mut app);
+        assert!(rows(app.tree_menu(file.clone(), false, (1, 1))).contains(&"Fold file tree".to_string()));
+        app.overlay = app.run_action(Action::TreeFold, &MenuCtx::Tree(file.clone()));
+        assert!(app.spaces[0].files.folded && app.tree().unwrap().in_preview(), "folded, and the keys left the rows for the preview");
+        let shown = screen(&mut app);
+        let pair = app.view.tree_frame.unwrap();
+        let x = pair.x + 2;
+        assert!(shown.lines().any(|l| l.chars().nth(x as usize) == Some('\u{203a}')), "the strip at the block's left: {shown}");
+        assert!(app.view.tree_rect.is_none() && app.view.preview_rect.is_some_and(|p| p.x == x + 2 && p.right() + 2 == pair.right()), "the content takes the block");
+        assert_eq!(app.pointer_at(app.screen, x, pair.y + 2), crate::pointer::POINTER, "the whole strip answers a click");
+        assert!(rows(app.tree_menu(file.clone(), false, (1, 1))).contains(&"Unfold file tree".to_string()));
+
+        // Folded, the block's edge drags the content's width.
+        let edge = app.view.hits.tree_divider.unwrap();
+        assert_eq!((edge.x, app.pointer_at(app.screen, edge.x, edge.y + 3)), (pair.x, crate::pointer::EW.to_string()));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (edge.x, edge.y + 3));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left), (edge.x - 10, edge.y + 3));
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left), (edge.x - 10, edge.y + 3));
+        assert_eq!((app.cfg.content_width, app.cfg.tree_width), (70, 34), "the content grows toward the panes");
+        app.cfg_save_pending = None;
+        // back to a width this window has room for unfolded
+        app.cfg.content_width = 60;
+        screen(&mut app);
+
+        let strip = app.view.tree_frame.unwrap().x + 2;
+        mouse_at(&mut app, crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), (strip, pair.y + 3));
+        assert!(!app.spaces[0].files.folded, "a click on the strip unfolds it");
+        screen(&mut app);
+        assert!(app.view.tree_rect.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_the_whole_block_folds_the_tree_and_says_so_when_asked_to_unfold() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-narrow");
+        app.screen = Rect::new(0, 0, 140, 40);
+        app.focus = Focus::Tree;
+        let a = crate::ui::areas(&app, app.screen);
+        assert!(a.shape.folded && !app.spaces[0].files.folded, "folded for room, not by choice");
+        assert!(a.panes.width >= crate::ui::PANES_MIN && a.content.is_some_and(|c| c.width == app.cfg.content_width), "{a:?}", a = (a.panes, a.content));
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Content, "the rows are out of sight: the editor has the keys");
+        app.fold_tree(false);
+        assert_eq!(app.toast.as_deref(), Some("the window is too narrow for the file tree"));
+        app.screen = Rect::new(0, 0, 160, 40);
+        assert!(!crate::ui::areas(&app, app.screen).shape.folded, "a wider window shows it whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tab_bar_and_the_sidebar_stay_where_they_are_whichever_side_the_block_takes() {
+        let mut tabs = Vec::new();
+        for files_first in [false, true] {
+            let (mut app, dir, _w, _e) = block_with_an_editor(&format!("block-side-{files_first}"));
+            app.cfg.layout = if files_first { crate::config::Order::files_first() } else { Default::default() };
+            let shown = screen(&mut app);
+            let a = crate::ui::areas(&app, app.screen);
+            let (pair, panes) = (a.pair.unwrap(), a.panes);
+            if files_first {
+                assert!(pair.x == a.main.x && panes.x == pair.right() + 1 && panes.right() == a.main.right(), "{pair:?} {panes:?}");
+                let tree = app.view.tree_rect.unwrap();
+                assert!(tree.x == pair.x + 2 && app.view.content_rect.unwrap().right() + 2 == pair.right(), "the tree is left of the content here too");
+                assert_eq!(app.view.hits.tree_divider.map(|d| d.x), Some(pair.right() - 1), "the edge facing the panes drags");
+            } else {
+                assert!(pair.right() == a.main.right() && panes.x == a.main.x && panes.right() + 1 == pair.x);
+            }
+            tabs.push((app.view.hits.tabs.first().map(|(r, _)| *r), a.sidebar, shown.lines().next().map(str::to_string)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(tabs[0], tabs[1], "the top row and the sidebar never move");
+    }
+
+    #[test]
+    fn beside_the_preview_a_narrow_window_keeps_the_tree_with_its_preview_under_it_as_before() {
+        // As 1.0 drew them with the sidebar: (width, the frame, the rows, the preview); the panes take the rest.
+        let before = [
+            (80, None, None, None),
+            (120, Some(Rect::new(82, 2, 38, 28)), Some(Rect::new(84, 3, 34, 14)), Some(Rect::new(84, 18, 34, 9))),
+            (140, Some(Rect::new(102, 2, 38, 28)), Some(Rect::new(104, 3, 34, 14)), Some(Rect::new(104, 18, 34, 9))),
+        ];
+        for (w, frame, rows, preview) in before {
+            let (mut app, dir) = tree_on(&format!("narrow-preview-{w}"), &[("a.txt", "hello\nworld\n")]);
+            app.screen = Rect::new(0, 0, w, 30);
+            let pane = agent_pane(&app, 1, Default::default());
+            app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None });
+            app.toggle_tree();
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+            app.sync_tree();
+            term.draw(|f| _ = crate::ui::frame(f, &mut app)).unwrap();
+            let v = &app.view;
+            assert_eq!((v.tree_frame, v.tree_rect, v.preview_rect, v.content_rect), (frame, rows, preview, None), "{w} columns");
+            let a = crate::ui::areas(&app, app.screen);
+            assert_eq!(a.panes.width, w - 35 - frame.map_or(0, |f| f.width + 1), "{w}: the panes as wide as before");
+            assert!(!a.shape.folded, "{w}: never folded for room beside the preview");
+            if rows.is_some() {
+                app.focus = Focus::Panes;
+                app.key(shift_alt(KeyCode::Right));
+                assert!(app.focus == Focus::Tree && !app.tree().unwrap().in_preview(), "{w}: the rows are reachable");
+                app.fold_tree(false);
+                assert_eq!(app.toast, None, "{w}: nothing to say");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn folding_the_tree_beside_the_preview_never_takes_room_from_the_panes() {
+        for w in [100u16, 120, 140, 160, 200] {
+            let (mut app, dir) = tree_on(&format!("fold-room-{w}"), &[("a.txt", "hello\n")]);
+            app.screen = Rect::new(0, 0, w, 30);
+            let pane = agent_pane(&app, 1, Default::default());
+            app.spaces[0].tabs.push(Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None });
+            app.toggle_tree();
+            let open = crate::ui::areas(&app, app.screen);
+            app.spaces[0].files.folded = true;
+            let folded = crate::ui::areas(&app, app.screen);
+            assert!(folded.shape.folded, "{w}: folded");
+            assert!(folded.panes.width >= open.panes.width, "{w}: the panes keep their room: {} then {}", open.panes.width, folded.panes.width);
+            if w <= 140 {
+                assert_eq!(folded.pair.map(|p| p.width), open.pair.map(|p| p.width), "{w}: the preview takes the tree's room in the block");
+            }
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+            app.sync_tree();
+            term.draw(|f| _ = crate::ui::frame(f, &mut app)).unwrap();
+            let (pair, preview) = (app.view.tree_frame.unwrap(), app.view.preview_rect.unwrap());
+            assert!(preview.x == pair.x + 4 && preview.right() + 2 == pair.right(), "{w}: the preview fills the folded block: {preview:?} in {pair:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_editor_the_window_has_no_room_to_show_takes_no_keys() {
+        let (mut app, dir, mut work, mut editor) = block_with_an_editor("block-no-room");
+        app.focus = Focus::Content;
+        app.screen = Rect::new(0, 0, 80, 40);
+        assert!(app.block_shows_editor() && crate::ui::areas(&app, app.screen).content.is_none(), "the block gave way");
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Panes, "the keys went back to the panes");
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!((written(&mut work), written(&mut editor)), (b"q".to_vec(), Vec::new()), "the hidden editor gets nothing");
+        app.screen = Rect::new(0, 0, 160, 40);
+        app.focus = Focus::Content;
+        app.sync_tree();
+        assert_eq!(app.focus, Focus::Content, "an editor on screen keeps them");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_editor_s_menu_has_no_messages_and_no_plugins_and_a_plugin_never_hears_of_it() {
+        crate::session::tests::with_temp_state_dir("block-menu", || {
+            let plug = crate::paths::state_root().join("plugins/menuplug");
+            std::fs::create_dir_all(&plug).unwrap();
+            let m = serde_json::json!({
+                "name": "menuplug", "title": "M",
+                "exec": { "command": "sh", "args": ["x.sh"] },
+                "commands": [{ "id": "p", "title": "Pane thing", "where": "pane" }],
+                "events": ["command"]
+            });
+            std::fs::write(plug.join("plugin.json"), m.to_string()).unwrap();
+            crate::agents::reload();
+            let (mut app, dir, _w, _e) = block_with_an_editor("block-menu");
+            let mail = ["Send message…", "Show inbox…", "Who can write here…", "Where it can write…", "Install the hook for exact delivery", "Pane thing"];
+            let has = |menu: &[String], label: &str| menu.iter().any(|r| r.trim_start_matches('~').starts_with(label));
+            let tab = rows(app.pane_menu(1, (1, 1)));
+            assert!(["Send message…", "Show inbox…", "Pane thing"].iter().all(|l| has(&tab, l)), "a tab's pane keeps them: {tab:?}");
+            let block = rows(app.pane_menu(5, (1, 1)));
+            assert!(mail.iter().all(|l| !has(&block, l)), "{block:?}");
+            assert!(!has(&block, "Isolation…") && has(&block, "Rename pane…") && has(&block, "Close pane…"), "{block:?}");
+            let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(5)) else { panic!("a prompt") };
+            assert!(p.note.is_empty(), "no promise of messages");
+            let Overlay::Prompt(p, _) = app.run_action(Action::RenamePane, &MenuCtx::Pane(1)) else { panic!("a prompt") };
+            assert!(!p.note.is_empty());
+            let n = crate::plugins::menu_number("menuplug", "p").unwrap();
+            app.notice = None;
+            app.run_action(Action::Plugin(n), &MenuCtx::Pane(5));
+            assert_eq!(app.notice, None, "nothing was sent for a block editor");
+            app.run_action(Action::Plugin(n), &MenuCtx::Pane(1));
+            assert_eq!(app.notice.as_deref(), Some(crate::plugins::OLD_BROKER), "a tab's pane's command is tried");
+            std::fs::remove_dir_all(&plug).unwrap();
+            crate::agents::reload();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn the_tree_s_edge_and_seam_drag_the_right_widths_on_the_left_too() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("block-left-drag");
+        app.spaces[0].files.editors.remove(5);
+        app.cfg.layout = crate::config::Order::files_first();
+        screen(&mut app);
+        let drag = |app: &mut App, from: u16, to: u16, y: u16| {
+            use crossterm::event::{MouseButton, MouseEventKind};
+            mouse_at(app, MouseEventKind::Down(MouseButton::Left), (from, y));
+            mouse_at(app, MouseEventKind::Drag(MouseButton::Left), (to, y));
+            mouse_at(app, MouseEventKind::Up(MouseButton::Left), (to, y));
+            let _ = screen(app);
+        };
+        let edge = app.view.hits.tree_divider.unwrap();
+        drag(&mut app, edge.x, edge.x + 6, edge.y + 3);
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (34, 66), "outward, the content beside the edge grows and the tree keeps its width");
+        let seam = app.view.hits.preview_divider.unwrap();
+        drag(&mut app, seam.x, seam.x - 4, seam.y + 3);
+        assert_eq!((app.cfg.tree_width, app.cfg.content_width), (30, 70), "the seam trades the halves' widths");
+        app.cfg_save_pending = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

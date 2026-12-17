@@ -36,8 +36,13 @@ pub struct Config {
     pub tree_width: u16,
     /// A tree opens with hidden entries shown; the switch in the tree flips it for that tree.
     pub tree_hidden: bool,
-    /// If the preview doesn't fit next to the tree, it goes under it instead.
-    pub preview_width: u16,
+    /// Empty: text files are edited in nerd's own editor; nvim, vim or vi (split on whitespace, with arguments) start
+    /// that editor in a pane of the file block instead; any other word is nerd's own editor.
+    pub editor: String,
+    /// The width of the file block's content part: the preview, or the editor beside the tree.
+    pub content_width: u16,
+    /// The order of the work panes and the file block right of the sidebar.
+    pub layout: Order,
     pub notify: Notify,
     /// Network-less Seatbelt sandbox for the daemon; doesn't affect panes, which the
     /// broker launches before the restriction applies. Read once at startup only.
@@ -216,6 +221,41 @@ pub enum PathStyle {
     Full,
 }
 
+/// `["work", "files"]` (the default) or `["files", "work"]`: which of the two areas right of the sidebar comes first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Order {
+    pub files_first: bool,
+    /// A value that is neither: the default order stands, and the value is written back as found.
+    raw: Option<serde_json::Value>,
+}
+
+impl Order {
+    pub fn files_first() -> Self {
+        Self { files_first: true, raw: None }
+    }
+}
+
+impl Serialize for Order {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.raw {
+            Some(v) => v.serialize(s),
+            None if self.files_first => ["files", "work"].serialize(s),
+            None => ["work", "files"].serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Order {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(match v.as_array().map(|a| a.iter().map(serde_json::Value::as_str).collect::<Vec<_>>()).as_deref() {
+            Some([Some("work"), Some("files")]) => Order::default(),
+            Some([Some("files"), Some("work")]) => Order::files_first(),
+            _ => Order { files_first: false, raw: Some(v) },
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Notify {
@@ -252,7 +292,9 @@ impl Default for Config {
             pane_border: BorderMode::Always,
             tree_width: 34,
             tree_hidden: true,
-            preview_width: 60,
+            editor: String::new(),
+            content_width: 60,
+            layout: Order::default(),
             notify: Notify::default(),
             sandbox: true,
             restore_screens: true,
@@ -330,7 +372,7 @@ pub fn migrate_prefix() -> std::io::Result<bool> {
 /// (min, max) of each limited value: the file, Settings and the mouse drag all clamp to these.
 pub const SIDEBAR_WIDTH: (u16, u16) = (20, 48);
 pub const TREE_WIDTH: (u16, u16) = (20, 80);
-pub const PREVIEW_WIDTH: (u16, u16) = (30, 120);
+pub const CONTENT_WIDTH: (u16, u16) = (30, 120);
 pub const PANE_GAP: (u16, u16) = (0, 3);
 pub const SCROLLBACK: (usize, usize) = (100, 100_000);
 
@@ -339,7 +381,7 @@ impl Config {
     pub fn clamped(mut self) -> Self {
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_WIDTH.0, SIDEBAR_WIDTH.1);
         self.tree_width = self.tree_width.clamp(TREE_WIDTH.0, TREE_WIDTH.1);
-        self.preview_width = self.preview_width.clamp(PREVIEW_WIDTH.0, PREVIEW_WIDTH.1);
+        self.content_width = self.content_width.clamp(CONTENT_WIDTH.0, CONTENT_WIDTH.1);
         self.pane_gap = self.pane_gap.min(PANE_GAP.1);
         self.scrollback = self.scrollback.clamp(SCROLLBACK.0, SCROLLBACK.1);
         self
@@ -462,6 +504,39 @@ pub(crate) mod tests {
     fn tree_hidden_defaults_to_shown_and_reads_false() {
         assert!(serde_json::from_str::<Config>("{}").unwrap().tree_hidden);
         assert!(!serde_json::from_str::<Config>(r#"{"tree_hidden": false}"#).unwrap().tree_hidden);
+    }
+    #[test]
+    fn the_layout_reads_both_orders_and_anything_else_keeps_the_default_and_its_own_text() {
+        let order = |s: &str| serde_json::from_str::<Config>(s).unwrap().layout;
+        assert!(!order("{}").files_first, "work first by default");
+        assert!(!order(r#"{"layout": ["work", "files"]}"#).files_first);
+        assert!(order(r#"{"layout": ["files", "work"]}"#).files_first);
+        for bad in [r#""files""#, r#"["files"]"#, r#"["work", "work"]"#, r#"["files", "work", "x"]"#, "3", "null", r#"{"a": 1}"#] {
+            let text = format!(r#"{{"layout": {bad}, "sidebar_width": 30}}"#);
+            let cfg: Config = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{bad}: the file still parses: {e}"));
+            assert!(!cfg.layout.files_first && cfg.sidebar_width == 30, "{bad}: the default order, the rest read");
+            let back = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(back["layout"], serde_json::from_str::<serde_json::Value>(bad).unwrap(), "{bad}: written back as found");
+        }
+        let back = serde_json::to_value(Config { layout: Order::files_first(), ..Config::default() }).unwrap();
+        assert_eq!(back["layout"], serde_json::json!(["files", "work"]));
+        assert_eq!(serde_json::to_value(Config::default()).unwrap()["layout"], serde_json::json!(["work", "files"]));
+    }
+
+    #[test]
+    fn the_old_preview_width_keeps_the_default_content_width_and_stays_in_the_file_as_it_was() {
+        let cfg: Config = serde_json::from_str(r#"{"preview_width": 90}"#).unwrap();
+        assert_eq!(cfg.content_width, 60, "no alias: the old key is not read");
+        assert_eq!(cfg.extra.get("preview_width"), Some(&serde_json::json!(90)), "kept as found");
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!((back["preview_width"].clone(), back["content_width"].clone()), (serde_json::json!(90), serde_json::json!(60)));
+        assert_eq!(serde_json::from_str::<Config>(r#"{"content_width": 500}"#).unwrap().clamped().content_width, CONTENT_WIDTH.1);
+    }
+
+    #[test]
+    fn editor_defaults_to_empty_and_reads_a_name() {
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().editor, "");
+        assert_eq!(serde_json::from_str::<Config>(r#"{"editor": "nvim"}"#).unwrap().editor, "nvim");
     }
     use std::path::Path;
 

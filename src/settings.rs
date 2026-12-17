@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::config::{
-    BorderMode, Config, ImageMode, PANE_GAP, PREVIEW_WIDTH, PathStyle, Prefix, SCROLLBACK, SIDEBAR_WIDTH, TREE_WIDTH, ThemeMode,
+    BorderMode, Config, ImageMode, PANE_GAP, CONTENT_WIDTH, PathStyle, Prefix, SCROLLBACK, SIDEBAR_WIDTH, TREE_WIDTH, ThemeMode,
     TmuxOffer,
 };
 use crate::render::Theme;
@@ -22,7 +22,9 @@ enum Item {
     SidebarWidth,
     TreeWidth,
     PaneGap,
-    PreviewWidth,
+    ContentWidth,
+    Order,
+    Editor,
     Scrollback,
     EditConfig,
     NotifySound,
@@ -53,11 +55,13 @@ const ROWS: &[(Option<&str>, &str, Item)] = &[
     (None, "Battery in the top row", Item::Battery),
     (Some("Layout"), "Sidebar width", Item::SidebarWidth),
     (None, "File tree width", Item::TreeWidth),
-    (None, "Preview width", Item::PreviewWidth),
+    (None, "Content width", Item::ContentWidth),
+    (None, "Order", Item::Order),
     (Some("Files"), "File preview", Item::Preview),
     (None, "Wrap long lines", Item::Wrap),
     (None, "Images", Item::Images),
     (None, "Show paths", Item::Paths),
+    (None, "Editor", Item::Editor),
     (Some("When an agent needs you"), "Play a sound", Item::NotifySound),
     (None, "Ring the terminal bell", Item::NotifyBell),
     (Some("Terminal"), "Inside tmux", Item::Tmux),
@@ -84,6 +88,55 @@ const THEMES: [ThemeMode; 3] = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Lig
 const TMUX: [TmuxOffer; 3] = [TmuxOffer::Ask, TmuxOffer::NewWindow, TmuxOffer::Stay];
 
 const PREFIXES: [Prefix; 3] = [Prefix::Off, Prefix::CtrlB, Prefix::CtrlA];
+
+const ORDER_PANES_FIRST: &str = "panes, files";
+const ORDER_FILES_FIRST: &str = "files, panes";
+/// The Editor row's value while config.json names none: nerd's own editor.
+const EDITOR_NERD: &str = "nerd";
+const EDITOR_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/// The values of a row that shows all of them in the row (2 to 4), in the order the arrows go through them.
+fn few(item: Item) -> Option<&'static [&'static str]> {
+    Some(match item {
+        Item::Theme => &["auto", "dark", "light"],
+        Item::PaneBorder => &["always", "multiple", "never"],
+        Item::Clock => &["off", "time", "date"],
+        Item::Battery => &["off", "percent", "time"],
+        Item::Paths => &["from home", "in full"],
+        Item::Images => &["auto", "blocks", "off"],
+        Item::Tmux => &["ask", "new window", "stay"],
+        Item::Prefix => &["off", "⌃+B", "⌃+A"],
+        Item::Order => &[ORDER_PANES_FIRST, ORDER_FILES_FIRST],
+        _ => return None,
+    })
+}
+
+/// What the usual folders hold of the editors nerd starts in a pane, as the words config.json's `editor` takes.
+/// vi is not listed: on macOS it is vim, so a second name would be the same choice twice.
+fn editors_found(dirs: &[&std::path::Path]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let there = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let mut out = Vec::new();
+    for name in ["nvim", "vim"] {
+        if dirs.iter().any(|d| there(&d.join(name))) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// The list under the Editor row: (shown, written) and the highlighted one.
+struct List {
+    choices: Vec<(String, String)>,
+    at: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Hit {
+    /// Value `.1` of the row `.0`.
+    Value(usize, usize),
+    Choice(usize),
+}
 
 #[derive(Debug, PartialEq)]
 pub enum SettingsOutcome {
@@ -119,6 +172,10 @@ pub struct Settings {
     /// The window is attached from inside a pane: agent hooks are not changed from it.
     pub inside: bool,
     scroll: crate::chrome::Scroll,
+    /// The list open under the Editor row.
+    list: Option<List>,
+    /// What the last `draw` put under a click: a value in a row, a line of the list.
+    hits: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
 /// One key this screen answers: the handler dispatches on these rows and the strip prints them.
@@ -160,6 +217,8 @@ impl Settings {
             message: None,
             inside: false,
             scroll: Default::default(),
+            list: None,
+            hits: Default::default(),
         }
     }
 
@@ -170,7 +229,7 @@ impl Settings {
         let width = crate::chrome::fit(screen, w, 0).width.saturating_sub(4) as usize;
         let note = self.message.as_ref().map_or(1, |(_, t)| crate::menu::wrap(t, width).len().max(1));
         // the list, the message lines, the key strip
-        crate::chrome::fit(screen, w, (lines().len() + note + hint_strip(width).len()) as u16)
+        crate::chrome::fit(screen, w, (self.lines().len() + note + hint_strip(width).len()) as u16)
     }
 
     /// The error under the list, else the selected row's hint.
@@ -181,6 +240,7 @@ impl Settings {
     /// Draws the panel; returns each setting's row and its index into `ROWS`.
     pub fn draw(&self, buf: &mut Buffer, screen: Rect, theme: &Theme) -> Vec<(Rect, usize)> {
         let mut rows = Vec::new();
+        self.hits.borrow_mut().clear();
         let r = self.rect(screen).intersection(buf.area);
         if r.is_empty() {
             return rows;
@@ -198,7 +258,7 @@ impl Settings {
         if let Some((is_error, text)) = self.note() {
             let color = if is_error { theme.bad } else { theme.faint };
             // The list keeps its rows: the note gets what is left beside them, at least one, cut at its end.
-            let fits = (bottom.saturating_sub(y) as usize).saturating_sub(lines().len()).max(1);
+            let fits = (bottom.saturating_sub(y) as usize).saturating_sub(self.lines().len()).max(1);
             let mut said = crate::menu::wrap(text, width);
             if said.len() > fits {
                 let rest = said.split_off(fits - 1).join(" ");
@@ -214,7 +274,7 @@ impl Settings {
         }
 
         // A screen shorter than the list scrolls so the selected row stays in view.
-        let all = lines();
+        let all = self.lines();
         let room = bottom.saturating_sub(y) as usize;
         let from = self.scroll.follow(self.line(&all), room, all.len());
         self.scroll.draw(buf, r, inner.bottom(), theme);
@@ -230,15 +290,49 @@ impl Settings {
                     let row = Rect::new(inner.x, y, inner.width, 1);
                     buf.set_stringn(inner.x + 2, y, label, width.saturating_sub(2), Style::default().fg(theme.text));
                     let value = self.value(item);
-                    let vw = value.chars().count() as u16;
-                    let vx = inner.right().saturating_sub(vw);
-                    if vx > inner.x + 2 {
-                        buf.set_stringn(vx, y, &value, vw as usize, Style::default().fg(theme.muted));
+                    let all_in_row = few(item).filter(|opts| {
+                        let w = opts.iter().map(|o| o.chars().count()).sum::<usize>() + 3 * (opts.len() - 1);
+                        inner.x as usize + 3 + label.chars().count() + w < inner.right() as usize
+                    });
+                    if let Some(opts) = all_in_row {
+                        let w = opts.iter().map(|o| o.chars().count()).sum::<usize>() + 3 * (opts.len() - 1);
+                        let mut x = inner.right() - w as u16;
+                        for (j, o) in opts.iter().enumerate() {
+                            if j > 0 {
+                                buf.set_stringn(x, y, " · ", 3, Style::default().fg(theme.muted));
+                                x += 3;
+                            }
+                            let n = o.chars().count() as u16;
+                            let style = if *o == value { Style::default().fg(theme.text).add_modifier(ratatui::style::Modifier::BOLD) } else { Style::default().fg(theme.muted) };
+                            buf.set_stringn(x, y, o, n as usize, style);
+                            self.hits.borrow_mut().push((Rect::new(x, y, n, 1), Hit::Value(i, j)));
+                            x += n;
+                        }
+                    } else {
+                        let vw = value.chars().count() as u16;
+                        let vx = inner.right().saturating_sub(vw);
+                        if vx > inner.x + 2 {
+                            buf.set_stringn(vx, y, &value, vw as usize, Style::default().fg(theme.muted));
+                        }
                     }
-                    if i == self.selected {
+                    if i == self.selected && self.list.is_none() {
                         buf.set_style(row, theme.cursor());
                     }
                     rows.push((row, i));
+                    0
+                }
+                Line::Choice(j) => {
+                    let row = Rect::new(inner.x, y, inner.width, 1);
+                    if let Some(l) = &self.list {
+                        let (shown, written) = &l.choices[j];
+                        let mark = if *written == self.cfg.editor.trim() { "●" } else { " " };
+                        buf.set_stringn(inner.x + 4, y, format!("{mark} {shown}"), width.saturating_sub(4), Style::default().fg(theme.text));
+                        if j == l.at {
+                            buf.set_style(row, theme.cursor());
+                        }
+                        self.hits.borrow_mut().push((row, Hit::Choice(j)));
+                        rows.push((row, self.selected));
+                    }
                     0
                 }
             };
@@ -249,6 +343,11 @@ impl Settings {
     pub fn key(&mut self, k: crossterm::event::KeyEvent, cfg: &mut Config) -> SettingsOutcome {
         // Settings has no text field, so every key here is a command.
         let k = crate::keys::normalize(k);
+        if self.list.is_some() {
+            let out = self.list_key(k.code, cfg);
+            self.reveal();
+            return out;
+        }
         if let Some(i) = self.scroll.pick(k.code, self.selected, ROWS.len()) {
             self.selected = i;
             self.reveal();
@@ -265,14 +364,29 @@ impl Settings {
     pub fn mouse(&mut self, ev: crossterm::event::MouseEvent, screen: Rect, cfg: &mut Config, rows: &[(Rect, usize)]) -> SettingsOutcome {
         use crossterm::event::MouseEventKind::*;
         let at = row_at(rows, ev.column, ev.row);
+        let hit = self.hits.borrow().iter().find(|(r, _)| r.contains((ev.column, ev.row).into())).map(|(_, h)| *h);
         match ev.kind {
             Moved => {
-                if let Some(i) = at {
-                    self.selected = i;
+                match (&mut self.list, hit) {
+                    (Some(l), Some(Hit::Choice(j))) => l.at = j,
+                    (Some(_), _) => {}
+                    (None, _) => {
+                        if let Some(i) = at {
+                            self.selected = i;
+                        }
+                    }
                 }
                 SettingsOutcome::None
             }
             Down(button) => {
+                // As a context menu: while the list is open, a click off its lines only closes it.
+                if self.list.is_some() {
+                    if let (crossterm::event::MouseButton::Left, Some(Hit::Choice(j))) = (button, hit) {
+                        return self.pick_editor(j, cfg);
+                    }
+                    self.list = None;
+                    return SettingsOutcome::None;
+                }
                 let r = self.rect(screen);
                 if !r.contains((ev.column, ev.row).into()) || crate::chrome::close_rect(r).contains((ev.column, ev.row).into()) {
                     return SettingsOutcome::Close;
@@ -282,6 +396,10 @@ impl Settings {
                     crossterm::event::MouseButton::Right => -1,
                     _ => return SettingsOutcome::None,
                 };
+                if button == crossterm::event::MouseButton::Left && let Some(Hit::Value(i, j)) = hit {
+                    self.selected = i;
+                    return self.pick_value(j, cfg);
+                }
                 match at {
                     Some(i) => {
                         self.selected = i;
@@ -290,8 +408,14 @@ impl Settings {
                     None => SettingsOutcome::None,
                 }
             }
+            // As a context menu's: the wheel walks the open list's highlight.
+            ScrollUp | ScrollDown if self.list.is_some() => {
+                use crossterm::event::KeyCode;
+                self.list_key(if ev.kind == ScrollUp { KeyCode::Up } else { KeyCode::Down }, cfg)
+            }
             // A list longer than its room scrolls three lines a notch; one that fits walks the selection.
             ScrollUp | ScrollDown if !self.scroll.hides() => {
+                self.list = None;
                 self.step(if ev.kind == ScrollUp { -3 } else { 3 });
                 SettingsOutcome::None
             }
@@ -379,7 +503,9 @@ impl Settings {
             },
             Item::SidebarWidth => c.sidebar_width.to_string(),
             Item::TreeWidth => c.tree_width.to_string(),
-            Item::PreviewWidth => c.preview_width.to_string(),
+            Item::ContentWidth => c.content_width.to_string(),
+            Item::Order => if c.layout.files_first { ORDER_FILES_FIRST } else { ORDER_PANES_FIRST }.into(),
+            Item::Editor => if c.editor.trim().is_empty() { EDITOR_NERD.into() } else { c.editor.trim().into() },
             Item::Scrollback => c.scrollback.to_string(),
             Item::PaneGap => c.pane_gap.to_string(),
             Item::EditConfig => String::new(),
@@ -438,8 +564,14 @@ impl Settings {
             // Step of two cells: at one per step, crossing a width takes forever.
             Item::SidebarWidth => cfg.sidebar_width = bump(cfg.sidebar_width, delta * 2, SIDEBAR_WIDTH),
             Item::TreeWidth => cfg.tree_width = bump(cfg.tree_width, delta * 2, TREE_WIDTH),
-            Item::PreviewWidth => cfg.preview_width = bump(cfg.preview_width, delta * 2, PREVIEW_WIDTH),
+            Item::ContentWidth => cfg.content_width = bump(cfg.content_width, delta * 2, CONTENT_WIDTH),
             Item::PaneGap => cfg.pane_gap = bump(cfg.pane_gap, delta, PANE_GAP),
+            Item::Order => cfg.layout = if cfg.layout.files_first { crate::config::Order::default() } else { crate::config::Order::files_first() },
+            Item::Editor => {
+                let dirs: Vec<&std::path::Path> = EDITOR_DIRS.iter().map(std::path::Path::new).collect();
+                self.open_list(editors_found(&dirs));
+                return SettingsOutcome::None;
+            }
             Item::Scrollback => cfg.scrollback = snap_history(cfg.scrollback, delta),
             Item::Hook => return self.toggle_hook(),
             Item::EditConfig => return SettingsOutcome::EditConfig,
@@ -478,19 +610,77 @@ impl Settings {
         SettingsOutcome::None
     }
 
+    /// The list under the Editor row (a second press closes it): nerd, what was found, and the current word if it is neither.
+    fn open_list(&mut self, found: Vec<String>) {
+        if self.list.take().is_some() {
+            return;
+        }
+        let now = self.cfg.editor.trim().to_string();
+        let mut choices = vec![(EDITOR_NERD.to_string(), String::new())];
+        choices.extend(found.into_iter().map(|e| (e.clone(), e)));
+        if !choices.iter().any(|c| c.1 == now) {
+            choices.push((now.clone(), now.clone()));
+        }
+        let at = choices.iter().position(|c| c.1 == now).unwrap_or(0);
+        self.list = Some(List { choices, at });
+    }
+
+    fn list_key(&mut self, code: crossterm::event::KeyCode, cfg: &mut Config) -> SettingsOutcome {
+        use crossterm::event::KeyCode::*;
+        let Some(l) = self.list.as_mut() else { return SettingsOutcome::None };
+        let n = l.choices.len();
+        match code {
+            Up => l.at = (l.at + n - 1) % n,
+            Down => l.at = (l.at + 1) % n,
+            Enter | Char(' ') => {
+                let at = l.at;
+                return self.pick_editor(at, cfg);
+            }
+            Esc | Left | Right => self.list = None,
+            _ => {}
+        }
+        SettingsOutcome::None
+    }
+
+    fn pick_editor(&mut self, j: usize, cfg: &mut Config) -> SettingsOutcome {
+        let Some(l) = self.list.take() else { return SettingsOutcome::None };
+        let Some((_, written)) = l.choices.get(j) else { return SettingsOutcome::None };
+        if *written == cfg.editor.trim() {
+            return SettingsOutcome::None;
+        }
+        cfg.editor = written.clone();
+        self.cfg = cfg.clone();
+        SettingsOutcome::Changed
+    }
+
+    /// A click on value `j` of the selected row; the arrows' way of getting there, from the value shown now.
+    fn pick_value(&mut self, j: usize, cfg: &mut Config) -> SettingsOutcome {
+        self.list = None;
+        let Some(opts) = few(ROWS[self.selected].2) else { return SettingsOutcome::None };
+        let now = opts.iter().position(|o| *o == self.value(ROWS[self.selected].2)).unwrap_or(0);
+        if now == j {
+            return SettingsOutcome::None;
+        }
+        self.apply(j as i32 - now as i32, cfg)
+    }
+
     fn step(&mut self, delta: isize) {
         let n = ROWS.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(n) as usize;
     }
 
-    /// The selected row's line in `all`.
+    /// The selected row's line in `all`, or the list's highlighted one while it is open.
     fn line(&self, all: &[Line]) -> usize {
-        all.iter().position(|l| *l == Line::Row(self.selected)).unwrap_or(0)
+        let want = match &self.list {
+            Some(l) => Line::Choice(l.at),
+            None => Line::Row(self.selected),
+        };
+        all.iter().position(|l| *l == want).unwrap_or(0)
     }
 
     /// The heading over a row the keys select comes into view with it; the wheel leaves it.
     fn reveal(&self) {
-        let all = lines();
+        let all = self.lines();
         let at = self.line(&all);
         let head = (0..at).rev().take_while(|&i| !matches!(all[i], Line::Row(_))).last().unwrap_or(at);
         self.scroll.follow(head, self.scroll.page(), all.len());
@@ -498,7 +688,7 @@ impl Settings {
 
     /// A selected row the wheel moved out of view: the nearest row in view instead.
     fn drag(&mut self) {
-        let all = lines();
+        let all = self.lines();
         let at = self.line(&all);
         let to = self.scroll.within(at);
         let row = |l: &Line| if let Line::Row(i) = l { Some(*i) } else { None };
@@ -553,21 +743,28 @@ enum Line {
     Head(&'static str),
     Sep,
     Row(usize),
+    /// A line of the list open under its row.
+    Choice(usize),
 }
 
-/// The list top to bottom: section headers, rows, and a rule before the row that leaves the screen.
-fn lines() -> Vec<Line> {
-    let mut out = Vec::new();
-    for (i, (header, _, item)) in ROWS.iter().enumerate() {
-        if let Some(h) = header {
-            out.push(Line::Head(h));
+impl Settings {
+    /// The list top to bottom: section headers, rows, the open list under its row, and a rule before the row that leaves the screen.
+    fn lines(&self) -> Vec<Line> {
+        let mut out = Vec::new();
+        for (i, (header, _, item)) in ROWS.iter().enumerate() {
+            if let Some(h) = header {
+                out.push(Line::Head(h));
+            }
+            if *item == Item::EditConfig {
+                out.push(Line::Sep);
+            }
+            out.push(Line::Row(i));
+            if let Some(l) = self.list.as_ref().filter(|_| i == self.selected) {
+                out.extend((0..l.choices.len()).map(Line::Choice));
+            }
         }
-        if *item == Item::EditConfig {
-            out.push(Line::Sep);
-        }
-        out.push(Line::Row(i));
+        out
     }
-    out
 }
 
 /// The row drawn at a cell, by its index.
@@ -873,7 +1070,7 @@ mod tests {
 
     #[test]
     fn every_row_is_drawn_with_its_value() {
-        let screen = Rect::new(0, 0, 80, 52);
+        let screen = Rect::new(0, 0, 80, 60);
         let mut buf = Buffer::empty(screen);
         let s = Settings::new(&Config::default());
         let rows = s.draw(&mut buf, screen, &theme());
@@ -882,7 +1079,7 @@ mod tests {
         let (rect, _) = rows[0];
         let line: String = (rect.x..rect.right()).map(|x| buf[(x, rect.y)].symbol()).collect();
         assert!(line.contains("Theme"), "{line:?}");
-        assert!(line.trim_end().ends_with("auto"), "{line:?}");
+        assert!(line.trim_end().ends_with("auto · dark · light"), "{line:?}");
     }
 
     #[test]
@@ -918,7 +1115,7 @@ mod tests {
     fn the_screen_reads_as_sentences_in_this_order() {
         // Messaging's rows read the policy, which tests that change it hold this for
         let _policy = crate::policy::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let screen = Rect::new(0, 0, 80, 52);
+        let screen = Rect::new(0, 0, 80, 60);
         let mut buf = Buffer::empty(screen);
         let mut cfg = Config::default();
         cfg.notify.bell = true;
@@ -936,11 +1133,12 @@ mod tests {
             })
             .collect();
         let want = [
-            ("Theme", "auto"), ("Pane borders", "always"), ("Gap between panes", "1"), ("Scrollbars", "on"), ("Clock in the top row", "time"), ("Battery in the top row", "percent"),
-            ("Sidebar width", "34"), ("File tree width", "34"), ("Preview width", "60"),
-            ("File preview", "on"), ("Wrap long lines", "off"), ("Images", "auto"), ("Show paths", "from home"),
+            ("Theme", "auto · dark · light"), ("Pane borders", "always · multiple · never"), ("Gap between panes", "1"), ("Scrollbars", "on"),
+            ("Clock in the top row", "off · time · date"), ("Battery in the top row", "off · percent · time"),
+            ("Sidebar width", "34"), ("File tree width", "34"), ("Content width", "60"), ("Order", "panes, files · files, panes"),
+            ("File preview", "on"), ("Wrap long lines", "off"), ("Images", "auto · blocks · off"), ("Show paths", "from home · in full"), ("Editor", "nerd"),
             ("Play a sound", "on"), ("Ring the terminal bell", "on"),
-            ("Inside tmux", "ask"), ("tmux-style prefix", "⌃+B"), ("Terminal preset…", ""), ("History lines per pane", "10000"), ("Restore screens after a restart", "on"),
+            ("Inside tmux", "ask · new window · stay"), ("tmux-style prefix", "off · ⌃+B · ⌃+A"), ("Terminal preset…", ""), ("History lines per pane", "10000"), ("Restore screens after a restart", "on"),
             ("Messaging", "on"), ("Programs in panes may stop or update nerd", "no"), ("Set up a topology…", ""), ("Accounts…", ""),
             ("Check for new releases", "off"),
             ("Agent hooks", if s.hook_installed { "installed" } else { "not installed" }), ("Edit config.json…", ""),
@@ -977,17 +1175,17 @@ mod tests {
     }
 
     #[test]
-    fn preview_width_and_history_have_their_own_ranges_and_steps() {
+    fn content_width_and_history_have_their_own_ranges_and_steps() {
         let mut cfg = Config::default();
-        let mut s = at(Item::PreviewWidth, &cfg);
+        let mut s = at(Item::ContentWidth, &cfg);
         for _ in 0..80 {
             s.key(key(KeyCode::Right), &mut cfg);
         }
-        assert_eq!(cfg.preview_width, 120);
+        assert_eq!(cfg.content_width, 120);
         for _ in 0..80 {
             s.key(key(KeyCode::Left), &mut cfg);
         }
-        assert_eq!(cfg.preview_width, 30);
+        assert_eq!(cfg.content_width, 30);
 
         let mut s = at(Item::Scrollback, &cfg);
         let mut walk = |delta: KeyCode, cfg: &mut Config, n| (0..n).map(|_| { s.key(key(delta), cfg); cfg.scrollback }).collect::<Vec<_>>();
@@ -1010,13 +1208,13 @@ mod tests {
 
     #[test]
     fn every_limit_is_one_number_for_settings_the_drag_and_the_file() {
-        use crate::config::{PANE_GAP, PREVIEW_WIDTH, SIDEBAR_WIDTH, TREE_WIDTH};
-        assert_eq!((SIDEBAR_WIDTH, TREE_WIDTH, PREVIEW_WIDTH, PANE_GAP), ((20, 48), (20, 80), (30, 120), (0, 3)));
+        use crate::config::{PANE_GAP, CONTENT_WIDTH, SIDEBAR_WIDTH, TREE_WIDTH};
+        assert_eq!((SIDEBAR_WIDTH, TREE_WIDTH, CONTENT_WIDTH, PANE_GAP), ((20, 48), (20, 80), (30, 120), (0, 3)));
         let mut cfg = Config::default();
         for (item, get, lo, hi) in [
             (Item::SidebarWidth, (|c: &Config| c.sidebar_width) as fn(&Config) -> u16, SIDEBAR_WIDTH.0, SIDEBAR_WIDTH.1),
             (Item::TreeWidth, |c| c.tree_width, TREE_WIDTH.0, TREE_WIDTH.1),
-            (Item::PreviewWidth, |c| c.preview_width, PREVIEW_WIDTH.0, PREVIEW_WIDTH.1),
+            (Item::ContentWidth, |c| c.content_width, CONTENT_WIDTH.0, CONTENT_WIDTH.1),
         ] {
             let mut s = at(item, &cfg);
             for _ in 0..100 {
@@ -1028,8 +1226,8 @@ mod tests {
             }
             assert_eq!(get(&cfg), hi, "{item:?}");
         }
-        let wild = Config { sidebar_width: 1, tree_width: 1, preview_width: 500, scrollback: 5, ..Config::default() }.clamped();
-        assert_eq!((wild.sidebar_width, wild.tree_width, wild.preview_width, wild.scrollback), (20, 20, 120, 100));
+        let wild = Config { sidebar_width: 1, tree_width: 1, content_width: 500, scrollback: 5, ..Config::default() }.clamped();
+        assert_eq!((wild.sidebar_width, wild.tree_width, wild.content_width, wild.scrollback), (20, 20, 120, 100));
     }
 
     #[test]
@@ -1167,5 +1365,218 @@ mod tests {
             s.message = Some((true, "an error wider than the window itself, so it gets truncated".to_string()));
             s.draw(&mut buf, screen, &theme());
         }
+    }
+
+    fn drawn(s: &Settings) -> (Buffer, Vec<(Rect, usize)>) {
+        let screen = Rect::new(0, 0, 80, 70);
+        let mut buf = Buffer::empty(screen);
+        let rows = s.draw(&mut buf, screen, &theme());
+        (buf, rows)
+    }
+
+    fn click(s: &mut Settings, cfg: &mut Config, rows: &[(Rect, usize)], at: Rect) -> SettingsOutcome {
+        s.mouse(mouse(MouseEventKind::Down(MouseButton::Left), at.x, at.y), Rect::new(0, 0, 80, 70), cfg, rows)
+    }
+
+    fn changed_keys(a: &Config, b: &Config) -> Vec<String> {
+        let (a, b) = (serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
+        a.as_object().unwrap().keys().filter(|k| a[k.as_str()] != b[k.as_str()]).cloned().collect()
+    }
+
+    #[test]
+    fn a_row_with_a_few_values_shows_them_all_with_the_current_one_bold() {
+        use ratatui::style::Modifier;
+        let mut cfg = Config::default();
+        let s = Settings::new(&cfg);
+        let (buf, rows) = drawn(&s);
+        for item in [Item::Theme, Item::PaneBorder, Item::Clock, Item::Battery, Item::Paths, Item::Images, Item::Tmux, Item::Prefix, Item::Order] {
+            let opts = few(item).unwrap();
+            let (row, i) = *rows.iter().find(|(_, i)| ROWS[*i].2 == item).unwrap();
+            assert!(text_of(&buf, row).trim_end().ends_with(&opts.join(" · ")), "{item:?}");
+            let now = opts.iter().position(|o| *o == s.value(ROWS[i].2)).unwrap();
+            let mut cells: Vec<Rect> = s.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::Value(r, _) if *r == i)).map(|(r, _)| *r).collect();
+            cells.sort_by_key(|r| r.x);
+            assert_eq!(cells.len(), opts.len(), "{item:?}: a click target per value");
+            for (j, rect) in cells.iter().enumerate() {
+                let bold = buf[(rect.x, rect.y)].modifier.contains(Modifier::BOLD);
+                assert_eq!(bold, j == now, "{item:?} value {j}");
+            }
+        }
+        cfg.theme = ThemeMode::Dark;
+        let (buf, rows) = drawn(&Settings::new(&cfg));
+        let row = rows[0].0;
+        let line = text_of(&buf, row);
+        assert!(buf[(row.x + line.find("dark").unwrap() as u16, row.y)].modifier.contains(Modifier::BOLD), "the current one moves with the setting");
+        assert!(!buf[(row.x + line.find("auto").unwrap() as u16, row.y)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_click_on_a_value_writes_that_row_s_key_and_nothing_else() {
+        let want = [
+            (Item::Theme, "theme"), (Item::PaneBorder, "pane_border"), (Item::Clock, "clock"), (Item::Battery, "battery"),
+            (Item::Paths, "paths"), (Item::Images, "images"), (Item::Tmux, "tmux"), (Item::Prefix, "prefix"), (Item::Order, "layout"),
+        ];
+        for (item, key) in want {
+            let before = Config::default();
+            let n = few(item).unwrap().len();
+            for j in 0..n {
+                let mut cfg = before.clone();
+                let mut s = Settings::new(&cfg);
+                let (_, rows) = drawn(&s);
+                let mut cells: Vec<Rect> = s.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::Value(r, _) if ROWS[*r].2 == item)).map(|(r, _)| *r).collect();
+                cells.sort_by_key(|r| r.x);
+                let now = few(item).unwrap().iter().position(|o| *o == s.value(item)).unwrap();
+                let out = click(&mut s, &mut cfg, &rows, cells[j]);
+                if j == now {
+                    assert_eq!((out, changed_keys(&before, &cfg)), (SettingsOutcome::None, vec![]), "{item:?}: the current value is a no-op");
+                } else {
+                    assert_eq!((out, changed_keys(&before, &cfg)), (SettingsOutcome::Changed, vec![key.to_string()]), "{item:?} value {j}");
+                    assert_eq!(s.value(item), few(item).unwrap()[j], "{item:?}: the row shows what was clicked");
+                }
+            }
+        }
+        let cfg = Config::default();
+        let s = Settings::new(&cfg);
+        drawn(&s);
+        assert!(s.hits.borrow().iter().all(|(_, h)| !matches!(h, Hit::Value(r, _) if ROWS[*r].2 == Item::ContentWidth)), "a number row stays a number row");
+    }
+
+    #[test]
+    fn the_order_row_writes_the_layout_key_in_both_directions() {
+        let mut cfg = Config::default();
+        let mut s = at(Item::Order, &cfg);
+        s.key(key(KeyCode::Enter), &mut cfg);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["layout"], serde_json::json!(["files", "work"]));
+        s.key(key(KeyCode::Left), &mut cfg);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["layout"], serde_json::json!(["work", "files"]));
+    }
+
+    #[test]
+    fn the_editor_row_opens_a_list_under_it_with_a_dot_on_the_current_one() {
+        let mut cfg = Config { editor: "nvim".into(), ..Config::default() };
+        let mut s = at(Item::Editor, &cfg);
+        let before = s.lines().len();
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        assert_eq!(s.lines().len(), before + 3, "nerd, nvim, vim");
+        let (buf, rows) = drawn(&s);
+        let row = rows.iter().find(|(r, i)| ROWS[*i].2 == Item::Editor && !text_of(&buf, *r).contains("●")).unwrap().0;
+        let under: Vec<String> = (1..=3).map(|d| text_of(&buf, Rect::new(row.x, row.y + d, row.width, 1))).collect();
+        let marks: Vec<bool> = under.iter().map(|l| l.contains('●')).collect();
+        assert_eq!(marks, [false, true, false], "{under:?}");
+        assert!(under[1].contains("nvim") && under[2].contains("vim") && under[0].contains(EDITOR_NERD));
+        // a click on a list row writes `editor` alone and closes the list
+        let before = cfg.clone();
+        assert_eq!(click(&mut s, &mut cfg, &rows, Rect::new(row.x + 6, row.y + 3, 1, 1)), SettingsOutcome::Changed);
+        assert_eq!((cfg.editor.as_str(), changed_keys(&before, &cfg), s.list.is_none()), ("vim", vec!["editor".to_string()], true));
+        assert_eq!(s.value(Item::Editor), "vim");
+        // the same choice again changes nothing
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        let (_, rows) = drawn(&s);
+        assert_eq!(click(&mut s, &mut cfg, &rows, Rect::new(row.x + 6, row.y + 3, 1, 1)), SettingsOutcome::None);
+    }
+
+    #[test]
+    fn the_list_answers_the_keys_and_a_click_off_it_closes_it() {
+        let mut cfg = Config::default();
+        let mut s = at(Item::Editor, &cfg);
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        assert_eq!(s.list.as_ref().unwrap().at, 0, "nerd is current while config.json names none");
+        s.key(key(KeyCode::Down), &mut cfg);
+        s.key(key(KeyCode::Down), &mut cfg);
+        assert_eq!(s.key(key(KeyCode::Enter), &mut cfg), SettingsOutcome::Changed);
+        assert_eq!(cfg.editor, "vim");
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        assert_eq!(s.key(key(KeyCode::Esc), &mut cfg), SettingsOutcome::None, "Esc closes the list, not the window");
+        assert!(s.list.is_none());
+        assert_eq!(s.key(key(KeyCode::Esc), &mut cfg), SettingsOutcome::Close);
+        let before = cfg.clone();
+        for what in ["label", "value", "close", "outside"] {
+            s.open_list(vec!["nvim".into()]);
+            let (_, rows) = drawn(&s);
+            let theme = rows.iter().find(|(_, i)| ROWS[*i].2 == Item::Theme).unwrap().0;
+            let dark = s.hits.borrow().iter().find(|(_, h)| matches!(h, Hit::Value(r, 1) if ROWS[*r].2 == Item::Theme)).unwrap().0;
+            let spot = match what {
+                "label" => Rect::new(theme.x + 3, theme.y, 1, 1),
+                "value" => dark,
+                "close" => crate::chrome::close_rect(s.rect(Rect::new(0, 0, 80, 70))),
+                _ => Rect::new(0, 0, 1, 1),
+            };
+            assert_eq!(click(&mut s, &mut cfg, &rows, spot), SettingsOutcome::None, "{what}: nothing to save, the window stays");
+            assert!(s.list.is_none(), "{what}: the click closed the list");
+            assert!(changed_keys(&before, &cfg).is_empty(), "{what}: the clicked row kept its value, config.json is not written");
+            assert_eq!(ROWS[s.selected].2, Item::Editor, "{what}: the selection stayed on Editor");
+        }
+    }
+
+    #[test]
+    fn the_wheel_walks_the_open_list_and_leaves_the_window_as_it_was() {
+        let mut cfg = Config::default();
+        let mut s = at(Item::Editor, &cfg);
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        let (_, rows) = drawn(&s);
+        let wheel = |s: &mut Settings, cfg: &mut Config, kind| s.mouse(mouse(kind, 1, 1), Rect::new(0, 0, 80, 70), cfg, &rows);
+        assert_eq!(wheel(&mut s, &mut cfg, MouseEventKind::ScrollDown), SettingsOutcome::None);
+        assert_eq!(s.list.as_ref().map(|l| l.at), Some(1), "down a line, the list still open");
+        wheel(&mut s, &mut cfg, MouseEventKind::ScrollDown);
+        wheel(&mut s, &mut cfg, MouseEventKind::ScrollUp);
+        assert_eq!(s.list.as_ref().map(|l| l.at), Some(1));
+        assert_eq!((ROWS[s.selected].2, cfg.editor.as_str()), (Item::Editor, ""), "the selection stays and nothing is chosen");
+    }
+
+    #[test]
+    fn an_editor_not_in_the_list_still_shows_and_is_marked() {
+        let cfg = Config { editor: "hx".into(), ..Config::default() };
+        let mut s = at(Item::Editor, &cfg);
+        assert_eq!(s.value(Item::Editor), "hx");
+        s.open_list(vec!["nvim".into()]);
+        let l = s.list.as_ref().unwrap();
+        assert_eq!(l.choices.last().unwrap().1, "hx");
+        assert_eq!(l.at, l.choices.len() - 1);
+        let (buf, rows) = drawn(&s);
+        let row = rows.iter().find(|(_, i)| ROWS[*i].2 == Item::Editor).unwrap().0;
+        assert!(text_of(&buf, Rect::new(row.x, row.y + 3, row.width, 1)).contains("● hx"));
+    }
+
+    #[test]
+    fn the_editors_found_come_from_the_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::paths::test_dir("editors");
+        let make = |dir: &str, name: &str, mode: u32| {
+            let d = root.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join(name);
+            std::fs::write(&f, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            f
+        };
+        make("a", "vim", 0o755);
+        make("a", "vi", 0o755);
+        make("a", "nano", 0o755);
+        make("b", "nvim", 0o644);
+        make("c", "nvim", 0o755);
+        let found = |names: &[&str]| {
+            let d: Vec<std::path::PathBuf> = names.iter().map(|n| root.join(n)).collect();
+            editors_found(&d.iter().map(|p| p.as_path()).collect::<Vec<_>>())
+        };
+        assert_eq!(found(&["a", "b"]), ["vim"], "nvim that cannot run is not offered, and vi and nano never are");
+        assert_eq!(found(&["a", "b", "c"]), ["nvim", "vim"]);
+        assert_eq!(found(&[]), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_new_click_target_is_inside_a_row_the_hand_covers() {
+        let cfg = Config { editor: "vim".into(), ..Config::default() };
+        let mut s = at(Item::Editor, &cfg);
+        s.open_list(vec!["nvim".into(), "vim".into()]);
+        let (_, rows) = drawn(&s);
+        let covered = |rect: &Rect| rows.iter().any(|(r, _)| r.contains((rect.x, rect.y).into()) && r.right() >= rect.right());
+        assert_eq!(s.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::Choice(_))).count(), 3, "a target per list row");
+        assert!(s.hits.borrow().iter().all(|(r, _)| covered(r)), "list rows");
+        s.list = None;
+        let (_, rows) = drawn(&s);
+        let n = s.hits.borrow().len();
+        assert!(n >= 9 * 2, "the values of every few-value row: {n}");
+        assert!(s.hits.borrow().iter().all(|(r, _)| rows.iter().any(|(row, _)| row.contains((r.x, r.y).into()) && row.right() >= r.right())), "values");
     }
 }

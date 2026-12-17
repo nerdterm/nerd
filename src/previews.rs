@@ -48,9 +48,10 @@ pub fn answer(req: u64, path: &Path, cols: u16) -> Option<PluginMsg> {
 /// The file's text, and whether it was longer than read; `None` for what is not a readable text file.
 fn read(path: &Path) -> Option<(String, bool)> {
     // A FIFO or a device blocks `open` itself, and the one preview worker with it.
-    let md = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let f = crate::preview::open_file(path).ok()?;
+    let md = f.metadata().ok().filter(|m| m.is_file())?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(LIMIT).read_to_end(&mut bytes).ok()?;
+    f.take(LIMIT).read_to_end(&mut bytes).ok()?;
     let cut = md.len() > LIMIT;
     if bytes.contains(&0) {
         return None;

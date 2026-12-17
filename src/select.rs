@@ -129,10 +129,7 @@ pub fn copy(text: &str) -> Vec<u8> {
     crate::log::info(&format!("copied {} characters", text.chars().count()));
     // a test run must not replace whatever the human has on the clipboard
     #[cfg(all(target_os = "macos", not(test)))]
-    if let Ok(mut child) = crate::spawn::cmd("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
+    if let Ok(mut child) = pbcopy().stdin(std::process::Stdio::piped()).spawn() {
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
             let _ = stdin.write_all(text.as_bytes());
@@ -140,6 +137,50 @@ pub fn copy(text: &str) -> Vec<u8> {
         let _ = child.wait();
     }
     format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).into_bytes()
+}
+
+/// The macOS clipboard's text, read with `pbpaste` when the person pastes into nerd's editor; None when it cannot be read.
+pub fn paste() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        use std::io::Read as _;
+        // ceiling: more than the editor's largest file, or a clipboard not handed over within two seconds, is not pasted.
+        let mut child = pbpaste().stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+        let out = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = out.take(crate::edit::MAX + 1).read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2)).ok().filter(|b| b.len() as u64 <= crate::edit::MAX);
+        if got.is_none() {
+            let _ = child.kill();
+        }
+        let ok = child.wait().is_ok_and(|s| s.success());
+        got.filter(|_| ok).map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+    // a test run reads its own clipboard, never the human's
+    #[cfg(test)]
+    CLIPBOARD.with(|c| c.borrow().clone())
+}
+
+// Without a UTF-8 character type (a server started with no LANG) pbcopy and pbpaste turn Cyrillic into `?`.
+fn pbcopy() -> std::process::Command {
+    let mut c = crate::spawn::cmd("/usr/bin/pbcopy");
+    c.env("LC_CTYPE", "UTF-8");
+    c
+}
+
+fn pbpaste() -> std::process::Command {
+    let mut c = crate::spawn::cmd("/usr/bin/pbpaste");
+    c.env("LC_CTYPE", "UTF-8");
+    c
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 // ceiling: hand-rolled base64 (encode-only) instead of a dependency.
@@ -238,6 +279,13 @@ mod tests {
         };
         assert_eq!(s.text(p.screen()), "  hi there");
         assert_eq!(line_at(p.screen(), 1), ((1, 0), (1, 0)));
+    }
+
+    #[test]
+    fn the_clipboard_commands_read_and_write_utf8_whatever_the_servers_locale() {
+        for c in [pbcopy(), pbpaste()] {
+            assert!(c.get_envs().any(|(k, v)| k == "LC_CTYPE" && v == Some("UTF-8".as_ref())), "{:?}", c.get_program());
+        }
     }
 
     #[test]

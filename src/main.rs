@@ -32,6 +32,8 @@ mod mailcli;
 mod messages;
 mod mouse;
 mod msock;
+mod edit;
+mod esock;
 mod find;
 mod help;
 mod notify;

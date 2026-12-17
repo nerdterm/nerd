@@ -211,8 +211,10 @@ impl Preview {
             return note("not a regular file".to_string());
         }
 
-        let mut f = match std::fs::File::open(path) {
-            Ok(f) => f,
+        // Judged again on what was opened: a pane may swap the file for a pipe after the check by name.
+        let mut f = match open_file(path) {
+            Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+            Ok(_) => return note("not a regular file".to_string()),
             Err(e) => return note(format!("failed to read: {e}")),
         };
         let mut head = Vec::new();
@@ -535,7 +537,7 @@ pub fn to_png(path: &Path) -> Option<Arc<Vec<u8>>> {
 /// With the size the page was drawn at, read from the JPEG: a `/MediaBox` read before the real one can understate it.
 fn paper(path: &Path) -> Option<(PathBuf, Option<(u32, u32)>)> {
     let mut head = Vec::new();
-    let mut f = std::fs::File::open(path).ok()?.take(IMAGE_LIMIT);
+    let mut f = open_file(path).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?.take(IMAGE_LIMIT);
     f.by_ref().take(5).read_to_end(&mut head).ok()?;
     if head != b"%PDF-" {
         return None;
@@ -937,6 +939,33 @@ fn pdf_pages(b: &[u8]) -> Option<u32> {
     most
 }
 
+/// A text file opens in the editor; past this size it stays in the preview.
+// ceiling: text over 10 MB stays in the preview, which shows its first 64 KiB; the way past is a size setting.
+const TEXT_MAX: u64 = 10 * 1024 * 1024;
+
+/// Whether a file whose first bytes are `head` is text for the editor: no picture, PDF or SVG, and no NUL byte.
+pub fn is_text(head: &[u8], path: &Path) -> bool {
+    ImageFormat::sniff(head).is_none() && !is_svg(path) && !head.contains(&0)
+}
+
+/// `path` opened for reading without waiting on a pipe put there, or taking a terminal put there as the server's own.
+pub(crate) fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY).open(path)
+}
+
+/// `is_text` for the file at `path`, read here: a folder, something not a regular file, one that cannot be read or
+/// one over `TEXT_MAX` is not.
+pub fn file_is_text(path: &Path) -> bool {
+    // Judged by what was opened: a pane may swap the file for a pipe after a check by name.
+    let Ok(f) = open_file(path) else { return false };
+    if !f.metadata().is_ok_and(|md| md.is_file() && md.len() <= TEXT_MAX) {
+        return false;
+    }
+    let mut head = Vec::new();
+    f.take(SNIFF as u64).read_to_end(&mut head).is_ok() && is_text(&head, path)
+}
+
 /// A path that names an SVG file.
 pub fn is_svg(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
@@ -1068,7 +1097,7 @@ fn style(t: Tok, th: &Theme) -> Style {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Carry {
+pub(crate) struct Carry {
     /// `/* ...` is open.
     block: bool,
     /// A Python triple quote is open.
@@ -1130,7 +1159,7 @@ fn rules(lang: Lang) -> Rules {
     }
 }
 
-fn lang_of(path: &Path, first: &str) -> Lang {
+pub(crate) fn lang_of(path: &Path, first: &str) -> Lang {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let by_ext = match ext.as_str() {
         "rs" => Lang::Rust,
@@ -1156,6 +1185,17 @@ fn lang_of(path: &Path, first: &str) -> Lang {
     } else {
         Lang::Plain
     }
+}
+
+/// What is still open after `line`, which starts in `carry`: the next line starts there.
+pub(crate) fn carry_after(line: &str, lang: Lang, mut carry: Carry) -> Carry {
+    scan(line, lang, &mut carry);
+    carry
+}
+
+/// `line`, which starts in `carry`, as runs of text in their colours.
+pub(crate) fn runs<'a>(line: &'a str, lang: Lang, mut carry: Carry, theme: &Theme) -> Vec<(&'a str, Style)> {
+    scan(line, lang, &mut carry).into_iter().map(|(seg, t)| (seg, style(t, theme))).collect()
 }
 
 /// Chunks are slices of `line`; joined in order they reconstruct it exactly.
@@ -1418,6 +1458,34 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn text_goes_to_the_editor_and_pictures_pdfs_svgs_and_binaries_to_the_preview() {
+        let p = Path::new;
+        for (head, path) in [(&b"# Title\n"[..], "a.md"), (b"{\"a\": 1}", "a.json"), (b"a,b\n1,2\n", "a.csv"), (b"fn main() {}", "main.rs"), (b"", "empty"), ("привет".as_bytes(), "ru.txt")] {
+            assert!(is_text(head, p(path)), "{path}");
+        }
+        for (head, path) in [(&b"\x89PNG\r\n\x1a\nrest"[..], "a.png"), (b"\xff\xd8\xffrest", "a.txt"), (b"GIF89a", "a.gif"), (b"%PDF-1.7", "a.pdf"), (b"<svg xmlns=\"\"/>", "a.svg"), (b"<svg/>", "B.SVG"), (b"ELF\0\0\0", "a.out")] {
+            assert!(!is_text(head, p(path)), "{path}");
+        }
+        let d = tmp("is-text");
+        let big = d.join("big.txt");
+        fs::write(&big, "x".repeat(200 * 1024)).unwrap();
+        assert!(file_is_text(&big), "past the preview's 64 KiB cut, still text");
+        // Text for its first 16 KiB, past the sniffed head; the rest of its length is a hole.
+        let huge = d.join("huge.txt");
+        fs::write(&huge, "x".repeat(16 * 1024)).unwrap();
+        fs::OpenOptions::new().write(true).open(&huge).unwrap().set_len(TEXT_MAX).unwrap();
+        assert!(file_is_text(&huge), "10 MB is text");
+        fs::OpenOptions::new().write(true).open(&huge).unwrap().set_len(TEXT_MAX + 1).unwrap();
+        assert!(!file_is_text(&huge), "over 10 MB stays in the preview");
+        assert!(!file_is_text(&d), "a folder");
+        assert!(!file_is_text(&d.join("gone.txt")), "a file that is not there");
+        let pipe = d.join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(!file_is_text(&pipe), "a pipe with no writer is not waited on");
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn rm(p: &Path) {

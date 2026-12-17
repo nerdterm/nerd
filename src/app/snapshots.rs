@@ -36,6 +36,7 @@ pub(crate) fn one_space() -> App {
         ],
         active_tab: 0,
         isolation_new: None,
+        files: Default::default(),
     });
     app.screen = Rect::new(0, 0, 120, 30);
     app

@@ -1340,8 +1340,10 @@ fn remove_refuses_a_running_the_current_the_legacy_and_an_unknown_server_and_rem
     assert!(!ok && out.contains("usage: nerd --remove"), "{out}");
     assert!(instance(&env, "1").is_dir() && instance(&env, "2").is_dir(), "nothing went on a refusal");
 
+    std::fs::write(instance(&env, "2").join("unsaved.json"), r#"{"files": [{"path": "/a"}]}"#).unwrap();
     let (ok, out) = nerd_remove(&env.dir, &["2"], &[]);
     assert!(ok && out.contains(&format!("2 removed ({}): its layout, pane text", env.dir.join("proj2").display())), "{out}");
+    assert!(out.contains("That includes unsaved edits to 1 file from nerd's editor."), "the count, as the window says it: {out}");
     assert!(!instance(&env, "2").exists() && !instance(&env, ".gone-2").exists());
     assert!(answers(&env.socket), "server 1 runs on");
     assert!(std::fs::read_to_string(own_root(&env).join("daemon.log")).unwrap_or_default().contains("server 2 removed"));
@@ -1369,10 +1371,13 @@ fn remove_stopped(name: &str) -> (Env, Tty) {
     for id in ["1", "2", "3"] {
         stopped_server(&env, id);
     }
+    std::fs::write(instance(&env, "1").join("unsaved.json"), r#"{"files": [{"path": "/a"}, {"path": "/b"}]}"#).unwrap();
+    std::fs::write(instance(&env, "3").join("unsaved.json"), r#"{"files": [{"path": "/c"}]}"#).unwrap();
     let root = at_root(&env.dir);
     let tty = nerd_in_tty(&env.dir, &["--remove", "--stopped"], &[("NERD_STATE_DIR", root.to_str().unwrap())]);
     let screen = tty.until("[y/N]");
     assert!(screen.contains("Remove these 3 stopped servers, each with its layout"), "{screen}");
+    assert!(screen.replace(['\r', '\n'], "").contains("That includes unsaved edits to 3 files from nerd's editor."), "the count, as the window says it: {screen}");
     for id in ["1", "2", "3"] {
         assert!(screen.contains(&format!("{id} ({id}): {}", env.dir.join(format!("proj{id}")).display())), "{screen}");
     }
@@ -1476,6 +1481,43 @@ fn after_an_update_a_window_that_cannot_switch_is_not_asked_to_reopen() {
     let log = own_log(&env);
     assert!(log.contains("carried over"), "{log}");
     assert!(!has(&got, b"nerd;switch:") && !log.contains("asked to reopen"), "{log}");
+    stop_own(&env.dir, &["1"]);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A client that offers Command keys is told it may send them, on attach and again by the build an Update hands it to.
+#[test]
+fn a_client_that_offers_command_keys_is_allowed_them_across_an_update() {
+    const COMMAND_KEYS: &[u8] = b"\x1b_nerd;command-keys\x1b\\";
+    let (env, _daemon) = own_server("cmd-keys", false, &[]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut plain = loop {
+        match UnixStream::connect(&env.socket) {
+            Ok(s) => break s,
+            Err(e) => assert!(Instant::now() < deadline, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let hello = serde_json::json!({"Hello": {"cwd": env.dir, "cols": 80, "rows": 24}});
+    plain.write_all(format!("{hello}\n").as_bytes()).unwrap();
+    // Said before the first frame, so a second of frames would hold it.
+    let got = read_until(&mut plain, COMMAND_KEYS, Duration::from_secs(1));
+    assert!(has(&got, b"\x1b[") && !has(&got, COMMAND_KEYS), "a client that did not offer them is never told");
+    let mut client = UnixStream::connect(&env.socket).unwrap();
+    let hello = serde_json::json!({"Hello": {"cwd": env.dir, "cols": 80, "rows": 24, "command_keys": true}});
+    client.write_all(format!("{hello}\n").as_bytes()).unwrap();
+    assert!(has(&read_until(&mut client, COMMAND_KEYS, Duration::from_secs(5)), COMMAND_KEYS), "{}", own_log(&env));
+    ClientMsg::Update.write_to(&mut client).unwrap();
+    // Taken back before the exec, since the build on disk may type them into panes; that build gives them again.
+    let got = read_until(&mut client, COMMAND_KEYS, Duration::from_secs(10));
+    let at = |m: &[u8]| got.windows(m.len()).position(|w| w == m);
+    assert!(at(b"\x1b_nerd;command-keys:off\x1b\\") < at(COMMAND_KEYS) && at(b"\x1b_nerd;command-keys:off\x1b\\").is_some(), "{}", own_log(&env));
+    // The new build logs the handover just after it speaks.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !own_log(&env).contains("carried over") {
+        assert!(Instant::now() < deadline, "the marker came from no new build: {}", own_log(&env));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     stop_own(&env.dir, &["1"]);
     let _ = std::fs::remove_dir_all(&env.dir);
 }
@@ -3798,4 +3840,81 @@ fn the_install_prompt_fails_loudly_and_a_confirmation_says_confirm() {
     assert!(said.contains(&confirmed.display().to_string()) && !said.contains("resume line confirmed"), "{said}");
     assert_eq!(code, Some(1), "nothing was recorded: {said}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Opens `a.txt` of a folder of its own in nerd's editor, through the file tree, and types `!` into it: an unsaved
+/// edit the server holds in memory only. Returns the client and the file.
+fn an_unsaved_edit_in_nerds_editor(env: &Env) -> (UnixStream, PathBuf) {
+    let work = env.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let file = work.join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let mut client = connect_in(env, &work, 160, 40);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(env));
+    key(&mut client, KeyCode::Char('t'), KeyModifiers::ALT);
+    assert!(wait_for(&mut client, "a.txt", Duration::from_secs(5)), "no tree: {}", daemon_log(env));
+    key(&mut client, KeyCode::Down, KeyModifiers::NONE);
+    send_enter(&mut client);
+    let (ok, seen) = wait_text(&mut client, "a.txt · line 1, col 1", Duration::from_secs(5));
+    let tail: String = seen.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+    assert!(ok, "not open in nerd's editor: {tail}\n{}", daemon_log(env));
+    send_key(&mut client, '!');
+    let (ok, seen) = wait_text(&mut client, "unsaved", Duration::from_secs(5));
+    let tail: String = seen.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
+    assert!(ok, "no unsaved edit: {tail}\n{}", daemon_log(env));
+    assert_eq!(std::fs::read(&file).unwrap(), b"one\n", "nothing written");
+    (client, file)
+}
+
+fn unsaved_json(env: &Env) -> PathBuf {
+    env.dir.join("unsaved.json")
+}
+
+/// Waits up to 5 s for `line` in the server's log.
+fn log_says(env: &Env, line: &str) -> bool {
+    let t = Instant::now();
+    while !daemon_log(env).contains(line) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    daemon_log(env).contains(line)
+}
+
+#[test]
+fn an_unsaved_edit_goes_to_unsaved_json_on_sigterm_and_the_next_server_takes_it_back() {
+    let env = setup_env("unsaved-term");
+    let mut daemon = spawn_daemon(&env);
+    let (_client, file) = an_unsaved_edit_in_nerds_editor(&env);
+    assert!(Command::new("kill").args(["-TERM", &daemon.0.id().to_string()]).status().unwrap().success());
+    assert!(wait_exit(&mut daemon.0, Duration::from_secs(10)).success());
+    let kept = std::fs::read_to_string(unsaved_json(&env)).unwrap_or_default();
+    assert!(kept.contains(&file.canonicalize().unwrap().display().to_string()) && kept.contains("!one"), "the stop kept the edit: {kept:?}\n{}", daemon_log(&env));
+
+    let _next = spawn_daemon(&env);
+    assert!(log_says(&env, "unsaved edits of 1 files came back from unsaved.json"), "{}", daemon_log(&env));
+    assert!(!unsaved_json(&env).exists(), "taken in, the file goes");
+    assert_eq!(std::fs::read(&file).unwrap(), b"one\n", "still nothing written");
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn an_unsaved_edit_crosses_an_update_and_a_failed_one_leaves_no_unsaved_json() {
+    let env = setup_env("unsaved-update");
+    let exe = env.dir.join("nerd");
+    std::fs::copy(env!("CARGO_BIN_EXE_nerd"), &exe).unwrap();
+    let _daemon = spawn_daemon_without(&env, &exe, "xterm-256color", true, &[]);
+    let (mut client, _) = an_unsaved_edit_in_nerds_editor(&env);
+    ClientMsg::Update.write_to(&mut client).unwrap();
+    assert!(log_says(&env, "carried over"), "no handover: {}", daemon_log(&env));
+    assert!(log_says(&env, "unsaved edits of 1 files came back from unsaved.json"), "the new build took the edit: {}", daemon_log(&env));
+    assert!(!unsaved_json(&env).exists());
+
+    // The exec finds nothing at the server's own path: the edit stays in this server, and no file brings it back later.
+    std::fs::remove_file(&exe).unwrap();
+    ClientMsg::Update.write_to(&mut client).unwrap();
+    assert!(log_says(&env, "update failed"), "{}", daemon_log(&env));
+    let log = daemon_log(&env);
+    assert_eq!(log.matches("unsaved edits of 1 files kept in unsaved.json").count(), 2, "kept before each exec: {log}");
+    assert!(log.contains("unsaved.json removed: the update did not happen"), "{log}");
+    assert!(!unsaved_json(&env).exists());
+    let _ = std::fs::remove_dir_all(&env.dir);
 }

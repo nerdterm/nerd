@@ -58,7 +58,7 @@ impl App {
             return false;
         }
         let (mut restored, mut failed) = (0usize, Vec::new());
-        self.rebuild_tabs(&snap, |app, ps| {
+        self.rebuild_tabs(&snap, false, |app, ps| {
             let launch = restore_launch(ps);
             // Whatever the pane was running, its own process is the shell again.
             let argv = shell_argv();
@@ -107,10 +107,11 @@ impl App {
         let trace = self.trace;
         let theme = self.theme;
         let deadline = Some(Instant::now() + DRAIN_BUDGET);
-        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
             // Only what is queued now: a pane that keeps printing must not hold the Update.
             p.drain(deadline, trace, &theme);
             let fd = p.pty.export_fd()?;
+            let (channel, channel_next) = self.editors.handover(p.id)?;
             let (since, unseen) = p.term.activity();
             crate::paths::write_private(&crate::session::handover_dump_path(p.id), "tmp", &p.term.dump())?;
             out.push(crate::session::PaneHandover {
@@ -124,6 +125,10 @@ impl App {
                 changed_ms_ago: since.map(|d| d.as_millis() as u64),
                 unseen,
                 wrapped: p.pty.wrapped,
+                channel,
+                channel_next,
+                wrote: p.activity.wrote.iter().map(|w| w.call.clone()).collect(),
+                looks: self.editors.looks(p.id),
             });
         }
         Ok(out)
@@ -133,7 +138,7 @@ impl App {
     pub fn adopt(&mut self, h: &crate::session::Handover) -> bool {
         self.next_id = self.next_id.max(h.next_id);
         self.clients = crate::clients::carry(h.clients.clone(), h.client.map(|c| c.0), crate::clients::now());
-        self.rebuild_tabs(&h.snapshot, |app, ps| {
+        self.rebuild_tabs(&h.snapshot, true, |app, ps| {
             let ph = h.panes.iter().find(|p| p.id == ps.id)?;
             let mut pty = Pty::adopt(ps.id, ph.fd, ph.pid, ph.cols, ph.rows, app.bell.clone()).ok()?;
             pty.wrapped = ph.wrapped;
@@ -148,13 +153,26 @@ impl App {
                 term.restore(&dump, ph.scroll);
             }
             term.carry(ph.changed_ms_ago.map(Duration::from_millis), ph.unseen);
-            Some(Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) })
+            let mut pane = Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) };
+            // What the build before read of its hook is no news here; what it had not read yet is.
+            pane.activity.wrote = ph.wrote.iter().map(|call| crate::hook::Wrote { call: call.clone(), path: String::new(), at: 0 }).collect();
+            Some(pane)
         });
+        if h.hooks_since > 0 {
+            self.editors.since = self.editors.since.min(h.hooks_since);
+        }
+        for ph in &h.panes {
+            self.editors.adopt_looks(ph.id, &ph.looks);
+            if let Some(fd) = ph.channel {
+                self.adopt_channel(ph.id, fd, ph.channel_next);
+            }
+        }
         !self.spaces.is_empty()
     }
 
     /// Spaces and tabs from a snapshot, with panes from `make`; a pane it cannot make is left out.
-    pub(super) fn rebuild_tabs(&mut self, snap: &WorkspaceSnapshot, mut make: impl FnMut(&mut Self, &PaneSnapshot) -> Option<Pane>) {
+    /// `editors`: the block's editors are made too (an Update); a restart brings none back.
+    pub(super) fn rebuild_tabs(&mut self, snap: &WorkspaceSnapshot, editors: bool, mut make: impl FnMut(&mut Self, &PaneSnapshot) -> Option<Pane>) {
         for ss in &snap.spaces {
             let mut tabs = Vec::new();
             for ts in &ss.tabs {
@@ -167,26 +185,38 @@ impl App {
                 if panes.is_empty() {
                     continue;
                 }
-                let mut layout = crate::layout::Layout::from_snapshot(&ts.layout)
-                    .unwrap_or_else(|| Layout::new(*panes.keys().next().unwrap()));
-                // Panes that failed to start are dropped from the layout: a hole there
-                // would let focus land on a dead id and swallow input.
-                for id in layout.pane_ids() {
-                    if !panes.contains_key(&id) {
-                        layout.close(id);
-                    }
-                }
-                if panes.contains_key(&ts.focused) {
-                    layout.focus(ts.focused);
-                }
+                let layout = rebuilt_layout(Some(&ts.layout), &panes, ts.focused);
                 tabs.push(Tab { name: ts.name.clone(), layout, panes, isolation_new: ts.isolation_new.clone() });
             }
+            // Made even for a space that does not come back: an editor handed over is ended then, never left without its pane.
+            let mut files = Files { folded: ss.files.folded, ..Default::default() };
+            for ps in ss.files.panes.iter().filter(|_| editors) {
+                let Some(pane) = make(self, ps) else { continue };
+                self.next_id = self.next_id.max(ps.id + 1);
+                // The block holds only editors nerd started: anything else handed over is ended, never kept as a shell.
+                if !super::editor::started_editor(&pane.argv) {
+                    crate::log::warn(&format!("pane {}: not an editor, so not kept in the file block", ps.id));
+                    continue;
+                }
+                files.editors.panes.insert(ps.id, pane);
+            }
             if tabs.is_empty() {
+                if !files.editors.panes.is_empty() {
+                    crate::log::warn(&format!("{} block editor(s) ended: no tab of their space came back", files.editors.panes.len()));
+                }
                 continue;
+            }
+            files.tree = ss.files.tree.as_ref().map(|t| crate::tree::Tree::back(ss.cwd.clone(), self.cfg.tree_hidden, &t.root, t.selected.as_deref()));
+            let e = &mut files.editors;
+            if !e.panes.is_empty() {
+                e.layout = Some(rebuilt_layout(ss.files.layout.as_ref(), &e.panes, ss.files.focused));
+                e.opened = ss.files.opened.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, paths)| (*id, paths.iter().cloned().collect())).collect();
+                e.shown = ss.files.shown.iter().filter(|(id, _)| e.panes.contains_key(id)).map(|(id, p)| (*id, p.clone())).collect();
+                crate::log::info(&format!("block editor carried over: {}", e.panes.len()));
             }
             let active_tab = ss.active_tab.min(tabs.len() - 1);
             self.learn_repo(&ss.cwd);
-            self.spaces.push(Space { name: ss.name.clone(), cwd: ss.cwd.clone(), tabs, active_tab, isolation_new: ss.isolation_new.clone() });
+            self.spaces.push(Space { name: ss.name.clone(), cwd: ss.cwd.clone(), tabs, active_tab, isolation_new: ss.isolation_new.clone(), files });
         }
         self.active = snap.active_space.min(self.spaces.len().saturating_sub(1));
     }
@@ -203,6 +233,7 @@ impl App {
         let trace = self.trace;
         let theme = self.theme;
         let deadline = Some(Instant::now() + DRAIN_BUDGET);
+        // Tab panes only: a restart brings no block editor back, and their screens hold unsaved text.
         for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
             p.drain(deadline, trace, &theme);
             let text = p.term.text(SCREEN_TEXT_LIMIT);
@@ -230,7 +261,7 @@ impl App {
         let deadline = Some(start + budget);
         loop {
             let mut more = false;
-            for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+            for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
                 let (parsed, left) = p.pump(QUANTUM, deadline, trace, &theme);
                 changed |= parsed;
                 more |= left;
@@ -243,7 +274,7 @@ impl App {
 
     /// The broker's answer to a spawn goes to the pane or the `open` helper waiting on that id; true when nobody waited and the process was sent away.
     pub fn spawned(&mut self, (id, got): crate::broker::Spawned) -> bool {
-        for p in self.spaces.iter_mut().flat_map(|s| s.tabs.iter_mut()).flat_map(|t| t.panes.values_mut()) {
+        for p in self.spaces.iter_mut().flat_map(Space::all_panes_mut) {
             p.pty.heard();
         }
         if let Some(pty) = self.opening.as_mut().and_then(|o| o.pty.as_mut()) {
@@ -263,7 +294,8 @@ impl App {
             if let Err(e) = got.and_then(|(pid, fd)| pty.attach(fd, pid).map_err(|e| e.to_string())) {
                 self.open_failed(&e);
             }
-        } else if self.pane(id).is_none() {
+        } else if self.pane(id).is_none_or(|p| p.pty.gave_up()) {
+            // A pane given up on keeps its id: the shell that came late under it is nobody's.
             if let Some(b) = crate::broker::handle() {
                 b.kill(id);
             }
@@ -278,10 +310,7 @@ impl App {
         let (now, gone) = (Instant::now(), crate::broker::gone());
         let why = if gone { "the broker is gone" } else { "the broker did not answer" };
         let late: Vec<PaneId> = self
-            .spaces
-            .iter()
-            .flat_map(|s| s.tabs.iter())
-            .flat_map(|t| t.panes.values())
+            .all_panes()
             .filter(|p| p.pty.until().is_some_and(|u| gone || now >= u))
             .map(|p| p.id)
             .collect();
@@ -297,7 +326,7 @@ impl App {
 
     /// The latest a spawn still in flight may be answered by; None when nothing waits.
     pub fn spawn_wait(&self) -> Option<Instant> {
-        let panes = self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values()).map(|p| &p.pty);
+        let panes = self.all_panes().map(|p| &p.pty);
         panes.chain(self.opening.as_ref().and_then(|o| o.pty.as_ref())).filter_map(|p| p.until()).max()
     }
 
@@ -305,9 +334,18 @@ impl App {
     /// A failure never detaches the client: the last space gone, one fresh space is tried, as an attach to nothing does.
     fn spawn_failed(&mut self, id: PaneId, why: &str) {
         let what = self.pane(id).map(|p| p.argv.join(" ")).unwrap_or_default();
-        let cwd = self.locate(id).map(|(si, _)| self.spaces[si].cwd.clone());
+        let cwd = self.locate(id).map(|at| self.spaces[at.space()].cwd.clone());
         let program = self.pane(id).map(|p| program_only(&p.argv)).unwrap_or_default();
         crate::log::error(&format!("pane {id}: failed to launch {program}: {why}"));
+        // Closing it would close the space and its editors with their unsaved text: it stays, ended.
+        if self.holds_the_block(id) {
+            if let Some(Err(e)) = self.pane_mut(id).map(|p| p.pty.give_up()) {
+                crate::log::error(&format!("pane {id}: kept without a terminal: {e}"));
+            }
+            self.notice = Some(format!("failed to launch {what}: {why}; the space stays open for its editors"));
+            self.dirty = true;
+            return;
+        }
         self.notice = Some(format!("failed to launch {what}: {why}"));
         let quit = self.quit;
         self.drop_pane(id, None);
@@ -323,6 +361,10 @@ impl App {
     /// The broker says the pane's process left; a notice already settled on a pane that was given a new shell names a live process.
     pub fn exited(&mut self, (id, how): crate::broker::Exit) {
         let how = how.unwrap_or_else(|| "an older broker does not say how".into());
+        // The late shell sent away from a pane given up on: the pane itself stays.
+        if self.pane(id).is_some_and(|p| p.pty.gave_up()) {
+            return;
+        }
         if self.pane_mut(id).is_some_and(|p| p.pty.hold_exit()) {
             self.exit_how.insert(id, how);
             return;
@@ -385,8 +427,8 @@ impl App {
             return;
         }
         self.probed_at = Instant::now();
-        let panes = self.spaces.iter().flat_map(|s| s.tabs.iter()).flat_map(|t| t.panes.values());
-        self.probe.ask(panes.map(|p| ProbeAsk { id: p.id, pid: p.pty.shell_pid().map(|c| c as i32), agent: p.agent.clone(), key: p.activity_key }).collect());
+        let panes = self.spaces.iter().flat_map(|sp| sp.all_panes().map(|p| (p, sp.files.editors.files_of(p.id))));
+        self.probe.ask(panes.map(|(p, files)| ProbeAsk { id: p.id, pid: p.pty.shell_pid().map(|c| c as i32), agent: p.agent.clone(), key: p.activity_key, files }).collect());
         if let Some(run) = &self.run
             && let Some((_, session)) = self.pane(run.pane).and_then(|p| p.agent_session.as_ref()).filter(|(a, _)| a == "claude")
         {
@@ -398,7 +440,7 @@ impl App {
     /// Applies what the workers finished since the last turn; true when something shown changed.
     pub fn take_results(&mut self) -> bool {
         let found: Vec<_> = self.probe.take().flatten().collect();
-        self.apply_foregrounds(found) | self.take_git() | self.take_preview() | self.take_transcript() | self.take_servers()
+        self.apply_foregrounds(found) | self.take_git() | self.take_preview() | self.take_transcript() | self.take_servers() | self.take_saves()
     }
 
     /// A read of the open run's transcript; one for a run since closed is dropped.
@@ -414,13 +456,28 @@ impl App {
 
     pub(super) fn apply_foregrounds(&mut self, found: Vec<Probed>) -> bool {
         let mut changed = false;
-        for f in found {
+        let (mut stats, since) = (Vec::new(), self.editors.since);
+        for mut f in found {
+            let (id, mtimes) = (f.id, std::mem::take(&mut f.mtimes));
             if let Some(p) = self.pane_mut(f.id) {
                 // A new hook state shows on the next tick, which reads the state anyway.
                 let before = (p.agent.clone(), p.command.clone(), p.activity_key);
+                let read = f.activity.is_some();
+                let seen: Vec<String> = if read { p.activity.wrote.iter().map(|w| w.call.clone()).collect() } else { Vec::new() };
                 p.apply_probe(f);
+                // Calls that ended before the run's first server started were before any editor; an Update hands over what was read.
+                let new: Vec<String> = p.activity.wrote.iter().filter(|w| read && w.at >= since && !seen.contains(&w.call)).map(|w| w.path.clone()).collect();
                 changed |= before != (p.agent.clone(), p.command.clone(), p.activity_key);
+                if !new.is_empty() {
+                    changed |= self.agent_wrote(id, new);
+                }
             }
+            if !mtimes.is_empty() {
+                stats.push((id, mtimes));
+            }
+        }
+        for (id, mtimes) in stats {
+            changed |= self.editor_mtimes(id, mtimes);
         }
         changed
     }
@@ -465,6 +522,12 @@ impl App {
                         seen.push((p.id, p.term.shown(), is_focused));
                     }
                 }
+            }
+            // The block's editors keep their screens' state; plugins and notices are told of tab panes only.
+            for p in sp.files.editors.panes.values_mut() {
+                p.term.release_stale(now);
+                stalled |= std::mem::take(&mut p.pty.stalled);
+                changed |= p.term.tick_state();
             }
         }
         // the sidebar counts how long agents wait: once a second a frame, while any does
@@ -701,8 +764,10 @@ impl App {
         let restyled = fresh.colors != self.cfg.colors || fresh.theme != self.cfg.theme;
         let hidden = (fresh.tree_hidden != self.cfg.tree_hidden).then_some(fresh.tree_hidden);
         self.cfg = fresh;
-        if let (Some(on), Some(tree)) = (hidden, self.tree.as_mut()) {
-            tree.set_hidden(on);
+        if let Some(on) = hidden {
+            for tree in self.spaces.iter_mut().filter_map(Space::tree_mut) {
+                tree.set_hidden(on);
+            }
         }
         if restyled {
             self.apply_theme();
@@ -744,7 +809,7 @@ impl App {
         }
         self.git_at = Instant::now();
         self.git.ask(GitAsk::Branches(self.spaces.iter().map(|s| s.cwd.clone()).collect()));
-        if self.tree.is_some() {
+        if self.tree().is_some() {
             self.ask_marks();
         }
     }
@@ -831,11 +896,48 @@ impl App {
     /// Before each frame: the tree follows the active space, and its preview is asked for when the selection moved.
     pub fn sync_tree(&mut self) {
         self.take_answers();
+        let shown = (self.active, self.spaces.len());
+        if std::mem::replace(&mut self.view.tree_space, shown) != shown {
+            self.view.tree.clear_selection();
+        }
+        let active = self.active;
+        for (_, sp) in self.spaces.iter_mut().enumerate().filter(|(i, _)| *i != active) {
+            let stale = sp.files.asked.as_ref().is_some_and(|a| !a.shown);
+            if let Some(t) = sp.files.tree.as_mut() {
+                t.idle(stale);
+            }
+        }
+        // The keys cannot stay on a tree this space does not have, nor on an editor its block does not show.
+        if self.focus == Focus::Tree && self.tree().is_none() {
+            self.focus = Focus::Panes;
+        }
+        if self.focus == Focus::Content && !self.block_shows_editor() {
+            self.focus = if self.tree().is_some() { Focus::Tree } else { Focus::Panes };
+        }
+        let a = crate::ui::areas(self, self.screen);
+        // An editor the window has no room to show takes no keys.
+        if self.focus == Focus::Content && a.content.is_none() {
+            self.focus = Focus::Panes;
+        }
+        // Nor on rows folded out of sight: they go to what stays.
+        let folded = a.shape.folded;
+        let on_rows = self.focus == Focus::Tree && !self.tree().is_some_and(crate::tree::Tree::in_preview);
+        if folded && on_rows && self.block_shows_editor() {
+            self.focus = Focus::Content;
+        }
         let cwd = self.spaces.get(self.active).map(|s| s.cwd.clone()).unwrap_or_default();
-        let (on, wrap, active, view) = (self.cfg.preview, self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
-        let Some(tree) = self.tree.as_mut() else { return };
+        let (on, wrap, active, view) = (self.preview_shown(), self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
+        self.drop_clean_buffers();
+        let (edit_text, edit_reason, marks) = (self.edit_shown().is_some(), self.edit_reason(), self.edit_marks());
+        let Some(Files { tree: Some(tree), editors, unreachable, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return };
         tree.set_root(cwd);
         tree.preview_on = on;
+        tree.banner = unreachable.clone().or(edit_reason);
+        tree.edit_text = edit_text;
+        tree.editing = editors.modified.values().flatten().cloned().chain(marks).collect();
+        if folded && active {
+            tree.show_preview();
+        }
         tree.active = active;
         tree.wrap = wrap;
         tree.set_image_view(view);
@@ -846,11 +948,13 @@ impl App {
         // A client that shows pixels can attach at any time, so the PNG is asked for whenever the view wants it.
         let (ask, whole, hidden, space, need) = (tree.next_ask(), tree.whole_file(), (tree.hidden(), tree.svg_source()), tree.space().to_path_buf(), tree.next_need());
         if let Some(w) = ask {
-            self.preview_asked = None;
+            if let Some(f) = self.files_mut() {
+                f.asked = None;
+            }
             if w.diff {
                 self.git.ask(GitAsk::Diff(space, w));
             } else {
-                self.preview.ask(PreviewAsk::Load(w.clone(), hidden.0, hidden.1));
+                self.preview.ask(PreviewAsk::Load(w.clone(), hidden.0, hidden.1, self.nerd_editor()));
                 if whole {
                     self.ask_view(w);
                 }
@@ -865,6 +969,10 @@ impl App {
     pub(super) fn ask_view(&mut self, w: crate::tree::Wanted) {
         let Some(ext) = crate::previews::extension(&w.path) else { return };
         let Some(by) = crate::plugins::preview_owner(&ext, self.builtins, &crate::agents::all()) else { return };
+        // A plugin hears of the selected file only (docs/plugins.md), never of one Ctrl+click set aside.
+        if by.0 && self.tree().and_then(crate::tree::Tree::aside) == Some(w.path.as_path()) {
+            return;
+        }
         self.preview_req += 1;
         let req = self.preview_req;
         let (cols, rows) = self.view.tree.preview_size();
@@ -875,14 +983,18 @@ impl App {
         } else {
             self.preview.ask(PreviewAsk::View(req, w.path.clone(), cols));
         }
-        self.preview_asked = Some(Asked { req, by, w, shown: false });
+        if let Some(f) = self.files_mut() {
+            f.asked = Some(Asked { req, by, w, shown: false });
+        }
     }
 
-    /// Preview answers: the one asked for the selection still wanted replaces the plain preview; late or stray ones are dropped.
+    /// Preview answers: the one asked for the selection still wanted replaces the plain preview; late or stray ones,
+    /// and those for a space not shown, are dropped.
     pub(super) fn take_answers(&mut self) -> bool {
         let mut changed = false;
         for a in std::mem::take(&mut self.plugins.slots.answers) {
-            let (Some(asked), Some(tree)) = (self.preview_asked.as_mut().filter(|k| k.req == a.req && k.by.1 == a.source), self.tree.as_mut()) else { continue };
+            let Some(f) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { continue };
+            let (Some(asked), Some(tree)) = (f.asked.as_mut().filter(|k| k.req == a.req && k.by.1 == a.source), f.tree.as_mut()) else { continue };
             let by = if asked.by.0 { asked.by.1.clone() } else { crate::previews::kind(&crate::previews::extension(&asked.w.path).unwrap_or_default()).to_string() };
             if tree.set_preview(&mut self.view.tree, &asked.w, crate::preview::Preview::styled(&asked.w.path, a.lines, a.cut, &by, a.modes, a.mode)) {
                 asked.shown = true;
@@ -894,17 +1006,37 @@ impl App {
 
     fn take_preview(&mut self) -> bool {
         let mut changed = false;
-        let found: Vec<PreviewFound> = self.preview.take().collect();
-        let Some(tree) = self.tree.as_mut() else { return false };
+        let mut found: Vec<PreviewFound> = self.preview.take().collect();
+        for f in found.extract_if(.., |f| matches!(f, PreviewFound::Sorted(..))) {
+            if let PreviewFound::Sorted(path, text) = f {
+                changed |= self.sorted(path, text);
+            }
+        }
+        // Only the shown space's tree takes them: one hidden asks again once it shows.
+        let Some(Files { tree: Some(tree), asked, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return false };
+        let mut edits = Vec::new();
         for f in found {
             changed |= match f {
                 // An answer that came first stays: the plain preview never replaces it.
-                PreviewFound::Loaded(w, _) if self.preview_asked.as_ref().is_some_and(|a| a.shown && a.w == w) => false,
-                PreviewFound::Loaded(w, p) => tree.set_preview(&mut self.view.tree, &w, p),
+                PreviewFound::Loaded(w, _, e) if asked.as_ref().is_some_and(|a| a.shown && a.w == w) => {
+                    edits.push((w.path, e));
+                    false
+                }
+                PreviewFound::Loaded(w, p, e) => {
+                    let shown = tree.set_preview(&mut self.view.tree, &w, p);
+                    if shown {
+                        edits.push((w.path, e));
+                    }
+                    shown
+                }
                 PreviewFound::Png(path, png) => tree.give_png(&path, png),
                 PreviewFound::Pixels(path, px) => tree.give_pixels(&path, px),
                 PreviewFound::View(m) => self.plugins.slots.take(&crate::slots::Decl::builtin("previews"), m),
+                PreviewFound::Sorted(..) => false,
             };
+        }
+        for (path, e) in edits {
+            changed |= self.edit_loaded(path, e);
         }
         changed | self.take_answers()
     }
@@ -948,11 +1080,12 @@ impl App {
                 }
             }
             GitFound::Diff(w, text) => {
-                let Some(tree) = self.tree.as_mut() else { return false };
+                let edit = self.nerd_editor();
+                let Some(tree) = self.spaces.get_mut(self.active).and_then(Space::tree_mut) else { return false };
                 // An untracked file has no diff, and falls back to itself; only if still wanted, or it would crowd out the load that is.
                 if text.is_empty() {
                     if tree.wanted().as_ref() == Some(&w) {
-                        self.preview.ask(PreviewAsk::Load(w, tree.hidden(), tree.svg_source()));
+                        self.preview.ask(PreviewAsk::Load(w, tree.hidden(), tree.svg_source(), edit));
                     }
                 } else {
                     let p = crate::preview::Preview::from_text(&w.path, &text, crate::preview::Lang::Diff);
@@ -961,7 +1094,7 @@ impl App {
             }
             GitFound::Marks(cwd, marks) => {
                 let here = self.spaces.get(self.active).is_some_and(|s| s.cwd == cwd);
-                if let Some(tree) = self.tree.as_mut().filter(|_| here) {
+                if let Some(tree) = self.tree_mut().filter(|_| here) {
                     changed |= tree.set_git_marks(marks);
                 }
             }
@@ -980,6 +1113,22 @@ impl App {
     }
 }
 
+/// The saved layout over the panes that were made; `panes` is not empty.
+fn rebuilt_layout(saved: Option<&crate::layout::Snapshot>, panes: &HashMap<PaneId, Pane>, focused: PaneId) -> Layout {
+    let mut layout = saved.and_then(Layout::from_snapshot).unwrap_or_else(|| Layout::new(*panes.keys().next().unwrap()));
+    // Panes that failed to start are dropped from the layout: a hole there
+    // would let focus land on a dead id and swallow input.
+    for id in layout.pane_ids() {
+        if !panes.contains_key(&id) {
+            layout.close(id);
+        }
+    }
+    if panes.contains_key(&focused) {
+        layout.focus(focused);
+    }
+    layout
+}
+
 /// A pane as the probe worker needs to know it.
 pub struct ProbeAsk {
     id: PaneId,
@@ -987,6 +1136,8 @@ pub struct ProbeAsk {
     /// The agent that ran there at the last look.
     agent: Option<String>,
     key: [Option<(std::time::SystemTime, u64)>; 2],
+    /// The files a block editor holds, whose times of change are looked up.
+    files: Vec<PathBuf>,
 }
 
 /// What runs in a pane and what its agent's hook wrote.
@@ -1002,7 +1153,12 @@ pub struct Probed {
     pub activity: Option<crate::hook::Activity>,
     /// The folder its shell is in now; None when the kernel did not say.
     pub cwd: Option<PathBuf>,
+    /// A block editor's files and when each last changed.
+    pub mtimes: Vec<Looked>,
 }
+
+/// A file as its whole path, when it last changed (None for one that could not be read), and when the probe looked.
+pub type Looked = (PathBuf, Option<std::time::SystemTime>, std::time::SystemTime);
 
 /// Runs on the probe worker, once a second: the process table parsed once for every pane, then each agent's hook files.
 pub(super) fn probe_work(mut jobs: Vec<Vec<ProbeAsk>>) -> Vec<Vec<Probed>> {
@@ -1028,6 +1184,12 @@ pub(super) fn probe_work(mut jobs: Vec<Vec<ProbeAsk>>) -> Vec<Vec<Probed>> {
                 activity: (agent && key != p.key).then(|| crate::hook::read_activity(p.id)),
                 key,
                 cwd: p.pid.and_then(crate::detect::cwd_of),
+                mtimes: p.files.into_iter().map(|f| {
+                    let f = f.canonicalize().unwrap_or(f);
+                    let looked = std::time::SystemTime::now();
+                    let m = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+                    (f, m, looked)
+                }).collect(),
             }
         })
         .collect();
@@ -1057,11 +1219,14 @@ pub enum GitFound {
 }
 
 pub enum PreviewAsk {
-    /// The wanted file or folder; the flags list hidden entries and show an SVG's source.
-    Load(crate::tree::Wanted, bool, bool),
+    /// The wanted file or folder; the flags list hidden entries, show an SVG's source, and make a text file nerd's
+    /// editor's buffer.
+    Load(crate::tree::Wanted, bool, bool, bool),
     Make(crate::preview::Need),
     /// A public built-in's view of this file, for request `req`, `cols` wide.
     View(u64, PathBuf, u16),
+    /// Whether a file an explicit open waits on is text, for the block's editor.
+    Sort(PathBuf),
 }
 
 /// A preview asked of a plugin or a public built-in: its number, its source, the selection, and whether its answer shows.
@@ -1073,10 +1238,13 @@ pub struct Asked {
 }
 
 pub enum PreviewFound {
-    Loaded(crate::tree::Wanted, crate::preview::Preview),
+    /// With what nerd's editor made of a text file, when asked: its buffer, or why it cannot edit it.
+    Loaded(crate::tree::Wanted, crate::preview::Preview, Option<Result<Box<crate::edit::Buffer>, String>>),
     View(crate::proto::PluginMsg),
     Png(PathBuf, Option<std::sync::Arc<Vec<u8>>>),
     Pixels(PathBuf, Option<std::sync::Arc<crate::preview::Pixels>>),
+    /// The file an explicit open waits on, and whether it is text.
+    Sorted(PathBuf, bool),
 }
 
 /// What `sips` made, by path and mtime; a full-size PNG runs to tens of MB, so only the last `PREVIEW_KEEP` stay.
@@ -1108,18 +1276,23 @@ pub(super) fn preview_work() -> impl FnMut(Vec<PreviewAsk>) -> Vec<PreviewFound>
     let mut pixels: Made<Option<std::sync::Arc<crate::preview::Pixels>>> = Made(Vec::new());
     move |jobs| {
         let (mut load, mut png, mut px, mut view) = (None, None, None, None);
+        let mut opens = Vec::new();
         for j in jobs {
             match j {
                 PreviewAsk::View(req, p, cols) => view = Some((req, p, cols)),
-                PreviewAsk::Load(w, hidden, source) => load = Some((w, hidden, source)),
+                // Every explicit open is answered.
+                PreviewAsk::Sort(p) => opens.push(p),
+                PreviewAsk::Load(w, hidden, source, edit) => load = Some((w, hidden, source, edit)),
                 PreviewAsk::Make(Need::Png(p)) => png = Some(p),
                 PreviewAsk::Make(Need::Pixels(p, dims)) => px = Some((p, dims)),
             }
         }
-        let mut out = Vec::new();
-        if let Some((w, hidden, source)) = load {
+        let mut out: Vec<PreviewFound> = opens.into_iter().map(|p| { let text = crate::preview::file_is_text(&p); PreviewFound::Sorted(p, text) }).collect();
+        if let Some((w, hidden, source, edit)) = load {
             let p = crate::tree::load(&w.path, hidden, source);
-            out.push(PreviewFound::Loaded(w, p));
+            let text = matches!(p.kind, crate::preview::Kind::Text { lang, .. } if lang != crate::preview::Lang::Diff);
+            let e = (edit && text && !w.diff).then(|| crate::edit::Buffer::open(&w.path).map(Box::new));
+            out.push(PreviewFound::Loaded(w, p, e));
         }
         if let Some(m) = view.and_then(|(req, p, cols)| crate::previews::answer(req, &p, cols)) {
             out.push(PreviewFound::View(m));
@@ -1149,7 +1322,8 @@ pub(super) fn preview_failed(j: &PreviewAsk) -> Option<PreviewFound> {
     use crate::preview::Need;
     Some(match j {
         PreviewAsk::View(..) => return None,
-        PreviewAsk::Load(w, ..) => PreviewFound::Loaded(w.clone(), crate::preview::Preview::note(&w.path, "the preview failed; the log says why")),
+        PreviewAsk::Sort(p) => PreviewFound::Sorted(p.clone(), false),
+        PreviewAsk::Load(w, ..) => PreviewFound::Loaded(w.clone(), crate::preview::Preview::note(&w.path, "the preview failed; the log says why"), None),
         PreviewAsk::Make(Need::Png(p)) => PreviewFound::Png(p.clone(), None),
         PreviewAsk::Make(Need::Pixels(p, _)) => PreviewFound::Pixels(p.clone(), None),
     })

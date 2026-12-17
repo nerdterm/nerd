@@ -141,7 +141,8 @@ impl App {
             [s] => ("Remove server", format!("Server {}", printable(&s.label))),
             _ => ("Remove all stopped", format!("These {} stopped servers", list.len())),
         };
-        let body = format!("{what} and {} go for good; {}.", crate::servers::GOES, crate::servers::STAYS);
+        let unsaved = crate::servers::unsaved_said(list.iter().map(|s| s.id.as_str()));
+        let body = format!("{what} and {} go for good; {}.{unsaved}", crate::servers::GOES, crate::servers::STAYS);
         let about = list.iter().map(|s| if s.label == s.id { printable(&s.id) } else { format!("{} ({})", printable(&s.label), s.id) }).collect::<Vec<_>>().join(", ");
         let ask = crate::menu::Confirm::new(title, body).does("remove").danger(true).about(self.on_machine(about));
         self.away(w, Overlay::Confirm(ask, Pending::ServerRemove(list.into_iter().map(|s| s.id).collect())))

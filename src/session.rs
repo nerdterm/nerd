@@ -67,6 +67,44 @@ pub struct SpaceSnapshot {
     pub active_tab: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_new: Option<crate::policy::Isolation>,
+    #[serde(default, skip_serializing_if = "FilesSnapshot::is_empty")]
+    pub files: FilesSnapshot,
+}
+
+/// A space's file block: the tree survives an Update and a restart; its editors cross an Update, and a restart brings none back.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FilesSnapshot {
+    /// None: the tree was closed in this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<TreeSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Snapshot>,
+    #[serde(default)]
+    pub focused: PaneId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<PaneSnapshot>,
+    /// The files each editor was asked to open, by pane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub opened: std::collections::BTreeMap<PaneId, Vec<PathBuf>>,
+    /// The file nerd last sent each editor, by pane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shown: std::collections::BTreeMap<PaneId, PathBuf>,
+}
+
+/// An open tree: the folder it shows and the row the keys are on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TreeSnapshot {
+    pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<PathBuf>,
+}
+
+impl FilesSnapshot {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One pane crossing exec: its master fd stays open, the screen replays from a dump.
@@ -89,6 +127,31 @@ pub struct PaneHandover {
     /// Started through `nerd --pane-exec`: its shell is below the wrapper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrapped: bool,
+    /// An editor pane's connection to the editor socket, kept open across exec, and the id its next request takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<i32>,
+    #[serde(default)]
+    pub channel_next: u32,
+    /// The calls of its agent's hook whose file changes the build that handed it over already read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrote: Vec<String>,
+    /// A block editor's files as the time-of-change check last saw them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub looks: Vec<Look>,
+}
+
+/// A file a block editor holds, as the time-of-change check last saw it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Look {
+    pub file: PathBuf,
+    pub changed: std::time::SystemTime,
+    pub looked: std::time::SystemTime,
+    /// The agent a change seen at that look is to be told of at the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Milliseconds since an agent's hook named the file, while that still leaves its changes to the hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooked_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -116,6 +179,9 @@ pub struct Handover {
     /// The build that wrote it, as `nerd --version` prints it; empty from an older build.
     #[serde(default)]
     pub from: String,
+    /// Unix seconds the first server of this run started: a hook call that ended before is no news to an editor; 0 from an older build.
+    #[serde(default)]
+    pub hooks_since: u64,
 }
 
 pub fn handover_path() -> PathBuf {
@@ -176,6 +242,11 @@ pub fn plugin_socket_path() -> PathBuf {
 /// Agents in panes send and read messages here.
 pub fn msock_path() -> PathBuf {
     socket_path().with_extension("msock")
+}
+
+/// Editors nerd started connect here for their open requests.
+pub fn esock_path() -> PathBuf {
+    socket_path().with_extension("esock")
 }
 
 /// Where the broker for plugins connects back once, after an update from an older broker.
@@ -573,10 +644,12 @@ pub(crate) mod tests {
                 machine: Some("studio".into()),
                 cell_px: 0,
                 switches: false,
+                command_keys: false,
             },
             clients: Vec::new(),
             next_id: 1,
             from: "nerd 0.6.0 (abc1234, 2026-09-30 22:25)".into(),
+            hooks_since: 0,
         };
         let mut v = serde_json::to_value(&h).unwrap();
         for key in ["graphics", "terminal", "opened_by_nerd", "dark", "clients", "bye", "connects", "reattach", "machine"] {
@@ -704,6 +777,7 @@ pub(crate) mod tests {
                     focused: 0,
                     isolation_new: None,
                 }],
+                files: Default::default(),
             }],
             active_space: 0,
         }
@@ -740,7 +814,7 @@ pub(crate) mod tests {
                 active_space: 0,
                 spaces: cwds
                     .iter()
-                    .map(|cwd| SpaceSnapshot { name: None, cwd: cwd.to_path_buf(), tabs: Vec::new(), active_tab: 0, isolation_new: None })
+                    .map(|cwd| SpaceSnapshot { name: None, cwd: cwd.to_path_buf(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() })
                     .collect(),
             };
             let write = |dir: &Path, snap: &WorkspaceSnapshot| {
@@ -985,7 +1059,7 @@ pub(crate) mod tests {
         };
         let layout = Snapshot::Split { dir: Dir::Horizontal, ratio: 0.5, first: Box::new(Snapshot::Pane(1)), second: Box::new(Snapshot::Pane(2)) };
         let tab = TabSnapshot { name: Some("main".into()), layout, panes: vec![pane(1, &["/bin/zsh"], None), pane(2, &["claude"], Some("0b5e7c3a-1d2f-4e6a-9b8c-7d6e5f4a3b2c"))], focused: 2, isolation_new: None };
-        let space = SpaceSnapshot { name: Some("proj".into()), cwd: "/Users/me/proj".into(), tabs: vec![tab], active_tab: 0, isolation_new: None };
+        let space = SpaceSnapshot { name: Some("proj".into()), cwd: "/Users/me/proj".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() };
         WorkspaceSnapshot { version: 2, spaces: vec![space], active_space: 0 }
     }
 
@@ -1002,7 +1076,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new() };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),
@@ -1026,10 +1100,12 @@ pub(crate) mod tests {
                 machine: Some("studio".into()),
                 cell_px: 35,
                 switches: true,
+                command_keys: true,
             },
             clients: vec![record],
             next_id: 3,
             from: String::new(),
+            hooks_since: 0,
         }
     }
 
@@ -1074,6 +1150,7 @@ pub(crate) mod tests {
         assert_eq!(h.caps.cell_px, 35, "the row height survives a handover");
         assert_eq!(h.broker_pid, 4321, "the broker pid survives a handover");
         assert!(h.caps.switches, "a client that switches servers still does after an update");
+        assert!(h.caps.command_keys, "a client that sends Command keys still may after an update");
     }
 
     #[test]

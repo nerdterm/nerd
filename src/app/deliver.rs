@@ -524,7 +524,7 @@ mod tests {
             let mut layout = Layout::new(1);
             layout.split(crate::layout::Dir::Horizontal, 2);
             let tab = Tab { name: None, layout, panes: HashMap::from([(1, planner), (2, reader)]), isolation_new: None };
-            app.spaces.push(Space { name: Some("work".into()), cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: Some("work".into()), cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
             app.next_id = 3;
             f(&mut app, &home, &typed);
             let _ = front.kill();

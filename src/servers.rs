@@ -97,7 +97,7 @@ pub fn clear_untouched(id: &str) {
     }
 }
 
-/// More than one space, tab or pane, a name, isolation, an agent: something was done in the server.
+/// More than one space, tab or pane, a name, isolation, an agent, an editor in a file block: something was done in the server.
 /// A `cd`, a title, a size or closing its only pane is not; they change the snapshot at every prompt.
 pub fn touched(s: &crate::session::WorkspaceSnapshot, agent_seen: bool) -> bool {
     let tabs = || s.spaces.iter().flat_map(|sp| &sp.tabs);
@@ -109,6 +109,7 @@ pub fn touched(s: &crate::session::WorkspaceSnapshot, agent_seen: bool) -> bool 
         || s.spaces.iter().any(|sp| sp.name.is_some() || sp.isolation_new.is_some())
         || tabs().any(|t| t.name.is_some() || t.isolation_new.is_some())
         || panes().any(|p| p.label.is_some() || p.agent_session.is_some() || !p.isolation.is_open())
+        || s.spaces.iter().any(|sp| !sp.files.panes.is_empty())
 }
 
 /// When a session last attached, else when a snapshot with a space in it was saved: an empty one
@@ -202,7 +203,23 @@ pub fn rename(id: &str, name: &str) -> Result<String, String> {
 }
 
 /// What a removal takes, and what it leaves.
-pub const GOES: &str = "its layout, pane text, messages, routes, logs and saved agent session ids";
+pub const GOES: &str = "its layout, pane text, messages, routes, logs, saved agent session ids and unsaved edits kept from nerd's editor";
+
+/// The files with unsaved edits that stopped server `id` kept for its next start.
+pub fn unsaved_files(id: &str) -> usize {
+    let path = instances_dir().join(id).join("unsaved.json");
+    let v: Option<serde_json::Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    v.and_then(|v| v["files"].as_array().map(Vec::len)).unwrap_or(0)
+}
+
+/// What a removal of the servers `ids` says of the unsaved files it takes: nothing when there are none.
+pub fn unsaved_said<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    match ids.into_iter().map(unsaved_files).sum::<usize>() {
+        0 => String::new(),
+        1 => " That includes unsaved edits to 1 file from nerd's editor.".into(),
+        n => format!(" That includes unsaved edits to {n} files from nerd's editor."),
+    }
+}
 pub const STAYS: &str = "config.json, plugins and the agents' own sessions stay";
 
 /// Removes stopped server `id`'s folder; `own` is the caller's own server. Only ever `instances/<id>`, and
@@ -221,6 +238,7 @@ pub fn remove(id: &str, own: Option<&str>) -> Result<String, String> {
     if probe(id, PROBE_LIMIT) != Probe::NotRunning {
         return Err(format!("refused: {n} is running; stop it first with nerd --stop {}", instance_label(id)));
     }
+    let unsaved = unsaved_said([id]);
     let (dir, gone) = (instances_dir().join(id), instances_dir().join(format!(".gone-{id}")));
     let folders: Vec<String> = crate::session::load_from(&dir)
         .map(|s| s.spaces.iter().map(|sp| crate::render::unspoofed(&crate::log::escape(&sp.cwd.display().to_string()))).collect())
@@ -235,7 +253,7 @@ pub fn remove(id: &str, own: Option<&str>) -> Result<String, String> {
     std::fs::remove_dir_all(&gone).map_err(|e| format!("{n}: {} not removed: {e}", gone.display()))?;
     crate::log::info(&format!("server {id} removed"));
     let spaces = if folders.is_empty() { "no spaces".into() } else { folders.join(", ") };
-    Ok(format!("{n} removed ({spaces}): {GOES} went; {STAYS}"))
+    Ok(format!("{n} removed ({spaces}): {GOES} went; {STAYS}.{unsaved}"))
 }
 
 /// Every server, the legacy one only while it runs, and the daemons none of them is. `own` is the
@@ -390,6 +408,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_servers_unsaved_edits_are_counted_before_it_is_removed() {
+        with_temp_state_dir("servers-unsaved", || {
+            let dir = instances_dir().join("3");
+            snapshot(&dir, 1);
+            assert_eq!(unsaved_files("3"), 0);
+            std::fs::write(dir.join("unsaved.json"), r#"{"files": [{"path": "/a"}, {"path": "/b"}]}"#).unwrap();
+            assert_eq!(unsaved_files("3"), 2);
+            assert!(GOES.contains("unsaved edits"), "what a removal takes names them");
+        });
+    }
+
+    #[test]
     fn the_last_attached_server_beats_a_later_start() {
         with_temp_state_dir("servers-last", || {
             let (one, two) = (instances_dir().join("1"), instances_dir().join("2"));
@@ -530,7 +560,7 @@ mod tests {
     #[test]
     fn each_structural_change_is_a_touch() {
         type Change = fn(&mut crate::session::WorkspaceSnapshot);
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 11] = [
             ("a second space", |s| s.spaces.push(s.spaces[0].clone())),
             ("a second tab", |s| {
                 let t = s.spaces[0].tabs[0].clone();
@@ -548,6 +578,11 @@ mod tests {
             ("a pane's isolation", |s| s.spaces[0].tabs[0].panes[0].isolation.files = crate::policy::Files::Folder),
             ("a space's isolation for new panes", |s| s.spaces[0].isolation_new = Some(Default::default())),
             ("a tab's isolation for new panes", |s| s.spaces[0].tabs[0].isolation_new = Some(Default::default())),
+            ("an editor in the file block, which a discard would kill with its unsaved text", |s| {
+                let mut p = s.spaces[0].tabs[0].panes[0].clone();
+                p.id = 2;
+                s.spaces[0].files.panes.push(p);
+            }),
         ];
         for (what, change) in changes {
             let mut s = one_shell();

@@ -35,9 +35,9 @@ pub struct Hits {
     /// Border between sidebar blocks: dragging it resizes the height.
     /// Sidebar's right edge: dragging it resizes the width.
     pub sidebar_divider: Option<Rect>,
-    /// File tree's left edge: dragging it resizes its width.
+    /// The file block's edge facing the panes: dragging it resizes the half beside it, or the content while the tree is folded.
     pub tree_divider: Option<Rect>,
-    /// Preview column's left edge, when it has its own column: dragging it resizes its width.
+    /// The seam between the tree and the preview beside it: dragging it trades their widths.
     pub preview_divider: Option<Rect>,
     pub panes: Vec<PaneHit>,
     pub borders: Vec<Border>,
@@ -108,7 +108,7 @@ pub enum Action {
     /// Dragging a divider: new ratio for the node along the path.
     Drag { path: Vec<bool>, ratio: f32 },
     SidebarWidth(u16),
-    /// The tree's left edge moved here; width is computed by the app, which knows the right edge.
+    /// The block's edge facing the panes moved here; width is computed by the app, which knows the other edge.
     TreeEdge(u16),
     PreviewEdge(u16),
     SelectSpace(usize),

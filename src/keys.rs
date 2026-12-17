@@ -6,6 +6,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub fn encode_key(k: KeyEvent) -> Option<Vec<u8>> {
     use terminput::Encoding;
 
+    // Command keys are nerd's own: the xterm encoder would drop the modifier and type the bare key.
+    if k.modifiers.contains(KeyModifiers::SUPER) {
+        return None;
+    }
     // Option and an arrow as Ghostty sends them by default: a shell reads ESC b / ESC f as a word, and prints `;3D` for CSI 1;3D.
     match (k.code, k.modifiers) {
         (KeyCode::Left, KeyModifiers::ALT) => return Some(b"\x1bb".to_vec()),
@@ -13,6 +17,9 @@ pub fn encode_key(k: KeyEvent) -> Option<Vec<u8>> {
         _ => {}
     }
     let k = control_on_its_key(k);
+    if let Some(b) = control_symbol(k) {
+        return Some(b);
+    }
     let ev: terminput::Event = terminput_crossterm::to_terminput(crossterm::event::Event::Key(k)).ok()?;
     let mut buf = [0u8; 32];
     let n = ev.encode(&mut buf, Encoding::Xterm).ok()?;
@@ -21,6 +28,26 @@ pub fn encode_key(k: KeyEvent) -> Option<Vec<u8>> {
         return None;
     }
     Some(buf[..n].to_vec())
+}
+
+/// Control and a symbol as a terminal sends it without the kitty protocol, under which the key arrives as the
+/// symbol itself (Control + `[` is ESC, as vim expects); the xterm encoder knows only Space and `4`-`7`.
+fn control_symbol(k: KeyEvent) -> Option<Vec<u8>> {
+    let KeyCode::Char(c) = k.code else { return None };
+    if !k.modifiers.contains(KeyModifiers::CONTROL) || !(KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT).contains(k.modifiers) {
+        return None;
+    }
+    let b = match c {
+        ' ' | '@' | '2' => 0x00,
+        '[' | '3' => 0x1b,
+        '\\' | '4' => 0x1c,
+        ']' | '5' => 0x1d,
+        '^' | '6' => 0x1e,
+        '/' | '_' | '-' | '7' => 0x1f,
+        '?' | '8' => 0x7f,
+        _ => return None,
+    };
+    Some(if k.modifiers.contains(KeyModifiers::ALT) { vec![0x1b, b] } else { vec![b] })
 }
 
 /// Control has a code only for an ASCII key: a layout's letter takes the Latin one on its key
@@ -46,6 +73,9 @@ pub fn cursor_keys(mut b: Vec<u8>, app: bool) -> Vec<u8> {
 
 /// Fallback for when the terminput adapter doesn't match the crossterm version.
 pub fn encode_key_fallback(k: KeyEvent) -> Option<Vec<u8>> {
+    if k.modifiers.contains(KeyModifiers::SUPER) {
+        return None;
+    }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
     let mut out = Vec::new();
@@ -128,6 +158,48 @@ mod tests {
         }
         let ctrl_up = encode_key(key(KeyCode::Up, KeyModifiers::CONTROL)).unwrap();
         assert_eq!(cursor_keys(ctrl_up, true), b"\x1b[1;5A");
+    }
+
+    /// What a pane gets for a key: the router's own expression (app/input.rs).
+    fn to_pane(k: KeyEvent) -> Option<Vec<u8>> {
+        encode_key(k).or_else(|| encode_key_fallback(k))
+    }
+
+    /// Each key as crossterm reads it under the kitty protocol's disambiguate flag, as it reads it without the
+    /// protocol, and the bytes a pane gets for both.
+    #[test]
+    fn under_the_kitty_protocol_a_pane_gets_todays_bytes() {
+        let (c, none, shift, alt) = (KeyModifiers::CONTROL, KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::ALT);
+        for (name, kitty, legacy, bytes) in [
+            ("Control + [", key(KeyCode::Char('['), c), key(KeyCode::Esc, none), b"\x1b".as_slice()),
+            ("Control + \\", key(KeyCode::Char('\\'), c), key(KeyCode::Char('4'), c), b"\x1c"),
+            ("Control + ]", key(KeyCode::Char(']'), c), key(KeyCode::Char('5'), c), b"\x1d"),
+            ("Control + /", key(KeyCode::Char('/'), c), key(KeyCode::Char('7'), c), b"\x1f"),
+            ("Control + Space", key(KeyCode::Char(' '), c), key(KeyCode::Char(' '), c), b"\x00"),
+            ("Enter", key(KeyCode::Enter, none), key(KeyCode::Enter, none), b"\r"),
+            ("Backspace", key(KeyCode::Backspace, none), key(KeyCode::Backspace, none), b"\x7f"),
+            ("Escape", key(KeyCode::Esc, none), key(KeyCode::Esc, none), b"\x1b"),
+            ("Shift + Tab", key(KeyCode::BackTab, shift), key(KeyCode::BackTab, shift), b"\x1b[Z"),
+            ("Option + Left", key(KeyCode::Left, alt), key(KeyCode::Left, alt), b"\x1bb"),
+            ("Option + Right", key(KeyCode::Right, alt), key(KeyCode::Right, alt), b"\x1bf"),
+            ("Control + C", key(KeyCode::Char('c'), c), key(KeyCode::Char('c'), c), b"\x03"),
+            ("Control + Shift + Z", key(KeyCode::Char('z'), c | shift), key(KeyCode::Char('z'), c), b"\x1a"),
+            ("Control + х, the [ key on a Russian layout", key(KeyCode::Char('х'), c), key(KeyCode::Esc, none), b"\x1b"),
+        ] {
+            assert_eq!(to_pane(legacy).as_deref(), Some(bytes), "{name} without the protocol");
+            assert_eq!(to_pane(kitty).as_deref(), Some(bytes), "{name} under the protocol");
+        }
+    }
+
+    #[test]
+    fn no_command_key_reaches_a_pane() {
+        let codes = [KeyCode::Char('k'), KeyCode::Char('s'), KeyCode::Char('['), KeyCode::Char('ы'), KeyCode::Left, KeyCode::Up, KeyCode::Enter, KeyCode::Backspace, KeyCode::Esc, KeyCode::Tab, KeyCode::F(5)];
+        for code in codes {
+            for extra in [KeyModifiers::NONE, KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::CONTROL | KeyModifiers::SHIFT] {
+                let k = key(code, KeyModifiers::SUPER | extra);
+                assert_eq!((encode_key(k), encode_key_fallback(k)), (None, None), "{code:?} with Command and {extra:?}");
+            }
+        }
     }
 
     #[test]

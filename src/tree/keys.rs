@@ -48,7 +48,7 @@ pub const COMMAND: &[Key] = &[
     Key { code: Enter, alt: false, label: "enter", word: "open", what: "open a directory, or the file in the editor", group: Group::Go,
           act: |t, _, _| if t.on_up() { t.go_up(); Outcome::None } else if t.on_more() { t.show_all(t.selected); Outcome::None } else { match t.sel() {
               Some(r) if r.is_dir => { t.toggle(t.selected); Outcome::None }
-              Some(r) => Outcome::OpenInEditor(r.path, r.line),
+              Some(r) => Outcome::Open(r.path, r.line),
               None => Outcome::None,
           } } },
     Key { code: Right, alt: false, label: "→", word: "expand", what: "expand a directory", group: Group::Go,
@@ -119,10 +119,10 @@ pub const PREVIEW: &[Key] = &[
     Key { code: Char('w'), alt: false, label: "w", word: "wrap", what: "wrap long lines, again to scroll them sideways", group: Group::Do,
           act: |_, _, _| Outcome::Wrap },
     Key { code: Tab, alt: false, label: "Tab", word: "tree", what: "back to the tree", group: Group::Go,
-          act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
+          act: |t, _, _| { t.show_rows(); Outcome::None } },
     Key { code: BackTab, alt: false, label: "", word: "tree", what: "back to the tree", group: Group::Go,
-          act: |t, _, _| { t.focus = Focus::Tree; Outcome::None } },
-    Key { code: Esc, alt: false, label: "esc", word: "shell", what: "hand the keys back to the pane", group: Group::Go,
+          act: |t, _, _| { t.show_rows(); Outcome::None } },
+    Key { code: Esc, alt: false, label: "esc", word: "shell", what: "hand the keys back to the pane, or to the editor under the preview", group: Group::Go,
           act: |_, _, _| Outcome::Close },
     Key { code: Char('z'), alt: false, label: "z", word: "full screen", what: "the whole screen, again to leave", group: Group::Do,
           act: |_, _, _| Outcome::Zoom },
@@ -153,8 +153,10 @@ impl Tree {
         }
     }
 
+    /// The keys go to the rows; a file set aside ends with that, since keys there act on the selection.
     pub fn show_rows(&mut self) {
         self.focus = Focus::Tree;
+        self.aside = None;
     }
 }
 
@@ -171,7 +173,7 @@ impl Tree {
         let at = (x, y).into();
         if let Some(&(_, k)) = v.hits.iter().find(|(r, _)| r.contains(at)) {
             self.selected = k;
-            self.focus = Focus::Tree;
+            self.show_rows();
         }
     }
 
@@ -292,8 +294,11 @@ impl Tree {
                 if v.btn_close.contains(at) {
                     return Outcome::Hide;
                 }
+                if v.btn_fold.contains(at) {
+                    return Outcome::Unfold;
+                }
                 if let Some(&(_, k)) = v.hits.iter().find(|(r, _)| r.contains(at)) {
-                    self.focus = Focus::Tree;
+                    self.show_rows();
                     self.selected = k;
                     // Double click on a file opens it; a directory toggles on every click.
                     let again = self
@@ -304,7 +309,7 @@ impl Tree {
                         Some(r) if r.up => self.go_up(),
                         Some(r) if r.more > 0 => self.show_all(k),
                         Some(r) if r.is_dir => self.toggle(k),
-                        Some(r) if again => return Outcome::OpenInEditor(r.path.clone(), r.line),
+                        Some(r) if again => return Outcome::Open(r.path.clone(), r.line),
                         _ => {}
                     }
                 } else if on_preview {

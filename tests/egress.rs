@@ -37,7 +37,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     // link: a link or a file you open.
     ("src/links.rs", "open_command", "spawn", "\"/usr/bin/open\"", "link", "opens a link or a file in its app"),
     // clipboard: you copy.
-    ("src/select.rs", "copy", "spawn", "\"pbcopy\"", "clipboard", "puts the copied text on the macOS clipboard"),
+    ("src/select.rs", "pbcopy", "spawn", "\"/usr/bin/pbcopy\"", "clipboard", "puts the copied text on the macOS clipboard"),
     // pane: programs in panes are yours; these are the doors nerd opens into them.
     ("src/app/lifecycle.rs", "spawn_pane", "pty-spawn", "& argv", "pane", "the pane a pane-open below names"),
     ("src/isolation.rs", "pane_exec_main", "spawn", "program", "pane", "becomes the pane's program once its profile is applied"),
@@ -51,6 +51,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/app/lifecycle.rs", "restore", "pty-spawn", "", "pane", "a restored pane's shell"),
     ("src/app/lifecycle.rs", "restore", "pty-write", "line", "pane", "an agent's resume line you confirmed once"),
     ("src/app/model.rs", "reshell_pane", "pty-spawn", "", "pane", "the shell back after a command leaves"),
+    ("src/app/model.rs", "drop_pane", "pty-spawn", "& shell_argv ()", "pane", "a shell in place of a space's last pane while its file block holds editors"),
     ("src/app/model.rs", "restart_pane", "pty-spawn", "", "pane", "the shell again when you restart a pane's program"),
     ("src/app/model.rs", "restart_pane", "pty-write", "line", "pane", "an agent's resume line you confirmed once, typed after that restart"),
     ("src/app/input.rs", "key", "pty-write", "", "pane", "your keys"),
@@ -58,10 +59,12 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/app/input.rs", "mouse", "pty-write", "", "pane", "your mouse, to a program that asked for it"),
     ("src/app/input.rs", "paste_into", "pty-write", "", "pane", "what you paste, and a message nerd types into an agent's pane at its idle prompt, its frame first"),
     ("src/app/deliver.rs", "submit_typed", "pty-write", "", "pane", "the carriage return 150 ms after a typed message"),
+    ("src/app/editor.rs", "block_editor", "pane-open", "argv", "pane", "an editor pane in the file block for a text file you open in the file tree, or whose path you Ctrl+click in a pane, told to connect to nerd's editor socket"),
     ("src/hook.rs", "relay_cmd", "spawn", "\"/bin/sh\"", "pane", "the hook's answer for an isolated pane: a waiting message or nerd's note, handed to the agent"),
     // local: these never leave the Mac.
     ("src/app/remote.rs", "open_outside_tmux", "pty-spawn", "", "local", "opens a terminal window for a nerd on this Mac"),
     ("src/app/commands.rs", "perform", "spawn", "\"/usr/bin/open\" -R", "local", "Show in Finder"),
+    ("src/select.rs", "pbpaste", "spawn", "\"/usr/bin/pbpaste\"", "local", "reads the macOS clipboard on Control + V in nerd's own editor"),
     ("src/broker.rs", "start", "spawn", "exe --broker", "local", "nerd's own broker"),
     ("src/broker.rs", "exec", "spawn", "first", "local", "runs what a broker-exec above names, nothing else"),
     ("src/broker.rs", "", "import", "nix :: sys :: socket :: { recvmsg , sendmsg", "local", "passes a pane's terminal over the broker's unix socket"),
@@ -445,6 +448,22 @@ fn the_pane_paragraph_names_the_note_at_a_sessions_start() {
     let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/privacy-and-security.md")).unwrap();
     let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
     assert!(row.contains("at a session's start"), "nerd's note to an agent goes to its provider: {row}");
+}
+
+/// Unix sockets are not scanned: the editor socket, nerd's one way into an editor it started, is stated in the pane paragraph.
+#[test]
+fn the_pane_paragraph_names_the_editor_socket_and_no_typing_into_editors() {
+    let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/privacy-and-security.md")).unwrap();
+    let row = doc.lines().find(|l| l.contains("<!-- egress:pane -->")).expect("the egress:pane paragraph");
+    assert!(row.contains("editor socket") && row.contains("requests to open a file"), "the editor's channel is a door into a pane: {row}");
+    assert!(row.contains("types nothing into it") && !row.contains("`:tabedit`"), "nerd no longer types into editors: {row}");
+    assert!(row.contains("A text file you open in the file tree") && row.contains("Selecting a file in the tree only shows it in nerd's preview: it never starts an editor and never reaches one."), "only an open reaches an editor, never a selection: {row}");
+    assert!(row.contains("which of those files (by path, at most 256) have unsaved changes"), "the question about unsaved changes is a request into the editor too: {row}");
+    assert!(row.contains("a text file's path you Ctrl+click in a pane") && row.contains("each Ctrl+click on a text file's path"), "Ctrl+click on a path opens an editor and sends it the file: {row}");
+    let link = doc.lines().find(|l| l.contains("<!-- egress:link -->")).expect("the egress:link row");
+    assert!(link.contains("A text file's path you Ctrl+click in a pane is not this row"), "such a click no longer opens the file in its app: {link}");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/session.rs")).unwrap();
+    assert!(src.contains("with_extension(\"esock\")"), "the editor socket the paragraph names");
 }
 
 /// The scan's own coverage: each shape a door was once hidden in must still be reported.

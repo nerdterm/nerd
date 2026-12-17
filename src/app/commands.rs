@@ -3,7 +3,7 @@ use super::*;
 impl App {
     /// A subagent's run opens in its agent's pane, which takes the focus, as a click on its row gives it.
     pub(super) fn open_run(&mut self, pane: PaneId, id: String) {
-        if let Some((si, ti)) = self.locate(pane) {
+        if let Some((si, ti)) = self.locate(pane).and_then(Place::tab) {
             self.go_to(si, ti, pane);
             self.run = Some(crate::run::Run::new(pane, id));
             self.view.run = Default::default();
@@ -45,7 +45,7 @@ impl App {
     /// The next view the preview's plugin offers of this file; remembered for that plugin, so the next file opens in it.
     pub(super) fn next_view(&mut self) {
         if self.preview_views().is_none() && self.svg_view().is_some() {
-            if let Some(t) = self.tree.as_mut() {
+            if let Some(t) = self.tree_mut() {
                 t.toggle_svg_source();
             }
             return;
@@ -57,7 +57,7 @@ impl App {
             return;
         };
         self.preview_modes.insert(by, next);
-        if let Some(w) = self.preview_asked.as_ref().map(|a| a.w.clone()) {
+        if let Some(w) = self.files().and_then(|f| f.asked.as_ref()).map(|a| a.w.clone()) {
             self.ask_view(w);
         }
     }
@@ -67,11 +67,11 @@ impl App {
         if let Some((by, modes, _)) = self.preview_views() {
             let Some((id, _)) = modes.get(i) else { return };
             self.preview_modes.insert(by, id.clone());
-            if let Some(w) = self.preview_asked.as_ref().map(|a| a.w.clone()) {
+            if let Some(w) = self.files().and_then(|f| f.asked.as_ref()).map(|a| a.w.clone()) {
                 self.ask_view(w);
             }
         } else if self.svg_view().is_some_and(|source| source != (i == 1))
-            && let Some(t) = self.tree.as_mut()
+            && let Some(t) = self.tree_mut()
         {
             t.toggle_svg_source();
         }
@@ -94,7 +94,7 @@ impl App {
     /// An SVG's picture in the preview, or its source asked for: whether it is the source. Not its diff.
     pub(super) fn svg_view(&self) -> Option<bool> {
         use crate::preview::{ImageFormat, Kind};
-        let t = self.tree.as_ref()?;
+        let t = self.tree()?;
         let p = t.shown_preview()?;
         match &p.kind {
             Kind::Image { format: ImageFormat::Svg, .. } => Some(false),
@@ -105,8 +105,8 @@ impl App {
 
     /// The plugin showing the preview, the views it offers (two or more) and the one shown.
     pub(super) fn preview_views(&self) -> Option<Views> {
-        let asked = self.preview_asked.as_ref().filter(|a| a.by.0 && a.shown)?;
-        match &self.tree.as_ref()?.shown_preview()?.kind {
+        let asked = self.files().and_then(|f| f.asked.as_ref()).filter(|a| a.by.0 && a.shown)?;
+        match &self.tree()?.shown_preview()?.kind {
             crate::preview::Kind::Styled { modes, mode, .. } if modes.len() > 1 => Some((asked.by.1.clone(), modes.clone(), mode.clone())),
             _ => None,
         }
@@ -224,15 +224,12 @@ impl App {
             Pending::Rename(..) => "Rename pane",
             Pending::Topology(..) => "Set up a topology",
             Pending::Preset(..) => "Terminal preset",
+            Pending::Unsaved(_) => "Unsaved files",
         };
         // The name of the thing goes on its own line, so the sentence carries the consequence
         // and nothing else. A body that is only a count answers a question nobody asked.
         let about = match &what {
-            Pending::ClosePane => self
-                .tab()
-                .and_then(|t| t.panes.get(&t.layout.focused()))
-                .map(Pane::label)
-                .unwrap_or_default(),
+            Pending::ClosePane => self.key_pane().and_then(|id| self.pane(id)).map(Pane::label).unwrap_or_default(),
             Pending::CloseTab(i) => {
                 self.space().and_then(|sp| sp.tabs.get(*i)).map(|t| t.label(*i)).unwrap_or_default()
             }
@@ -245,7 +242,10 @@ impl App {
         };
         let body = match &what {
             Pending::DeletePath(p) => {
-                if p.is_dir() { "The whole folder, with everything in it.".into() } else { "The file is gone for good.".into() }
+                let what = if p.is_dir() { "The whole folder, with everything in it." } else { "The file is gone for good." };
+                let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+                let unsaved = self.edits.values().any(|b| b.dirty() && b.path.starts_with(&real));
+                if unsaved { format!("{what} It has unsaved changes in nerd.") } else { what.into() }
             }
             Pending::RemoveWorktree(_) => {
                 format!("The folder is removed, the branch stays. {} will close.", plural_panes(panes))
@@ -277,17 +277,23 @@ impl App {
     }
 
     fn panes_affected(&self, what: &Pending) -> usize {
-        let of_space = |sp: &Space| sp.tabs.iter().map(|t| t.panes.len()).sum::<usize>();
+        // The block's editors close with their space: its last tab takes them too.
+        let of_space = |sp: &Space| sp.all_panes().count();
         match what {
-            Pending::ClosePane => 1,
-            Pending::CloseTab(i) => self.space().and_then(|sp| sp.tabs.get(*i)).map(|t| t.panes.len()).unwrap_or(0),
+            // A block editor goes alone; the space's last pane takes the block's editors with it.
+            Pending::ClosePane if self.key_pane().is_some_and(|id| self.in_block(id)) => 1,
+            Pending::ClosePane => 1 + self.space().filter(|sp| sp.tabs.len() == 1 && sp.tab().is_some_and(|t| t.panes.len() == 1)).map_or(0, |sp| sp.files.editors.panes.len()),
+            Pending::CloseTab(i) => self
+                .space()
+                .and_then(|sp| Some(sp.tabs.get(*i)?.panes.len() + if sp.tabs.len() == 1 { sp.files.editors.panes.len() } else { 0 }))
+                .unwrap_or(0),
             Pending::CloseSpace(i) | Pending::RemoveWorktree(i) => self.spaces.get(*i).map(of_space).unwrap_or(0),
             Pending::DeletePath(_) => 0,
             // Detach never reaches here: its dialog is built on its own.
             Pending::Detach | Pending::DisconnectAll | Pending::Update | Pending::LeaveTmux | Pending::CopyResumeCommand => 0,
             Pending::OpenRemote(_) | Pending::OpenServer(..) | Pending::CopyCommand(_) | Pending::Dismiss | Pending::ShowInFinder(_) | Pending::InstallHook(_) | Pending::ConfirmResume(_) | Pending::RemoveHook | Pending::StopServer | Pending::PluginReady(..) | Pending::RemovePlugin(_) | Pending::Rename(..) | Pending::Topology(..) | Pending::Preset(..) => 0,
             Pending::ServerStop(_) | Pending::ServerUpdate(_) | Pending::ServerRemove(_) | Pending::StrayStop(..) => 0,
-            Pending::ReleaseInstall(_) | Pending::ReleaseDaily => 0,
+            Pending::ReleaseInstall(_) | Pending::ReleaseDaily | Pending::Unsaved(_) => 0,
             Pending::CloseGroup(key) => self
                 .spaces
                 .iter()
@@ -342,7 +348,10 @@ impl App {
     /// The way back names the server's own Mac: a window from another one would otherwise read it as its own.
     pub(super) fn stop_overlay(&mut self) -> Overlay {
         self.dirty = true;
-        let panes: usize = self.spaces.iter().flat_map(|s| &s.tabs).map(|t| t.panes.len()).sum();
+        if self.unsaved_count() > 0 {
+            return self.unsaved_overlay(Some(Pending::StopServer), &[]);
+        }
+        let panes = self.all_panes().count();
         let id = crate::session::instance_name();
         let back = if id.is_empty() { "nerd".to_string() } else { format!("nerd --resume {}", crate::session::instance_label(&id)) };
         let host = nix::unistd::gethostname().ok().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
@@ -359,6 +368,9 @@ impl App {
     /// Update item / option+U: confirms first if a new build is installed, otherwise says there's nothing to update.
     pub(super) fn update_overlay(&mut self) -> Overlay {
         self.dirty = true;
+        if self.update_available && self.unsaved_count() > 0 {
+            return self.unsaved_overlay(Some(Pending::Update), &[]);
+        }
         if self.update_available {
             let mut rows = vec![vec!["Running".to_string(), crate::version_line()], vec!["Available".to_string(), self.update_info.clone()]];
             if !self.update_changes.is_empty() {
@@ -583,6 +595,9 @@ impl App {
             self.cfg.tmux = crate::config::TmuxOffer::Stay;
             self.config_changed();
         }
+        if let Pending::Unsaved(next) = what {
+            self.discard_all(next);
+        }
     }
 
     pub(super) fn perform(&mut self, what: Pending) {
@@ -624,6 +639,7 @@ impl App {
                 }
             }
             Pending::Update => self.upgrade = true,
+            Pending::Unsaved(next) => self.save_all(next),
             Pending::ReleaseInstall(tag) => self.install_release(tag),
             Pending::ReleaseDaily => {
                 if self.set_release_check(true) {
@@ -710,9 +726,16 @@ impl App {
                 self.close_space(i);
             }
             Pending::DeletePath(path) => {
-                let Some(tree) = self.tree.as_mut() else { return };
+                let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let Some(tree) = self.tree_mut() else { return };
                 match tree.delete(&path) {
                     Ok(()) => {
+                        let n = self.edits.len();
+                        self.edits.retain(|k, _| !k.starts_with(&real));
+                        if self.edits.len() < n {
+                            crate::log::info("a file deleted in the tree took its buffer in nerd's editor with it");
+                        }
+                        let Some(tree) = self.tree_mut() else { return };
                         tree.reload();
                         self.refresh_tree_marks();
                     }
@@ -758,26 +781,51 @@ impl App {
 
     /// Tree: hidden -> open and take focus; open without focus -> take focus; open with focus -> close.
     pub fn toggle_tree(&mut self) {
-        match (&self.tree, self.focus == Focus::Tree) {
-            (None, _) => {
-                let cwd = self.space().map(|s| s.cwd.clone()).unwrap_or_default();
-                self.tree = Some(crate::tree::Tree::new(cwd, self.cfg.tree_hidden));
+        match (self.tree().is_some(), self.focus == Focus::Tree) {
+            (false, _) => {
+                let hidden = self.cfg.tree_hidden;
+                let Some(sp) = self.space_mut() else { return };
+                sp.files.tree = Some(crate::tree::Tree::new(sp.cwd.clone(), hidden));
                 self.focus = Focus::Tree;
                 self.refresh_tree_marks();
             }
-            (Some(_), false) => self.focus = Focus::Tree,
-            (Some(_), true) => self.close_tree(),
+            (true, false) => self.focus = Focus::Tree,
+            (true, true) => self.close_tree(),
         }
         self.dirty = true;
     }
 
+    /// Folds the tree to its strip, so the content takes the block, or unfolds it; the keys leave rows that go out of
+    /// sight for what stays. A window too narrow for the whole block keeps it folded, and says so.
+    pub(super) fn fold_tree(&mut self, on: bool) {
+        let Some(f) = self.files_mut() else { return };
+        f.folded = on;
+        if on && self.focus == Focus::Tree {
+            if self.block_shows_editor() {
+                self.focus = Focus::Content;
+            } else if let Some(t) = self.tree_mut() {
+                t.show_preview();
+            }
+        }
+        if !on && crate::ui::areas(self, self.screen).shape.folded {
+            self.toast = Some("the window is too narrow for the file tree".into());
+        }
+        self.dirty = true;
+    }
+
+    /// Closes the active space's tree; other spaces keep theirs.
     pub fn close_tree(&mut self) {
-        self.tree_zoom = false;
-        self.tree = None;
+        if let Some(f) = self.files_mut() {
+            f.zoom = false;
+            f.tree = None;
+            f.edit = None;
+            f.goto = None;
+        }
         self.focus = Focus::Panes;
         self.view.tree_rect = None;
         self.view.tree_frame = None;
         self.view.preview_rect = None;
+        self.view.content_rect = None;
         self.view.tree = Default::default();
         // The image, if any, lives in the terminal on its own; we clear it.
         if self.graphics && !self.caps.mux {
@@ -796,23 +844,18 @@ impl App {
         use crate::tree::Outcome;
         match o {
             Outcome::None => {}
+            Outcome::Close if self.tree().is_some_and(crate::tree::Tree::in_preview) && self.preview_covers_editor() => self.back_to_editor(),
             Outcome::Close => self.focus = Focus::Panes,
-            Outcome::Zoom => self.tree_zoom = !self.tree_zoom && self.cfg.preview,
+            Outcome::Zoom => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
             Outcome::Wrap => self.toggle_wrap(),
             Outcome::View => self.next_view(),
             Outcome::ViewAt(i) => self.pick_view(i),
             Outcome::Hide => self.close_tree(),
-                // Editor opens in the active pane, since the human pressed `e` themselves.
-            Outcome::OpenInEditor(p, line) => {
-                self.plugins.emit(crate::plugins::Event::FileChosen { path: p.clone() });
-                let editor = std::env::var("EDITOR").ok().filter(|e| !e.is_empty()).unwrap_or_else(|| "vi".to_string());
-                let at = line.map(|l| format!("+{l} ")).unwrap_or_default();
-                match shell_word(&p.to_string_lossy()) {
-                    Some(w) => self.pane_type(&format!("{editor} {at}{w}\n")),
-                    None => self.notice = Some(CONTROL_NAME.into()),
-                }
-                self.focus = Focus::Panes;
-            }
+            Outcome::Unfold => self.fold_tree(false),
+            // An SVG is text to edit here, though a selection or Enter shows its picture.
+            Outcome::OpenInEditor(p, line) if crate::preview::is_svg(&p) && p.is_file() => self.open_in_editor(p, line, false),
+            Outcome::OpenInEditor(p, line) => self.open_chosen(p, line),
+            Outcome::Open(p, line) => self.open_chosen(p, line),
             Outcome::InsertPath(p) => {
                 match shell_word(&p.to_string_lossy()) {
                     Some(w) => self.pane_type(&w),
@@ -950,7 +993,7 @@ impl App {
 
     /// After creating or renaming: reread and land on the result.
     fn tree_after_change(&mut self, p: &std::path::Path) {
-        if let Some(tree) = self.tree.as_mut() {
+        if let Some(tree) = self.tree_mut() {
             tree.reload();
             tree.select_path(p);
         }
@@ -1014,13 +1057,13 @@ impl App {
     }
 
     fn close_pane(&mut self) {
-        let Some(id) = self.tab().map(|t| t.layout.focused()) else { return };
+        let Some(id) = self.key_pane() else { return };
         crate::log::info(&format!("pane {id} closed by the user"));
         self.drop_pane(id, None);
     }
 
     fn space_panes(&self, i: usize) -> Option<usize> {
-        self.spaces.get(i).map(|sp| sp.tabs.iter().map(|t| t.panes.len()).sum())
+        self.spaces.get(i).map(|sp| sp.all_panes().count())
     }
 
     /// A space of one pane: the sidebar folds that pane into the space's row, which then names it.
@@ -1088,10 +1131,14 @@ impl App {
     pub fn pane_menu(&self, id: PaneId, at: (u16, u16)) -> Overlay {
         use crate::menu::{Item, Menu};
         // The pane's own tab, not the active one: a sidebar row can name a pane in another space/tab.
-        let layout = self.locate(id).map(|(si, ti)| &self.spaces[si].tabs[ti].layout);
+        let layout = self.locate(id).and_then(|at| match at {
+            Place::Tab(si, ti) => Some(&self.spaces[si].tabs[ti].layout),
+            Place::Files(si) => self.spaces[si].files.editors.layout.as_ref(),
+        });
         let split = layout.is_some_and(|l| l.pane_count() > 1);
         let zoomed = layout.is_some_and(|l| l.is_zoomed());
         let pane = self.pane(id);
+        let tab_pane = !self.in_block(id);
         let mut view = vec![
             Item::new(if zoomed { "Leave full screen" } else { "Full screen" }, Action::Zoom).key(global_label(KeyActionName::Act(KeyAction::Zoom))).enabled(split),
             Item::new("Search in pane", Action::Search).key(global_label(KeyActionName::Surface(3))),
@@ -1100,14 +1147,15 @@ impl App {
             view.push(Item::new("Subagents…", Action::Subagents).enabled(!p.activity.subs.is_empty()));
         }
         view.push(Item::new("Review changes…", Action::ReviewChanges).enabled(pane.is_some_and(|p| p.agent.is_some() && crate::git::work_root(&p.cwd).is_some())));
-        let mut mail = vec![
+        // A block editor is never a message recipient, and plugins hear of tab panes only.
+        let mut mail = if !tab_pane { Vec::new() } else { vec![
             Item::new("Send message…", Action::SendMessage).enabled(self.address(id).is_some()),
             Item::new("Show inbox…", Action::ShowInbox),
             Item::new("Who can write here…", Action::WhoCanWrite),
             Item::new("Where it can write…", Action::WhereCanWrite),
-        ];
+        ] };
         // Settings' Agent hooks row is where the owner acts on it.
-        if pane.and_then(|p| p.agent.as_deref()).is_some_and(|a| crate::agents::get(a).is_some_and(|m| m.agent.mail.is_some()) && !crate::hook::hook_current(a)) {
+        if tab_pane && pane.and_then(|p| p.agent.as_deref()).is_some_and(|a| crate::agents::get(a).is_some_and(|m| m.agent.mail.is_some()) && !crate::hook::hook_current(a)) {
             mail.push(Item::new("Install the hook for exact delivery", Action::Settings).enabled(false));
         }
         let items = grouped(vec![
@@ -1117,8 +1165,9 @@ impl App {
             ],
             view,
             mail,
-            vec![Item::new("Isolation…", Action::Isolation)],
-            plugin_group(crate::agents::Place::Pane, self.builtins),
+            // A block editor keeps the isolation it started with: a window that only changed the label would lie.
+            if tab_pane { vec![Item::new("Isolation…", Action::Isolation)] } else { Vec::new() },
+            if tab_pane { plugin_group(crate::agents::Place::Pane, self.builtins) } else { Vec::new() },
             vec![
                 Item::new("Rename pane…", Action::RenamePane),
                 Item::new("Close pane…", Action::ClosePane).key(global_label(KeyActionName::Act(KeyAction::ClosePane))),
@@ -1146,7 +1195,7 @@ impl App {
                 Item::new("Search…", Action::SearchAll).key(global_label(KeyActionName::Surface(7))),
             ],
             vec![
-                Item::new(if self.tree.is_some() { "Hide file tree" } else { "Show file tree" }, Action::ToggleTree).key(global_label(KeyActionName::Surface(4))),
+                Item::new(if self.tree().is_some() { "Hide file tree" } else { "Show file tree" }, Action::ToggleTree).key(global_label(KeyActionName::Surface(4))),
                 Item::new(if self.sidebar { "Collapse sidebar" } else { "Expand sidebar" }, Action::ToggleSidebar).key(global_label(KeyActionName::Act(KeyAction::Sidebar))),
             ],
             vec![
@@ -1163,6 +1212,11 @@ impl App {
                 Item::new("Export logs…", Action::Report),
             ],
             plugin_group(crate::agents::Place::Global, self.builtins),
+            // The one way to a file nerd's editor holds unsaved that no tree shows.
+            match self.unsaved_count() {
+                0 => Vec::new(),
+                n => vec![Item::new(format!("Unsaved files ({n})…"), Action::UnsavedFiles)],
+            },
             vec![
                 Item::new("Detach…", Action::Detach).key(global_label(KeyActionName::Act(KeyAction::Detach))),
                 Item::new("Disconnect everyone…", Action::DisconnectAll),
@@ -1266,8 +1320,11 @@ impl App {
         use crate::menu::{Item, Menu};
         use crossterm::event::KeyCode::{Backspace, Char};
         use crate::tree::key_label as k;
-        let t = self.tree.as_ref();
+        let t = self.tree();
         let changes = t.is_some_and(|t| t.view() == crate::tree::View::Changes);
+        // The file Ctrl+click set aside in the preview is no row: its items name no keys, which act on the selection.
+        let aside = !is_dir && t.and_then(crate::tree::Tree::aside) == Some(path.as_path());
+        let fk = |code, alt| if aside { "" } else { k(code, alt) };
         let what = if is_dir {
             vec![
                 Item::new("Go to this folder in the pane", Action::TreeCd).key(k(Char('d'), true)),
@@ -1278,33 +1335,58 @@ impl App {
                 Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
             ]
         } else {
-            vec![
-                Item::new("Open in editor", Action::TreeEdit).key(k(Char('e'), true)),
-                Item::new("Open in its app", Action::TreeOpen).key(k(Char('j'), true)),
-                Item::new("Insert path into pane", Action::TreeInsert).key(k(Char('i'), true)),
-                Item::new("Copy path", Action::TreeCopy).key(k(Char('y'), true)),
-            ]
+            // Greyed while the block's editor cannot take it: opening would do nothing.
+            let refused = aside && self.block_target(&path).is_some_and(|id| self.unreachable(id).is_some());
+            let mut what = vec![Item::new("Open in editor", Action::TreeEdit).key(fk(Char('e'), true)).enabled(!refused)];
+            if self.files().is_some_and(|f| f.editors.layout.is_some()) && !self.nerd_editor() {
+                what.push(Item::new("Open in new editor pane", Action::TreeEditNew));
+            }
+            what.extend([
+                Item::new("Open in its app", Action::TreeOpen).key(fk(Char('j'), true)),
+                Item::new("Insert path into pane", Action::TreeInsert).key(fk(Char('i'), true)),
+                Item::new("Copy path", Action::TreeCopy).key(fk(Char('y'), true)),
+            ]);
+            what
         };
         let mut view = vec![Item::new(if changes { "Show files" } else { "Show changes" }, Action::TreeView)];
         view.push(Item::new(if t.is_some_and(|t| t.hidden()) { "Hide hidden files" } else { "Show hidden files" }, Action::TreeHidden).key(k(Char('h'), true)));
         view.push(Item::new("Filter names…", Action::TreeFilter));
         view.push(Item::new("Search contents…", Action::TreeGrep).key(k(Char('g'), true)));
         view.push(Item::new(if t.is_some_and(|t| t.changes_flat()) { "Changes as a tree" } else { "Changes as a list" }, Action::TreeShape).enabled(changes));
+        let folded = crate::ui::areas(self, self.screen).shape.folded;
         let moves = vec![Item::new("Root one level up", Action::TreeUp).key(k(Backspace, false)), Item::new("Reload", Action::TreeReload).key(k(Char('r'), true))];
+        let back = if self.preview_covers_editor() {
+            let item = Item::new("Back to editor", Action::TreeBackToEditor);
+            // Escape goes back only while the keys are in the preview.
+            vec![if t.is_some_and(crate::tree::Tree::in_preview) { item.key(k(KeyCode::Esc, false)) } else { item }]
+        } else {
+            Vec::new()
+        };
+        // The file nerd's editor shows, whichever row the menu was opened on.
+        let shown = self.edit_shown().and_then(|k| self.edits.get(&k)).map(|b| b.dirty() && b.saving.is_none());
+        let save = shown.map_or_else(Vec::new, |on| vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(on), Item::new("Discard changes", Action::EditDiscard).enabled(on)]);
         let items = grouped(vec![
+            back,
+            save,
             what,
             view,
             moves,
             vec![
-                Item::new(if self.tree_zoom { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
+                Item::new(if self.tree_zoom() { "Leave full screen" } else { "Full screen" }, Action::TreeZoom).key(k(Char('z'), false)).enabled(self.cfg.preview),
+                Item::new(if folded { "Unfold file tree" } else { "Fold file tree" }, Action::TreeFold).enabled(folded || self.preview_shown() || self.block_holds_editor()),
                 Item::new(self.next_view_label(), Action::NextView).key(k(Char('v'), false)).enabled(self.preview_views().is_some() || self.svg_view().is_some()),
                 Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap).key(k(Char('w'), false)).enabled(self.cfg.preview),
             ],
-            plugin_group(if is_dir { crate::agents::Place::Folder } else { crate::agents::Place::File }, self.builtins),
-            vec![
-                Item::new("Rename…", Action::TreeRename).key(k(Char('l'), true)),
-                Item::new("Delete…", Action::TreeDelete).key(k(Char('x'), true)),
-            ],
+            // A plugin's file items and Rename and Delete are for the tree's rows, so a set-aside file has none.
+            if aside { Vec::new() } else { plugin_group(if is_dir { crate::agents::Place::Folder } else { crate::agents::Place::File }, self.builtins) },
+            if aside {
+                Vec::new()
+            } else {
+                vec![
+                    Item::new("Rename…", Action::TreeRename).key(k(Char('l'), true)),
+                    Item::new("Delete…", Action::TreeDelete).key(k(Char('x'), true)),
+                ]
+            },
             vec![Item::new("Close file tree", Action::TreeClose).key(global_label(KeyActionName::Surface(4)))],
         ]);
         Overlay::Menu(Menu::new(items, at), MenuCtx::Tree(path))
@@ -1374,7 +1456,9 @@ impl App {
             (Action::RenamePane, MenuCtx::Space(i)) if let Some(id) = self.lone_pane(*i) => return self.run_action(Action::RenamePane, &MenuCtx::Pane(id)),
             (Action::RenamePane, MenuCtx::Pane(id)) => {
                 let cur = self.pane(*id).and_then(|p| p.label.clone()).unwrap_or_default();
-                return Overlay::Prompt(Prompt::new("Rename pane", cur).does("rename").note("A named pane can receive messages from other agents."), Ask::RenamePane(*id));
+                let p = Prompt::new("Rename pane", cur).does("rename");
+                let p = if self.in_block(*id) { p } else { p.note("A named pane can receive messages from other agents.") };
+                return Overlay::Prompt(p, Ask::RenamePane(*id));
             }
             (Action::Messages, _) => return Overlay::Messages(crate::messages::Messages::new()),
             (Action::RoutesMap, _) => return Overlay::Messages(crate::messages::Messages::routes_map()),
@@ -1385,7 +1469,7 @@ impl App {
             (Action::ShowInbox, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::inbox(*id, self.address(*id))),
             (Action::WhoCanWrite, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::on(self.address(*id), true)),
             (Action::WhereCanWrite, MenuCtx::Pane(id)) => return Overlay::Messages(crate::messages::Messages::on(self.address(*id), false)),
-            (Action::Isolation, MenuCtx::Pane(id)) => return self.isolation_overlay(IsolationTarget::Pane(*id)),
+            (Action::Isolation, MenuCtx::Pane(id)) if !self.in_block(*id) => return self.isolation_overlay(IsolationTarget::Pane(*id)),
             (Action::IsolationNew, MenuCtx::Tab(i)) => return self.isolation_overlay(IsolationTarget::Tab(self.active, *i)),
             (Action::IsolationNew, MenuCtx::Space(i)) => return self.isolation_overlay(IsolationTarget::Space(*i)),
             (Action::NewWorktree, MenuCtx::Space(i)) => {
@@ -1443,6 +1527,8 @@ impl App {
                     return self.confirm_overlay(Pending::CloseGroup(key));
                 }
             }
+            // A block editor is never split into a shell: its file opens in another editor under it.
+            (Action::SplitRight | Action::SplitDown, MenuCtx::Pane(id)) if self.in_block(*id) => self.split_editor(*id),
             (Action::SplitRight, MenuCtx::Pane(id)) => {
                 self.focus_pane(*id);
                 self.split(Dir::Horizontal);
@@ -1453,8 +1539,10 @@ impl App {
             }
             (Action::Zoom, MenuCtx::Pane(id)) => {
                 self.focus_pane(*id);
-                if let Some(t) = self.tab_mut() {
-                    t.layout.toggle_zoom();
+                let block = self.in_block(*id);
+                let layout = if block { self.files_mut().and_then(|f| f.editors.layout.as_mut()) } else { self.tab_mut().map(|t| &mut t.layout) };
+                if let Some(l) = layout {
+                    l.toggle_zoom();
                 }
             }
             (Action::ClosePane, MenuCtx::Pane(id)) => {
@@ -1463,7 +1551,7 @@ impl App {
             }
             (Action::Subagents, MenuCtx::Pane(id)) => return self.subagents_overlay(*id),
             (Action::ToggleTree, _) => {
-                if self.tree.is_some() {
+                if self.tree().is_some() {
                     self.close_tree();
                 } else {
                     self.toggle_tree();
@@ -1485,6 +1573,7 @@ impl App {
                 self.reload_cfg();
             }
             (Action::Detach, _) => return self.detach_overlay(),
+            (Action::Plugin(_) | Action::Panel(_), MenuCtx::Pane(id)) if self.in_block(*id) => {}
             (Action::Plugin(n), ctx) => {
                 let Some((name, id)) = crate::plugins::menu_command(n) else { return Overlay::None };
                 if !crate::plugins::commands().iter().any(|(p, c)| *p == name && c.id == id) {
@@ -1537,11 +1626,12 @@ impl App {
             // The same dialog as on attach: it explains itself and offers the command as a fallback.
             (Action::TmuxWindow, _) => return self.tmux_offer(),
             (Action::Update, _) => return self.update_overlay(),
+            (Action::UnsavedFiles, _) => return self.unsaved_overlay(None, &[]),
             (Action::CheckRelease, _) => return self.check_release(),
             (Action::Search, ctx) => {
                 let id = match ctx {
                     MenuCtx::Pane(id) => Some(*id),
-                    _ => self.tab().map(|t| t.layout.focused()),
+                    _ => self.key_pane(),
                 };
                 if let Some(id) = id {
                     self.focus_pane(id);
@@ -1550,7 +1640,10 @@ impl App {
             }
             (Action::SearchAll, _) => return self.find_overlay(),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
+            (Action::EditUndo | Action::EditRedo | Action::EditCut | Action::EditCopy | Action::EditPaste | Action::EditSelectAll | Action::EditSave | Action::EditDiscard | Action::EditTakeDisk | Action::EditKeepMine | Action::EditSaveAgain, _) => self.edit_act(action),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
+            (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
+            (Action::TreeBackToEditor, MenuCtx::Tree(_)) => self.back_to_editor(),
             (Action::TreeInsert, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::InsertPath(p.clone())),
             (Action::TreeOpen, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenSystem(p.clone())),
             (Action::TreeCopy, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::CopyPath(p.clone())),
@@ -1566,7 +1659,7 @@ impl App {
             (Action::TreeRename, MenuCtx::Tree(p)) => return self.tree_ask(crate::tree::Outcome::AskRename(p.clone())),
             (Action::TreeDelete, MenuCtx::Tree(p)) => return self.tree_ask(crate::tree::Outcome::AskDelete(p.clone())),
             (Action::TreeView, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     let next = match t.view() {
                         crate::tree::View::Changes => crate::tree::View::Files,
                         crate::tree::View::Files => crate::tree::View::Changes,
@@ -1576,42 +1669,43 @@ impl App {
                 }
             }
             (Action::TreeShape, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.toggle_changes_shape();
                     self.focus = Focus::Tree;
                 }
             }
             (Action::TreeFilter, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.start_filter("");
                 }
             }
             (Action::TreeGrep, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.start_grep();
                 }
             }
             (Action::TreeUp, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.root_up();
                 }
             }
-            (Action::TreeZoom, _) => self.tree_zoom = !self.tree_zoom && self.cfg.preview,
+            (Action::TreeZoom, _) => self.set_tree_zoom(!self.tree_zoom() && self.cfg.preview),
+            (Action::TreeFold, _) => self.fold_tree(!crate::ui::areas(self, self.screen).shape.folded),
             (Action::TreeWrap, _) => self.toggle_wrap(),
             (Action::NextView, _) => self.next_view(),
             (Action::ReviewChanges, MenuCtx::Pane(id)) => return self.review_overlay(*id),
             (Action::TreeHidden, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.toggle_hidden();
                 }
             }
             (Action::TreeReload, _) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.reload();
                 }
             }
             (Action::TreeRoot, MenuCtx::Tree(p)) => {
-                if let Some(t) = self.tree.as_mut() {
+                if let Some(t) = self.tree_mut() {
                     t.goto_root(p.clone());
                 }
             }
@@ -1690,8 +1784,12 @@ impl App {
                 if value.is_empty() {
                     return;
                 }
+                let old = path.canonicalize().unwrap_or_else(|_| path.clone());
                 match crate::tree::rename(path, &value) {
-                    Ok(p) => self.tree_after_change(&p),
+                    Ok(p) => {
+                        self.edits_renamed(&old, &p.canonicalize().unwrap_or_else(|_| p.clone()));
+                        self.tree_after_change(&p)
+                    }
                     Err(e) => self.notice = Some(e),
                 }
             }
@@ -1853,7 +1951,8 @@ impl App {
         if let Some(crate::policy::Isolation { network: crate::policy::Network::Providers(p), .. }) = pick.as_mut() {
             *p = crate::policy::entries(&chosen);
         }
-        Overlay::Isolation(crate::isolation_ui::IsolationWin { target, about, pick, inherit, inherited, accounts, providers, groups, chosen, stale, view: None, advice, home, scroll: Default::default() })
+        let restart = matches!(target, IsolationTarget::Pane(id) if !self.in_block(id));
+        Overlay::Isolation(crate::isolation_ui::IsolationWin { target, about, pick, inherit, inherited, accounts, providers, groups, chosen, stale, view: None, advice, home, restart, scroll: Default::default() })
     }
 
     pub(super) fn isolation_outcome(&mut self, w: crate::isolation_ui::IsolationWin, out: crate::isolation_ui::Out) -> Overlay {
@@ -2097,6 +2196,8 @@ pub enum Action {
     PluginRemove,
 
     TreeEdit,
+    TreeEditNew,
+    TreeBackToEditor,
     TreeInsert,
     TreeOpen,
     TreeCopy,
@@ -2108,6 +2209,7 @@ pub enum Action {
     TreeGrep,
     TreeUp,
     TreeZoom,
+    TreeFold,
     TreeClose,
     TreeSpace,
     TreeView,
@@ -2118,6 +2220,21 @@ pub enum Action {
     TreeHidden,
     TreeReload,
     TreeRoot,
+
+    /// nerd's own editor, on the file it shows.
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
+    EditSelectAll,
+    EditSave,
+    EditDiscard,
+    EditTakeDisk,
+    EditKeepMine,
+    EditSaveAgain,
+    /// The main menu's Unsaved files (N)…
+    UnsavedFiles,
 
     /// From the menu: the same offer the attach makes by itself.
     TmuxWindow,
@@ -2162,7 +2279,7 @@ fn plugin_group(place: crate::agents::Place, builtins: bool) -> Vec<crate::menu:
 }
 
 /// The groups in order with one separator between neighbours; an empty group leaves no line.
-fn grouped(groups: Vec<Vec<crate::menu::Item<Action>>>) -> Vec<crate::menu::Item<Action>> {
+pub(super) fn grouped(groups: Vec<Vec<crate::menu::Item<Action>>>) -> Vec<crate::menu::Item<Action>> {
     let mut out = Vec::new();
     for g in groups.into_iter().filter(|g| !g.is_empty()) {
         if !out.is_empty() {
@@ -2199,6 +2316,8 @@ pub enum MenuCtx {
     Tree(PathBuf),
     /// A plugin in the Plugins window, by name.
     Plugin(String),
+    /// nerd's own editor, on the file it shows.
+    Edit,
 }
 
 impl MenuCtx {
@@ -2347,6 +2466,8 @@ pub enum Pending {
     Preset(crate::presets::Terminal, Vec<crate::presets::Step>, bool),
     /// The release the window showed, by its tag; the third button skips it.
     ReleaseInstall(String),
+    /// Unsaved files in nerd's editor: save all, or the third button discards them; then the window asked for, if any.
+    Unsaved(Option<Box<Pending>>),
     /// Check daily for a new release; the third button says no, Esc asks again with the next window.
     ReleaseDaily,
 }
@@ -2406,7 +2527,7 @@ mod plural_tests {
     }
 }
 
-const CONTROL_NAME: &str = "that name has control characters";
+pub(super) const CONTROL_NAME: &str = "that name has control characters";
 const UNNAMED_REVIEW: &str = "name the pane to send it a review: Rename pane… in its menu";
 
 /// One word typed into a shell. None for a control character, which a line editor acts on even

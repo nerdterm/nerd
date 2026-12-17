@@ -18,6 +18,8 @@ impl Tree {
             rows: Vec::new(),
             expanded: HashSet::new(),
             shown_all: HashSet::new(),
+            aside: None,
+            goto: None,
             empty: String::new(),
             selected: 0,
             top: 0,
@@ -35,6 +37,9 @@ impl Tree {
             wrap: false,
             preview_line: None,
             preview_on: true,
+            banner: None,
+            editing: HashSet::new(),
+            edit_text: false,
             image_view: crate::preview::ImageView::Pixels,
             marks: HashMap::new(),
             badges: Default::default(),
@@ -50,6 +55,30 @@ impl Tree {
         };
         t.open_root();
         t
+    }
+
+    /// What a restart keeps of the tree: the folder it shows and the selected path.
+    pub fn kept(&self) -> (PathBuf, Option<PathBuf>) {
+        (self.root.clone(), self.rows.get(self.selected).filter(|r| !r.up).map(|r| r.path.clone()))
+    }
+
+    /// A tree as `kept` left it; a folder gone since shows the space's own.
+    pub fn back(cwd: PathBuf, hidden: bool, root: &Path, selected: Option<&Path>) -> Self {
+        let mut t = Self::new(cwd, hidden);
+        if root != t.root && root.is_dir() {
+            t.goto_root(root.to_path_buf());
+        }
+        if let Some(p) = selected.filter(|p| p.starts_with(&t.root) && p.exists()) {
+            t.select_path(p);
+        }
+        t
+    }
+
+    /// Its space is not shown, so answers for it are dropped: what it still waits for is asked again once it is.
+    /// `stale`: a plugin's answer it waited for was among them.
+    pub fn idle(&mut self, stale: bool) {
+        self.asked = if stale { None } else { self.shown.clone() };
+        self.need_asked = None;
     }
 
     /// Called when the space changes; the same directory is a no-op (else a `=` zoom would be
@@ -100,14 +129,68 @@ impl Tree {
         &self.space
     }
 
+    /// What the preview should show: the file set aside, else the selection.
     pub fn wanted(&self) -> Option<Wanted> {
+        match self.live_aside() {
+            Some(a) => Some(Wanted { path: a.path.clone(), diff: false, reloads: self.reloads }),
+            None => self.selection(),
+        }
+    }
+
+    /// The file set aside while the selection, the view and the rows are as they were when it was set and the keys are
+    /// still on the preview: any move of theirs, by whatever caller, gives the preview back to the selection.
+    fn live_aside(&self) -> Option<&super::Aside> {
+        self.aside.as_ref().filter(|a| a.over == self.selection() && self.focus == Focus::Preview)
+    }
+
+    /// The selected row, as the preview would show it.
+    pub fn selection(&self) -> Option<Wanted> {
         let r = self.rows.get(self.selected)?;
         Some(Wanted { path: r.path.clone(), diff: self.view == View::Changes && !r.is_dir, reloads: self.reloads })
     }
 
+    /// The file the preview shows in place of the selection, which the rows do not hold.
+    pub fn aside(&self) -> Option<&Path> {
+        self.live_aside().map(|a| a.path.as_path())
+    }
+
+    /// The file the preview shows, the line it goes to and its size: the file set aside, else the selected row, whose
+    /// line is a search hit's or the one a Ctrl+click named.
+    pub(super) fn target(&self) -> Option<(PathBuf, Option<u32>, u64)> {
+        if let Some(a) = self.live_aside() {
+            return Some((a.path.clone(), a.line, a.size));
+        }
+        let r = self.rows.get(self.selected)?;
+        let named = self.goto.as_ref().filter(|(w, _)| Some(w) == self.selection().as_ref()).map(|(_, l)| *l);
+        Some((r.path.clone(), r.line.or(named), r.size))
+    }
+
+    /// The preview shows `file`, which the rows do not hold, at `line`, in place of the selection until that moves, with
+    /// the keys on it; None gives it back.
+    pub fn set_aside(&mut self, file: Option<PathBuf>, line: Option<u32>) {
+        let over = self.selection();
+        self.aside = file.map(|path| {
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            self.focus = Focus::Preview;
+            super::Aside { path, size, line, over }
+        });
+    }
+
+    /// The person moved the selection: what a Ctrl+click showed in its place, and the line it named, are over.
+    pub fn left(&mut self) {
+        self.aside = None;
+        self.goto = None;
+    }
+
+    /// The selected row's file: None on a folder, on `../` and on a row standing for more.
+    #[cfg(test)]
+    pub fn selected_file(&self) -> Option<&Path> {
+        self.rows.get(self.selected).filter(|r| !r.is_dir && !r.up && r.more == 0).map(|r| r.path.as_path())
+    }
+
     /// The selection is a file seen whole: not a folder, nor a search hit's line.
     pub fn whole_file(&self) -> bool {
-        self.rows.get(self.selected).is_some_and(|r| !r.is_dir && r.line.is_none())
+        self.live_aside().is_some() || self.rows.get(self.selected).is_some_and(|r| !r.is_dir && r.line.is_none())
     }
 
     /// What to load for the preview, once per change of the selection; None while nothing new is wanted.
@@ -126,7 +209,9 @@ impl Tree {
             return false;
         }
         // A folder that will not open says so on its row as soon as the cursor has tried it, not only once expanded.
-        if let Some(r) = self.rows.get_mut(self.selected)
+        let aside = self.live_aside().is_some();
+        let row = if aside { None } else { self.rows.get_mut(self.selected) };
+        if let Some(r) = row
             && r.is_dir
             && matches!(p.kind, crate::preview::Kind::Note(_))
         {
@@ -135,7 +220,7 @@ impl Tree {
         v.psel = None;
         let mut p = p;
         p.view = self.image_view;
-        if let Some(l) = self.rows.get(self.selected).and_then(|r| r.line) {
+        if let Some(l) = self.target().and_then(|t| t.1) {
             p.goto(l);
         }
         self.preview = Some(p);
@@ -193,12 +278,19 @@ impl Tree {
     /// Before a frame: scrolls to keep the selection in the last frame's room, which the draw cannot write.
     pub fn follow(&mut self, v: &TreeView) {
         if !self.preview_on {
-            self.focus = Focus::Tree;
+            self.show_rows();
+        }
+        // Whatever moved the selection or the keys, an aside or a line it no longer stands for is gone for good.
+        if self.live_aside().is_none() {
+            self.aside = None;
+        }
+        if self.goto.as_ref().is_some_and(|(w, _)| Some(w) != self.selection().as_ref()) {
+            self.goto = None;
         }
         if !self.rows.is_empty() {
             self.top = view::follow_top(self.top, self.selected, self.rows.len(), v.list_h);
         }
-        let row = self.rows.get(self.selected).map(|r| (r.path.clone(), r.line));
+        let row = self.target().map(|(path, line, _)| (path, line));
         let Some(p) = self.preview.as_mut() else { return };
         let content = view::preview_content(v.prev_area);
         // A search hit steers to its own line; two hits in the same file differ
@@ -266,6 +358,20 @@ impl Tree {
         if let Some(i) = at {
             self.selected = i;
         }
+    }
+
+    /// Selects `file`, a whole path under the root, in the files view: a filter is left, and a hidden file or folder on
+    /// the way, or one past a folder's cut, is listed; the preview goes to `line`.
+    pub fn reveal(&mut self, file: &Path, line: Option<u32>) {
+        self.set_view(View::Files);
+        if self.mode != Mode::Tree {
+            self.leave_query();
+        }
+        let root = self.root.clone();
+        self.on_path.extend(file.ancestors().take_while(|d| *d != root && d.starts_with(&root)).map(Path::to_path_buf));
+        self.shown_all.extend(file.ancestors().skip(1).take_while(|d| d.starts_with(&root)).map(Path::to_path_buf));
+        self.select_path(file);
+        self.goto = line.zip(self.selection()).map(|(l, w)| (w, l));
     }
 
     pub fn svg_source(&self) -> bool {

@@ -538,7 +538,7 @@ impl App {
 
     /// The message socket's `Hello`: the pane a peer runs in, and its name when it has one.
     pub(crate) fn mail_hello(&self, pid: i32, started: Option<u64>, accepted: u64) -> Result<(PaneId, Option<String>), String> {
-        let all = || self.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values());
+        let all = || self.tab_panes();
         let panes: Vec<(PaneId, i32)> = all().filter_map(|p| Some((p.id, p.pty.child_pid? as i32))).collect();
         let broker = all().any(|p| p.pty.starting()).then(crate::broker::pid).filter(|_| !crate::plugins::within_a_plugin(pid));
         let pane = crate::msock::identify(pid, started, accepted, &panes, broker, crate::transport::parent_pid)?;
@@ -977,7 +977,7 @@ impl App {
 
     /// The labels of the space and tab that hold a pane.
     fn place(&self, pane: PaneId) -> (String, String) {
-        self.locate(pane).map_or_else(Default::default, |(si, ti)| (self.spaces[si].label(), self.spaces[si].tabs[ti].label(ti)))
+        self.locate(pane).and_then(super::Place::tab).map_or_else(Default::default, |(si, ti)| (self.spaces[si].label(), self.spaces[si].tabs[ti].label(ti)))
     }
 
     fn set_isolation(&mut self, target: IsolationTarget, isolation: Option<Isolation>, restart: bool) -> Result<(), String> {
@@ -1143,7 +1143,7 @@ impl App {
     }
 
     pub(crate) fn pane_by_name(&self, name: &str) -> Option<PaneId> {
-        self.spaces.iter().flat_map(|s| &s.tabs).flat_map(|t| t.panes.values()).find(|p| p.label.as_deref() == Some(name)).map(|p| p.id)
+        self.tab_panes().find(|p| p.label.as_deref() == Some(name)).map(|p| p.id)
     }
 
     /// owner_uid(), or the admitted account's uid for a pane that runs as one.
@@ -1296,8 +1296,8 @@ mod tests {
         layout.focus(1);
         let work = Tab { name: Some("main".into()), layout, panes: HashMap::from([(1, pane(&app, 1, Some("planner"))), (2, pane(&app, 2, None))]), isolation_new: None };
         let research = Tab { name: None, layout: Layout::new(3), panes: HashMap::from([(3, pane(&app, 3, Some("reader")))]), isolation_new: None };
-        app.spaces.push(Space { name: Some("work".into()), cwd: "/".into(), tabs: vec![work], active_tab: 0, isolation_new: None });
-        app.spaces.push(Space { name: Some("research".into()), cwd: "/".into(), tabs: vec![research], active_tab: 0, isolation_new: None });
+        app.spaces.push(Space { name: Some("work".into()), cwd: "/".into(), tabs: vec![work], active_tab: 0, isolation_new: None, files: Default::default() });
+        app.spaces.push(Space { name: Some("research".into()), cwd: "/".into(), tabs: vec![research], active_tab: 0, isolation_new: None, files: Default::default() });
         app.next_id = 4;
         app
     }
@@ -1341,6 +1341,21 @@ mod tests {
             MailAction::Send { to: "all".into(), text: "t".into() },
             MailAction::AnswerRequest { id: "a".into(), action: Action::Allow },
         ]
+    }
+
+    #[test]
+    fn a_block_editor_is_never_a_message_party_nor_found_by_name() {
+        let mut app = app();
+        let mut ed = crate::app::snapshots::agent_pane(&app, 9, crate::term::AgentState::Idle, 0);
+        ed.label = Some("editor".into());
+        ed.pty.child_pid = Some(std::process::id());
+        app.spaces[0].files.editors.add(ed);
+        let me = std::process::id() as i32;
+        assert!(app.mail_hello(me, None, u64::MAX).is_err(), "a process in the block is nobody the message socket knows");
+        assert!(app.named_panes().iter().all(|n| n.pane != 9) && app.pane_by_name("editor").is_none());
+        let ed = app.spaces[0].files.editors.remove(9).unwrap();
+        app.spaces[0].tabs[0].panes.insert(9, ed);
+        assert_eq!(app.mail_hello(me, None, u64::MAX).map(|(p, _)| p), Ok(9), "the same pane in a tab is a party: the refusal is the block's");
     }
 
     #[test]
@@ -1581,7 +1596,7 @@ mod tests {
         let snap: crate::session::WorkspaceSnapshot = serde_json::from_str(&json).unwrap();
         assert!(!json.contains("\"isolation\":{\"files\":\"everything\""), "an open pane writes nothing new");
         let mut back = App::new(Config::default());
-        back.rebuild_tabs(&snap, |a, ps| {
+        back.rebuild_tabs(&snap, false, |a, ps| {
             let mut p = crate::app::snapshots::agent_pane(a, ps.id, crate::term::AgentState::Idle, 0);
             p.isolation = ps.isolation.clone();
             Some(p)
@@ -1992,6 +2007,19 @@ mod tests {
     }
 
     #[test]
+    fn nerd_agents_never_lists_a_block_editor_even_one_named_and_running_an_agent() {
+        with_policy("mail-agents-block", || {
+            let mut app = app();
+            let mut ed = crate::app::snapshots::agent_pane(&app, 9, crate::term::AgentState::Idle, 0);
+            ed.label = Some("editor".into());
+            app.spaces[0].files.editors.add(ed);
+            let got = ask(&mut app, 1, Request::Agents {});
+            let names: Vec<&str> = got[0]["agents"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+            assert_eq!(names, ["reader", "you"], "{got:?}");
+        });
+    }
+
+    #[test]
     fn a_changed_list_is_said_once_and_a_refused_name_gets_the_list() {
         with_policy("mail-reachable", || {
             let mut app = app();
@@ -2067,7 +2095,7 @@ mod tests {
                     Tab { name: None, layout: Layout::new(id), panes: HashMap::from([(id, p)]), isolation_new: None }
                 })
                 .collect();
-            app.spaces.push(Space { name: None, cwd: "/".into(), tabs, active_tab: 0, isolation_new: None });
+            app.spaces.push(Space { name: None, cwd: "/".into(), tabs, active_tab: 0, isolation_new: None, files: Default::default() });
             app.next_id = 11;
             app.mail = MailState::open(&crate::mail::path());
             let text = |i: usize| format!("{i:08} {}", "x".repeat(24 * 1024));
