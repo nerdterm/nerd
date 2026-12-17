@@ -144,7 +144,13 @@ fn open_in(dir: &std::fs::File, name: &std::ffi::CStr, flags: i32, mode: u32) ->
 
 /// FNV-1a: the same in every build, so a stamp written to unsaved.json compares after an update.
 fn hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    bytes.iter().fold(FNV, |h, b| fnv(h, *b))
+}
+
+const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(h: u64, b: u8) -> u64 {
+    (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
 }
 
 /// The lines of `bytes` and whether it starts with a byte order mark; refused unless it is UTF-8 with no NUL.
@@ -338,6 +344,8 @@ pub struct Buffer {
     checked: Option<Stamp>,
     /// The file's permission bits when it was opened, for Save again; owner-only when not known.
     pub mode: u32,
+    /// Whether the text of a serial is the text `disk` holds, kept so a frame does not hash the file again.
+    same: std::cell::Cell<Option<(u64, Stamp, bool)>>,
 }
 
 /// What the bar over an unsaved buffer says happened to its file on disk.
@@ -381,7 +389,7 @@ impl Buffer {
     pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
         let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
         let base = serial();
-        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None, mode: 0o600 };
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None, mode: 0o600, same: Default::default() };
         b.rescan(0);
         b
     }
@@ -474,9 +482,22 @@ impl Buffer {
         bytes(&self.lines, self.bom)
     }
 
-    /// Changed since it was last read or written.
+    /// Differs from the file as last read or written: text typed and taken back by hand is clean again.
     pub fn dirty(&self) -> bool {
-        self.saved != Some(self.serial())
+        let serial = self.serial();
+        if self.saved == Some(serial) {
+            return false;
+        }
+        if let Some((s, d, same)) = self.same.get()
+            && s == serial
+            && d == self.disk
+        {
+            return !same;
+        }
+        let parts = || self.bom.then_some(&b"\xef\xbb\xbf"[..]).into_iter().chain(self.lines.iter().flat_map(|l| [l.text.as_bytes(), l.eol.bytes()]));
+        let same = parts().map(|p| p.len() as u64).sum::<u64>() == self.disk.len && parts().flatten().fold(FNV, |h, b| fnv(h, *b)) == self.disk.hash;
+        self.same.set(Some((serial, self.disk, same)));
+        !same
     }
 
     /// The serial of the text the buffer holds: a save records it, so edits made while it runs stay unsaved.
@@ -1118,6 +1139,28 @@ pub(crate) mod tests {
         }
         let b = buf(b"\xef\xbb\xbfa");
         assert!(b.bom && b.lines[0].text == "a", "the mark is a flag, never a character the caret reaches");
+    }
+
+    #[test]
+    fn text_typed_and_taken_back_by_hand_is_clean_again() {
+        for s in SAMPLES {
+            let disk = Stamp { len: s.len() as u64, hash: hash(s), ..Stamp::default() };
+            let mut b = Buffer::from_bytes(PathBuf::from("/x.txt"), s, disk).unwrap();
+            let end = b.end();
+            let at = b.edit(end, end, "x", end, true);
+            assert!(b.dirty(), "a character typed");
+            b.edit(end, at, "", at, false);
+            assert!(!b.dirty() && b.can_undo(), "and erased: the file's own text, with the history kept");
+            b.undo();
+            assert!(b.dirty(), "undo brings the character back");
+            // kept across a stop with the text the file already holds
+            assert!(!Buffer::from_bytes(PathBuf::from("/x.txt"), s, disk).unwrap().unsaved().dirty());
+            let mut b = Buffer::from_bytes(PathBuf::from("/x.txt"), s, disk).unwrap();
+            b.edit(Pos::default(), Pos::default(), "x", Pos::default(), false);
+            b.saved_as(b.serial(), Stamp { len: s.len() as u64 + 1, hash: hash(&b.bytes()), ..Stamp::default() });
+            b.edit(Pos::default(), Pos::new(0, 1), "", Pos::default(), false);
+            assert!(b.dirty(), "the text the file held before the save is not what it holds now");
+        }
     }
 
     #[test]
