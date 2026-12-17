@@ -873,7 +873,8 @@ impl App {
                 self.notice = Some(no.into());
                 return;
             }
-            // A path a narrowed pane printed never reaches an editor with wider access than that pane's own.
+            // A path a narrowed pane printed never reaches an editor with a wider kind of access than that pane's own.
+            // ceiling: two panes kept to a folder count as equal whatever their folders; the way past is to keep the folder a pane was confined to.
             let takes = self.block_target(&abs).and_then(|id| self.pane(id)).map_or_else(|| self.block_isolation(self.active), |p| p.isolation.clone());
             if !self.nerd_editor() && !no_wider(&takes, from) {
                 self.notice = Some(NARROWER.into());

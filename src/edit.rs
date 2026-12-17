@@ -125,9 +125,9 @@ fn home(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::CString)> {
         return Err(std::io::Error::last_os_error());
     }
     let real = std::ffi::CStr::from_bytes_until_nul(&real).map_err(|_| moved())?;
-    // The data volume's own prefix names the same folder: realpath keeps it, F_GETPATH drops it.
-    let dir = dir.strip_prefix("/System/Volumes/Data").map_or(dir.to_path_buf(), |d| Path::new("/").join(d));
-    if real.to_bytes() != dir.as_os_str().as_bytes() {
+    // The data volume's own prefix names the same folder: realpath keeps it, F_GETPATH drops it for some folders.
+    let bare = dir.strip_prefix("/System/Volumes/Data").ok().map(|d| Path::new("/").join(d));
+    if ![Some(dir), bare.as_deref()].into_iter().flatten().any(|d| real.to_bytes() == d.as_os_str().as_bytes()) {
         return Err(moved());
     }
     Ok((d, name))
@@ -428,7 +428,8 @@ impl Buffer {
             self.bar = None;
             return if had.is_some() { Looked::Bar } else { Looked::Same };
         }
-        if self.checked.is_some_and(|c| c.same_meta(&md)) && had.is_some() {
+        // Text taken back to the file's old one by hand is clean under its bar: it follows the file like any clean buffer.
+        if self.checked.is_some_and(|c| c.same_meta(&md)) && had.is_some() && self.dirty() {
             return Looked::Same;
         }
         let (now, bytes) = match Stamp::read(&self.path) {
@@ -515,6 +516,8 @@ impl Buffer {
     /// Keep mine: the file on disk as it now is becomes what the next save writes over.
     pub fn rebase(&mut self, disk: Stamp) {
         self.disk = disk;
+        // no step of the history is that file's text any more: an undo back to the old one is not clean
+        self.saved = None;
         self.bar = None;
     }
 
@@ -903,7 +906,10 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
                 let wd = width(k, x);
                 if wd == 0 {
                     // ceiling: a cell holds its character and marks up to 32 bytes; more marks on one character are not drawn.
-                    if let Some(cell) = last.and_then(|at| cells.cell_mut((at, y))).filter(|cell| cell.symbol().len() + k.len_utf8() <= 32) {
+                    // A joiner or an emoji selector may widen what the terminal draws, so neither joins the cell.
+                    if !matches!(k, '\u{200d}' | '\u{fe0f}')
+                        && let Some(cell) = last.and_then(|at| cells.cell_mut((at, y))).filter(|cell| cell.symbol().len() + k.len_utf8() <= 32)
+                    {
                         let joined = format!("{}{k}", cell.symbol());
                         cell.set_symbol(&joined);
                     }
@@ -1069,6 +1075,8 @@ fn atomic(dir: &std::fs::File, name: &std::ffi::CStr, src: &std::fs::File, bytes
     let n = TEMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = std::ffi::CString::new(format!(".{}.nerd-tmp-{}-{n}", name.to_string_lossy(), std::process::id())).map_err(std::io::Error::other)?;
     let mut f = open_in(dir, &tmp, nix::libc::O_WRONLY | nix::libc::O_CREAT | nix::libc::O_EXCL, 0o600)?;
+    // Once renamed, `f` is the person's file: a failure after that must not empty it.
+    let mut renamed = false;
     let done = (|| {
         // SAFETY: both descriptors are open for the call; a null state is allowed.
         let copied = unsafe { nix::libc::fcopyfile(src.as_raw_fd(), f.as_raw_fd(), std::ptr::null_mut(), nix::libc::COPYFILE_METADATA) };
@@ -1085,9 +1093,10 @@ fn atomic(dir: &std::fs::File, name: &std::ffi::CStr, src: &std::fs::File, bytes
         if unsafe { nix::libc::renameat(dir.as_raw_fd(), tmp.as_ptr(), dir.as_raw_fd(), name.as_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        renamed = true;
         Ok(Some(Stamp::of(&f.metadata()?, bytes)))
     })();
-    if !matches!(done, Ok(Some(_))) {
+    if !renamed {
         // Emptied first: where a copied access list forbids removing it, no unsaved text stays in it.
         let _ = f.set_len(0);
         // SAFETY: as above. The flags go first: a copied "locked" flag would keep the temp file from being removed.
@@ -1161,6 +1170,23 @@ pub(crate) mod tests {
             b.edit(Pos::default(), Pos::new(0, 1), "", Pos::default(), false);
             assert!(b.dirty(), "the text the file held before the save is not what it holds now");
         }
+    }
+
+    #[test]
+    fn keep_mine_leaves_no_step_clean_and_a_selector_or_joiner_joins_no_cell() {
+        let stamp = |s: &[u8]| Stamp { len: s.len() as u64, hash: hash(s), ..Stamp::default() };
+        let mut b = Buffer::from_bytes(PathBuf::from("/x.txt"), b"one\n", stamp(b"one\n")).unwrap();
+        b.edit(Pos::default(), Pos::default(), "x", Pos::default(), false);
+        b.rebase(stamp(b"two\n"));
+        b.undo();
+        assert!(b.dirty(), "one is not the two the file now holds");
+
+        let b = buf("a\u{fe0f}b\u{200d}c\u{301}".as_bytes());
+        let area = ratatui::layout::Rect::new(0, 0, 20, 3);
+        let mut cells = ratatui::buffer::Buffer::empty(area);
+        draw(&mut cells, area, &b, &Caret::default(), false, "", &crate::render::Theme::dark());
+        let row: Vec<&str> = (2..5).map(|x| cells[(x, 0)].symbol()).collect();
+        assert_eq!(row, ["a", "b", "c\u{301}"]);
     }
 
     #[test]
@@ -1639,6 +1665,21 @@ pub(crate) mod tests {
         assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Deleted)));
         let mut clean = Buffer::from_bytes(f.clone(), b"x", Stamp::default()).unwrap();
         assert_eq!(clean.look(Pos::default()), Looked::Gone, "a clean buffer of a file gone goes");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn text_taken_back_by_hand_under_the_bar_follows_the_file_again() {
+        let d = tmp("look-back");
+        let f = d.join("a.txt");
+        std::fs::write(&f, b"one\n").unwrap();
+        let mut b = Buffer::open(&f).unwrap();
+        b.edit(Pos::default(), Pos::default(), "x", Pos::default(), false);
+        rewrite(&f, b"theirs\n");
+        assert_eq!((b.look(Pos::default()), b.bar), (Looked::Bar, Some(Bar::Changed)));
+        assert_eq!(b.look(Pos::default()), Looked::Same, "unsaved, the bar stays and the file is not read again");
+        b.edit(Pos::default(), Pos::new(0, 1), "", Pos::default(), false);
+        assert_eq!((b.look(Pos::default()), b.bar, b.bytes()), (Looked::Reloaded, None, b"theirs\n".to_vec()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
