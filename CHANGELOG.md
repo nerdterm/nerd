@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0](https://github.com/nerdterm/nerd/compare/v1.0.0...v1.1.0) (2026-12-18)
+
+
+### Added
+
+* nerd's own text editor in the file block ([#238](https://github.com/nerdterm/nerd/issues/238)) ([a2d3c06](https://github.com/nerdterm/nerd/commit/a2d3c0614aa3f1140691c0dc0f1065de2ecf805c)), closes [#236](https://github.com/nerdterm/nerd/issues/236)
+
+
+### Fixed
+
+* **deps:** serde_json 1.0.157 closes three advisories, and the yanked serde and pin-project-lite are replaced ([#241](https://github.com/nerdterm/nerd/issues/241)) ([e6177ce](https://github.com/nerdterm/nerd/commit/e6177ced8f37c8b4b7504485eeb8f819ddf28dae)), closes [#240](https://github.com/nerdterm/nerd/issues/240)
+
 ## [1.0.0](https://github.com/nerdterm/nerd/compare/v0.23.0...v1.0.0) (2026-11-25)
 
 
