@@ -28,7 +28,7 @@ Settings live in `~/Library/Application Support/nerd/config.json`. **Settings…
 | `restore_screens` | `true` | Keep pane text across restarts |
 | `sandbox` | `true` | Deny networking to the nerd server. Read when a server starts: a change takes effect once the server is stopped and started again |
 | `preview` | `true` | Show the file preview next to the tree |
-| `preview_wrap` | `false` | Wrap long lines in the preview; off, they scroll sideways. `w` in the preview switches it |
+| `preview_wrap` | `false` | Wrap long lines in the preview and in nerd's editor; off, they scroll sideways. `w` in the preview switches it |
 | `paths` | `"home"` | `home` writes paths from your home folder (`~/dev/nerd`), `full` writes them whole (`/Users/you/dev/nerd`). Typing `~/` works either way |
 | `images` | `"auto"` | Image previews: `auto` (full quality where the terminal supports it, blocks elsewhere), `blocks` or `off` |
 | `prefix` | `"ctrl_b"` | nerd's key, as in tmux: `ctrl_b`, `ctrl_a` or `off`. A stored `off` becomes `ctrl_b` once, on the first start of the build that made it the default |

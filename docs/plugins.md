@@ -294,7 +294,7 @@ counts. Anything else a plugin sends is ignored, a screen message (`Hello`, `Shu
 
 **Previews.** When a file is selected in the tree, nerd shows its own preview at once and sends `preview_request` to
 the one source that previews the file's extension: nerd's built-in for `csv`, `json`, `md` and `markdown` (a plugin
-declaring one of these is not asked for it), else the plugin whose name sorts first among those declaring it. `cols` and `rows` are the room the preview had when asked, `0`
+declaring one of these is not asked for it; `json` shows as text while files open in nerd's own editor), else the plugin whose name sorts first among those declaring it. `cols` and `rows` are the room the preview had when asked, `0`
 before it was first drawn. The answer, `Preview` with the same `req`, replaces nerd's preview if that file is still
 the selected one; a later answer, one for another request, or one from a plugin that was not asked is dropped. nerd
 never waits: a plugin that does not answer leaves nerd's preview in place. `lines` are runs of text with a `role`, at

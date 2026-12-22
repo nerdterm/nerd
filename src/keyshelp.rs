@@ -404,7 +404,8 @@ mod tests {
     fn every_option_key_has_a_prefix_form_without_shift() {
         // after the prefix: an arrow moves between areas, a digit picks a tab, a letter is a global one or,
         // in the tree, the tree's own (input.rs), whatever its case
-        for (_, label, _) in rows(Prefix::CtrlB) {
+        // nerd's editor moves by words and lines with them, as a text field on a Mac does: no key of nerd's to prefix
+        for (_, label, _) in rows(Prefix::CtrlB).into_iter().filter(|r| !crate::app::EDIT_KEYS.iter().any(|e| e.0 == r.1)) {
             let Some(rest) = label.strip_prefix("⌥+") else {
                 assert!(!label.contains('⌥'), "{label:?}");
                 continue;

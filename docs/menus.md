@@ -167,10 +167,14 @@ from (turning a plugin on, removing, installing, updating).
 ## nerd's editor
 
 - Right click on the text nerd's own editor shows: **Undo** ⌃+Z, **Redo** ⌃+Y; **Cut** ⌃+X, **Copy** ⌃+C, **Paste**
-  ⌃+V, **Select all** ⌘+A; **Save** ⌃+S, **Discard changes**. Undo, Redo
+  ⌃+V, **Select all** ⌘+A; **Find…** ⌃+F, **Replace…** ⌃+R, **Go to line…** ⌃+G; **Indent lines**, **Unindent lines**
+  shift+tab, **Comment lines** ⌃+/, **Duplicate lines** ⌃+D, **Move lines up** ⌥+↑, **Move lines down** ⌥+↓; **Wrap
+  long lines** or **Don't wrap long lines**; **Save** ⌃+S, **Discard changes**. Undo, Redo
   and Copy are greyed while there is nothing to undo, redo or copy; Save and Discard changes while the file is saved.
 - The file block's menu (right click on the tree or its frame) has **Save** and **Discard changes** for the file the
   editor shows, first, greyed while it is saved. **Open in new editor pane** is not there while the editor is nerd's.
+- Find…, Replace… and Go to line… open a bar over the text, not a window: the text stays in sight. Its fields and
+  buttons (↑, ↓, `Aa`, `replace`, `replace all`, `go`, `×`) answer a click, and while it is open the menu holds them too; Escape closes it.
 - While the file changed on disk under unsaved edits, a bar over the text says so with **Take from disk** and **Keep
   mine**; while it was deleted, with **Save again** and **Discard**. The editor's menu holds **Take from disk** and **Keep
   mine**, or **Save again**, in a group of their own; the bar's **Discard** is the menu's **Discard changes**.

@@ -30,11 +30,20 @@ pub(crate) const EDIT_KEYS: &[(&str, &str)] = &[
     ("⌃+S", "save"),
     ("⌃+Z, ⌃+Y", "undo, redo (also ⌃+shift+Z or ⌘+shift+Z where the terminal tells it apart)"),
     ("⌃+C, ⌃+X, ⌃+V", "copy, cut (the line when nothing is selected), paste"),
+    ("⌃+F, ⌃+R", "find, replace; in the bar enter goes to the next match, ↑ and ↓ either way, tab to the other field"),
+    ("F3, shift+F3", "the next match, the one before"),
+    ("⌃+G", "go to a line, or line:column"),
+    ("⌥+← ⌥+→", "a word left, right; with shift they select"),
+    ("⌥+backspace, ⌥+delete", "delete the word before, after the caret"),
     ("⌃+A, ⌃+E", "start, end of the line; ⌘+← and ⌘+→ in Ghostty"),
-    ("⌃+U", "delete to the start of the line; ⌘+backspace in Ghostty"),
+    ("⌃+U, ⌃+K", "delete to the start, to the end of the line; ⌘+backspace in Ghostty is the first"),
+    ("tab, shift+tab", "indent; the selection's lines, or the line, a step in, a step out"),
+    ("⌃+/", "comment the lines out, and back in"),
+    ("⌃+D", "duplicate the lines; ⌥+shift+↑ ⌥+shift+↓ too"),
+    ("⌥+↑ ⌥+↓", "move the lines up, down"),
     ("⌘+A", "select all, where the terminal passes it"),
     ("shift with a move", "select"),
-    ("esc", "clear the selection, then back to the tree"),
+    ("esc", "clear the selection, close the bar, then back to the tree"),
 ];
 
 /// The keys of a chord: Control, or Command where the terminal passes it, never with Option.
@@ -59,6 +68,18 @@ impl App {
 
     /// The buffer of the file the active space's preview shows, by its key in `edits`, while nerd's editor shows it.
     pub(crate) fn edit_shown(&self) -> Option<PathBuf> {
+        self.edit_ready().filter(|r| !r.2).map(|r| r.0)
+    }
+
+    /// The file the preview shows in a view of its own (a table, rendered markdown) while nerd's editor holds its
+    /// buffer: a click on that view opens it to edit.
+    pub(super) fn edit_under_view(&self) -> Option<(PathBuf, PathBuf)> {
+        self.edit_ready().filter(|r| r.2).map(|r| (r.0, r.1))
+    }
+
+    /// The buffer nerd's editor holds for the file the preview shows: its key, the path the tree shows it under, and
+    /// whether a view of its own covers it.
+    fn edit_ready(&self) -> Option<(PathBuf, PathBuf, bool)> {
         use crate::preview::{Kind, Lang};
         if !self.nerd_editor() || !self.preview_shown() || self.block_shows_editor() || self.edit_refused() {
             return None;
@@ -70,7 +91,7 @@ impl App {
         let text = !matches!(p.kind, Kind::Text { lang: Lang::Diff, .. } | Kind::Image { .. } | Kind::Binary { .. } | Kind::Dir(_) | Kind::Note(_));
         // A view of its own (a table, rendered markdown) stays until the file is opened to edit.
         let view = matches!(p.kind, Kind::Styled { .. }) && f.opened.as_ref() != Some(&shown.shown);
-        (p.path == shown.shown && text && !view && self.edits.contains_key(key)).then(|| key.clone())
+        (p.path == shown.shown && text && self.edits.contains_key(key)).then(|| (key.clone(), shown.shown.clone(), view))
     }
 
     /// The editor is on screen: its file, and the rows and columns of its text.
@@ -96,6 +117,16 @@ impl App {
             return Some(super::editor::ACCOUNT.into());
         }
         shown.file.as_ref().err().cloned()
+    }
+
+    /// With nerd's editor chosen, an editor pane left in the block under the preview still marks its unsaved files
+    /// `✎`: the line on top of the content that says whose marks those are and how to reach it.
+    pub(super) fn pane_editor_note(&self) -> Option<String> {
+        if !self.nerd_editor() || !self.preview_covers_editor() {
+            return None;
+        }
+        let n = self.files()?.editors.modified.values().flatten().collect::<std::collections::BTreeSet<_>>().len();
+        (n > 0).then(|| format!("An editor pane of this block has unsaved changes in {n} file{}, marked ✎. Back to editor in the tree's menu shows it.", if n == 1 { "" } else { "s" }))
     }
 
     /// The files with unsaved changes in nerd's editor, under every name a block shows them by: `✎` in the tree.
@@ -161,6 +192,7 @@ impl App {
             Some(Ok(b)) => {
                 let key = b.path.clone();
                 self.edits.entry(key.clone()).or_insert(*b);
+                self.git.ask(super::lifecycle::GitAsk::Committed(key.clone()));
                 Some(Ok(key))
             }
             Some(Err(why)) => Some(Err(why)),
@@ -196,7 +228,7 @@ impl App {
                 let c = f.carets.entry(key).or_default();
                 if let Some(l) = line {
                     c.go(b.clamp(Pos::new(l.saturating_sub(1) as usize, 0)), false);
-                    c.top = c.pos.line.saturating_sub(rows / 2);
+                    (c.top, c.sub) = (c.pos.line.saturating_sub(rows / 2), 0);
                 }
             }
             Err(_) if self.focus == Focus::Edit => self.focus = Focus::Tree,
@@ -206,11 +238,15 @@ impl App {
 
     /// Runs `f` on the shown buffer and this block's caret on it, with the text's rows and columns, then keeps the
     /// caret in sight and every other block's caret on that buffer in its place.
-    fn with_edit<R>(&mut self, f: impl FnOnce(&mut Buffer, &mut Caret, usize) -> R) -> Option<R> {
+    pub(super) fn with_edit<R>(&mut self, f: impl FnOnce(&mut Buffer, &mut Caret, usize) -> R) -> Option<R> {
         let (key, rows, cols) = self.edit_view()?;
+        let wrap = self.edit_wrap(cols);
         let App { edits, spaces, active, .. } = self;
         let b = edits.get_mut(&key)?;
         let c = spaces.get_mut(*active)?.files.carets.entry(key.clone()).or_default();
+        c.wrap = wrap;
+        // the text may be another since this caret was last in it
+        (c.pos, c.anchor) = (b.clamp(c.pos), c.anchor.map(|a| b.clamp(a)));
         let out = f(b, c, rows);
         *c = Caret { pos: b.clamp(c.pos), anchor: c.anchor.map(|a| b.clamp(a)), ..*c };
         c.follow(b, rows, cols);
@@ -230,8 +266,47 @@ impl App {
         Some(out)
     }
 
+    /// The columns long lines wrap at in a text `cols` wide (the caret needs one after the last), as Wrap long lines says.
+    pub(crate) fn edit_wrap(&self, cols: usize) -> Option<usize> {
+        self.cfg.preview_wrap.then(|| cols.saturating_sub(1).max(1))
+    }
+
+    /// Something the status line says for a moment.
+    pub(super) fn say(&mut self, key: PathBuf, what: String) {
+        self.edit_said = Some((key, what, Some(Instant::now() + SAID)));
+        self.dirty = true;
+    }
+
+    /// Moves the caret to where `f` says, with `shift` selecting on the way.
+    fn edit_go(&mut self, shift: bool, f: impl FnOnce(&Buffer, &Caret) -> Pos) {
+        self.with_edit(|b, c, _| {
+            b.seal();
+            let to = f(b, c);
+            c.go(to, shift);
+            c.want = None;
+        });
+    }
+
+    /// Deletes the selection, else from where `f` says to the caret, on either side of it.
+    fn edit_delete(&mut self, f: impl FnOnce(&Buffer, Pos) -> Pos) {
+        self.with_edit(|b, c, _| {
+            let (a, z) = c.selection().unwrap_or_else(|| (f(b, c.pos), c.pos));
+            let end = b.edit(a, z, "", c.pos, false);
+            c.go(end, false);
+            c.want = None;
+        });
+    }
+
+    /// Comments the lines out or back in, or says the file's kind has no comments nerd knows.
+    fn edit_comment(&mut self) {
+        let Some(key) = self.edit_shown() else { return };
+        if self.with_edit(|b, c, _| b.comment(c)) == Some(false) {
+            self.say(key, "no comments known for this kind of file".into());
+        }
+    }
+
     /// Puts `text` in place of the selection, or at the caret.
-    fn edit_insert(&mut self, text: &str, typed: bool) {
+    pub(super) fn edit_insert(&mut self, text: &str, typed: bool) {
         self.with_edit(|b, c, _| {
             let (a, z) = c.selection().unwrap_or((c.pos, c.pos));
             let end = b.edit(a, z, text, c.pos, typed && a == z);
@@ -249,28 +324,21 @@ impl App {
             }
             return;
         }
+        if self.find_key(k) {
+            return;
+        }
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let command = k.modifiers.contains(KeyModifiers::SUPER);
+        let line_start = |b: &Buffer, p: Pos| if p.col == 0 { b.left(p) } else { Pos::new(p.line, 0) };
+        let line_end = |b: &Buffer, p: Pos| if p.col >= b.line_len(p.line) { b.right(p) } else { Pos::new(p.line, b.line_len(p.line)) };
         if let Some(c) = chord(&k) {
-            let shift = k.modifiers.contains(KeyModifiers::SHIFT);
             // Ghostty sends Command + Left, Right and Backspace as Control + A, E and U, as Mac text fields take them.
-            let command = k.modifiers.contains(KeyModifiers::SUPER);
             match c {
                 'a' if command => self.edit_select_all(),
-                'a' | 'e' if !command => {
-                    self.with_edit(|b, cr, _| {
-                        b.seal();
-                        let l = cr.pos.line;
-                        cr.go(Pos::new(l, if c == 'a' { 0 } else { b.line_len(l) }), shift);
-                        cr.want = None;
-                    });
-                }
-                'u' if !command => {
-                    self.with_edit(|b, c, _| {
-                        let (a, z) = c.selection().unwrap_or_else(|| (if c.pos.col == 0 { b.left(c.pos) } else { Pos::new(c.pos.line, 0) }, c.pos));
-                        let end = b.edit(a, z, "", c.pos, false);
-                        c.go(end, false);
-                        c.want = None;
-                    });
-                }
+                'a' if !command => self.edit_go(shift, |b, c| b.home(c.pos)),
+                'e' if !command => self.edit_go(shift, |b, c| Pos::new(c.pos.line, b.line_len(c.pos.line))),
+                'u' if !command => self.edit_delete(line_start),
+                'k' if !command => self.edit_delete(line_end),
                 's' => self.edit_save(),
                 'z' if shift => self.edit_redo(),
                 'z' => self.edit_undo(),
@@ -278,82 +346,106 @@ impl App {
                 'c' => self.edit_copy(false),
                 'x' => self.edit_copy(true),
                 'v' => self.edit_paste_clipboard(),
+                'f' => self.edit_act(Action::EditFind),
+                'r' if !command => self.edit_act(Action::EditReplace),
+                'g' if command => self.edit_act(if shift { Action::EditFindPrev } else { Action::EditFindNext }),
+                'g' => self.edit_act(Action::EditGoLine),
+                'd' => self.edit_act(Action::EditDuplicate),
+                // without the kitty protocol Control + / arrives as Control + 7
+                '/' | '7' => self.edit_act(Action::EditComment),
                 _ => {}
             }
             return;
         }
-        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
-        // Command with an arrow or Backspace as in a Mac text field: the line's ends, the file's ends, the line up to the caret
-        let command = k.modifiers.contains(KeyModifiers::SUPER);
+        // Option or Control with an arrow or a delete: by words; Option with up and down: the lines themselves.
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let word = alt || k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
-            KeyCode::Backspace if command => {
-                self.with_edit(|b, c, _| {
-                    let (a, z) = c.selection().unwrap_or_else(|| (if c.pos.col == 0 { b.left(c.pos) } else { Pos::new(c.pos.line, 0) }, c.pos));
-                    let end = b.edit(a, z, "", c.pos, false);
-                    c.go(end, false);
-                    c.want = None;
-                });
+            // Ghostty sends Option + Left and Right as ESC b and ESC f, as a shell takes them.
+            KeyCode::Char('b') if alt => self.edit_go(shift, |b, c| b.word_left(c.pos)),
+            KeyCode::Char('f') if alt => self.edit_go(shift, |b, c| b.word_right(c.pos)),
+            KeyCode::Left if word => self.edit_go(shift, |b, c| b.word_left(c.pos)),
+            KeyCode::Right if word => self.edit_go(shift, |b, c| b.word_right(c.pos)),
+            KeyCode::Up | KeyCode::Down if alt && shift => {
+                self.with_edit(|b, c, _| b.duplicate(c, k.code == KeyCode::Up));
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if command => {
-                self.with_edit(|b, c, _| {
-                    b.seal();
-                    let to = match k.code {
-                        KeyCode::Left => Pos::new(c.pos.line, 0),
-                        KeyCode::Right => Pos::new(c.pos.line, b.line_len(c.pos.line)),
-                        KeyCode::Up => Pos::new(0, 0),
-                        _ => b.end(),
-                    };
-                    c.go(to, shift);
-                    c.want = None;
-                });
+            KeyCode::Up | KeyCode::Down if alt => {
+                self.with_edit(|b, c, _| b.move_lines(c, k.code == KeyCode::Down));
             }
+            KeyCode::Backspace if word => self.edit_delete(|b, p| b.word_left(p)),
+            KeyCode::Delete if word => self.edit_delete(|b, p| b.word_right(p)),
+            // Command with an arrow or Backspace as in a Mac text field: the line's ends, the file's ends, the line up to the caret
+            KeyCode::Backspace if command => self.edit_delete(line_start),
+            KeyCode::Left if command => self.edit_go(shift, |b, c| b.home(c.pos)),
+            KeyCode::Right if command => self.edit_go(shift, |b, c| Pos::new(c.pos.line, b.line_len(c.pos.line))),
+            KeyCode::Up if command => self.edit_go(shift, |_, _| Pos::default()),
+            KeyCode::Down if command => self.edit_go(shift, |b, _| b.end()),
+            KeyCode::Home if word => self.edit_go(shift, |_, _| Pos::default()),
+            KeyCode::End if word => self.edit_go(shift, |b, _| b.end()),
+            KeyCode::Home => self.edit_go(shift, |b, c| b.home(c.pos)),
+            KeyCode::End => self.edit_go(shift, |b, c| Pos::new(c.pos.line, b.line_len(c.pos.line))),
+            KeyCode::Left => self.edit_go(shift, |b, c| c.selection().filter(|_| !shift).map_or_else(|| b.left(c.pos), |s| s.0)),
+            KeyCode::Right => self.edit_go(shift, |b, c| c.selection().filter(|_| !shift).map_or_else(|| b.right(c.pos), |s| s.1)),
+            KeyCode::F(3) => self.find_step(shift),
             KeyCode::Esc => {
-                let selected = self.with_edit(|_, c, _| c.anchor.take().is_some()).unwrap_or(false);
-                if !selected {
+                let selected = self.with_edit(|_, c, _| {
+                    let some = c.selection().is_some();
+                    c.anchor = None;
+                    some
+                });
+                let selected = selected.unwrap_or(false);
+                if !selected && self.finder().is_some() {
+                    self.find_close();
+                } else if !selected {
                     self.edit_leave();
                 }
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                 self.with_edit(|b, c, rows| {
                     b.seal();
-                    let sel = c.selection().filter(|_| !shift);
-                    let want = c.want.unwrap_or_else(|| b.col_of(c.pos));
+                    let want = c.aim(b);
                     let page = rows.max(1) as isize;
-                    let to = match k.code {
-                        KeyCode::Left => sel.map_or_else(|| b.left(c.pos), |s| s.0),
-                        KeyCode::Right => sel.map_or_else(|| b.right(c.pos), |s| s.1),
-                        KeyCode::Up => b.vertical(c.pos, -1, want),
-                        KeyCode::Down => b.vertical(c.pos, 1, want),
-                        KeyCode::PageUp => b.vertical(c.pos, -page, want),
-                        KeyCode::PageDown => b.vertical(c.pos, page, want),
-                        KeyCode::Home => Pos::new(c.pos.line, 0),
-                        _ => Pos::new(c.pos.line, b.line_len(c.pos.line)),
+                    let n = match k.code {
+                        KeyCode::Up => -1,
+                        KeyCode::Down => 1,
+                        KeyCode::PageUp => -page,
+                        _ => page,
                     };
-                    let vertical = matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown);
+                    let to = c.vertical(b, n, want);
                     c.go(to, shift);
-                    c.want = vertical.then_some(want);
+                    c.want = Some(want);
                 });
             }
             KeyCode::Enter => {
-                let lead = self.with_edit(|b, c, _| b.leading(c.selection().map_or(c.pos, |s| s.0).line)).unwrap_or_default();
-                self.edit_insert(&format!("\n{lead}"), false);
+                self.with_edit(|b, c, _| b.enter(c));
             }
+            KeyCode::BackTab => self.edit_act(Action::EditOutdent),
+            KeyCode::Tab if shift => self.edit_act(Action::EditOutdent),
             KeyCode::Tab => {
-                let indent = self.with_edit(|b, _, _| b.indent()).unwrap_or("    ");
-                self.edit_insert(indent, false);
+                // a selection over a line's end moves its lines; within a line it gives way, as to any key
+                let lines = self.with_edit(|b, c, _| c.selection().is_some_and(|(a, z)| a.line != z.line).then(|| b.shift_lines(c, false)).is_some());
+                if lines == Some(false) {
+                    let indent = self.with_edit(|b, _, _| b.indent()).unwrap_or_default();
+                    self.edit_insert(&indent, false);
+                }
             }
-            KeyCode::Backspace | KeyCode::Delete => {
-                let back = k.code == KeyCode::Backspace;
-                self.with_edit(|b, c, _| {
-                    let (a, z) = c.selection().unwrap_or_else(|| if back { (b.left(c.pos), c.pos) } else { (c.pos, b.right(c.pos)) });
-                    let end = b.edit(a, z, "", c.pos, false);
-                    c.go(end, false);
-                    c.want = None;
-                });
-            }
-            KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Backspace => self.edit_delete(|b, p| b.back(p)),
+            KeyCode::Delete => self.edit_delete(|b, p| b.right(p)),
+            KeyCode::Char(ch) if !alt => {
                 let mut tmp = [0u8; 4];
-                self.edit_insert(ch.encode_utf8(&mut tmp), true);
+                let text = ch.encode_utf8(&mut tmp);
+                let out = self.with_edit(|b, c, _| {
+                    let from = b.close_at(c.pos, ch);
+                    let steps = c.selection().is_none() && from != c.pos;
+                    if steps {
+                        let end = b.edit(from, c.pos, text, c.pos, false);
+                        c.go(end, false);
+                    }
+                    steps
+                });
+                if out == Some(false) {
+                    self.edit_insert(text, true);
+                }
             }
             _ => {}
         }
@@ -371,6 +463,9 @@ impl App {
     /// editor is not on screen.
     pub(super) fn edit_paste(&mut self, s: &str) {
         if self.edit_view().is_none() {
+            return;
+        }
+        if self.find_paste(s) {
             return;
         }
         let text = s.replace("\r\n", "\n").replace('\r', "\n");
@@ -653,11 +748,7 @@ impl App {
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         let (x, y) = (ev.column, ev.row);
         let point = |b: &Buffer, c: &Caret| {
-            let gut = crate::edit::gutter(b);
-            let row = y.saturating_sub(r.y) as usize;
-            let line = (c.top + row).min(b.lines.len() - 1);
-            let col = c.left + x.saturating_sub(r.x + gut) as usize;
-            Pos::new(line, b.at_col(line, col))
+            c.under(b, y.saturating_sub(r.y) as usize, x.saturating_sub(r.x + crate::edit::gutter(b)) as usize)
         };
         match ev.kind {
             M::Down(MouseButton::Left) => {
@@ -667,13 +758,19 @@ impl App {
                 self.focus = Focus::Edit;
                 self.view.tree.clear_selection();
                 self.edit_drag = true;
+                if let Some(f) = self.edit_find.as_mut() {
+                    f.keys = false;
+                }
                 let last = self.edit_click;
                 let p = self.with_edit(|b, c, _| {
                     b.seal();
                     point(b, c)
                 });
                 let Some(p) = p else { return true };
+                // a click on a line's number takes the line
+                let number = self.edit_shown().and_then(|k| self.edits.get(&k)).is_some_and(|b| x < r.x + crate::edit::gutter(b));
                 let n = match last {
+                    _ if number => 3,
                     Some((q, when, n)) if q == p && when.elapsed() <= CLICKS => n % 3 + 1,
                     _ => 1,
                 };
@@ -695,9 +792,9 @@ impl App {
                 self.with_edit(|b, c, rows| {
                     // past the edges the view scrolls
                     if y < r.y {
-                        c.top = c.top.saturating_sub(1);
+                        c.scroll(b, -1, rows);
                     } else if y >= r.y + rows as u16 {
-                        c.top = (c.top + 1).min(b.lines.len() - 1);
+                        c.scroll(b, 1, rows);
                     }
                     let p = point(b, c);
                     c.go(p, true);
@@ -707,14 +804,16 @@ impl App {
             M::ScrollUp | M::ScrollDown | M::ScrollLeft | M::ScrollRight => {
                 let (rows, cols) = self.edit_view().map_or((0, 0), |(_, r, c)| (r, c));
                 let Some(key) = self.edit_shown() else { return true };
+                let wrap = self.edit_wrap(cols);
                 let (Some(b), Some(c)) = (self.edits.get(&key), self.spaces.get_mut(self.active).map(|s| s.files.carets.entry(key.clone()).or_default())) else { return true };
                 let sideways = matches!(ev.kind, M::ScrollLeft | M::ScrollRight) || shift;
                 let back = matches!(ev.kind, M::ScrollUp | M::ScrollLeft);
+                c.wrap = wrap;
                 if sideways {
-                    let widest = b.lines.iter().map(|l| crate::edit::col_of(&l.text, usize::MAX)).max().unwrap_or(0);
-                    c.left = if back { c.left.saturating_sub(4) } else { (c.left + 4).min(widest.saturating_sub(cols.saturating_sub(1))) };
+                    let most = if wrap.is_some() { 0 } else { crate::edit::rows::widest(b).saturating_sub(cols.saturating_sub(1)) };
+                    c.left = if back { c.left.saturating_sub(4) } else { (c.left + 4).min(most) };
                 } else {
-                    c.top = if back { c.top.saturating_sub(3) } else { (c.top + 3).min(b.lines.len().saturating_sub(rows.max(1))) };
+                    c.scroll(b, if back { -3 } else { 3 }, rows);
                 }
                 self.dirty = true;
             }
@@ -729,7 +828,7 @@ impl App {
         let Some(key) = self.edit_shown() else { return Overlay::None };
         let Some(b) = self.edits.get(&key) else { return Overlay::None };
         let selected = self.files().and_then(|f| f.carets.get(&key)).is_some_and(|c| c.selection().is_some());
-        let items = super::commands::grouped(vec![
+        let mut groups = vec![
             vec![Item::new("Undo", Action::EditUndo).key("⌃+Z").enabled(b.can_undo()), Item::new("Redo", Action::EditRedo).key("⌃+Y").enabled(b.can_redo())],
             vec![
                 Item::new("Cut", Action::EditCut).key("⌃+X"),
@@ -737,6 +836,23 @@ impl App {
                 Item::new("Paste", Action::EditPaste).key("⌃+V"),
                 Item::new("Select all", Action::EditSelectAll).key("⌘+A"),
             ],
+            vec![
+                Item::new("Find…", Action::EditFind).key("⌃+F"),
+                Item::new("Replace…", Action::EditReplace).key("⌃+R"),
+                Item::new("Go to line…", Action::EditGoLine).key("⌃+G"),
+            ],
+        ];
+        groups.extend(self.find_items());
+        groups.extend([
+            vec![
+                Item::new("Indent lines", Action::EditIndent),
+                Item::new("Unindent lines", Action::EditOutdent).key("shift+tab"),
+                Item::new("Comment lines", Action::EditComment).key("⌃+/"),
+                Item::new("Duplicate lines", Action::EditDuplicate).key("⌃+D"),
+                Item::new("Move lines up", Action::EditLinesUp).key("⌥+↑"),
+                Item::new("Move lines down", Action::EditLinesDown).key("⌥+↓"),
+            ],
+            vec![Item::new(if self.cfg.preview_wrap { "Don't wrap long lines" } else { "Wrap long lines" }, Action::TreeWrap)],
             vec![Item::new("Save", Action::EditSave).key("⌃+S").enabled(b.dirty() && b.saving.is_none()), Item::new("Discard changes", Action::EditDiscard).enabled(b.dirty() && b.saving.is_none())],
             match b.bar {
                 Some(Bar::Changed) => vec![Item::new("Take from disk", Action::EditTakeDisk), Item::new("Keep mine", Action::EditKeepMine)],
@@ -744,7 +860,7 @@ impl App {
                 None => Vec::new(),
             },
         ]);
-        Overlay::Menu(Menu::new(items, at), MenuCtx::Edit)
+        Overlay::Menu(Menu::new(super::commands::grouped(groups), at), MenuCtx::Edit)
     }
 
     /// An item of the editor's menu, or Save and Discard changes from the block's.
@@ -760,7 +876,17 @@ impl App {
             Action::EditDiscard | Action::EditTakeDisk => self.edit_discard(),
             Action::EditKeepMine => self.edit_keep_mine(),
             Action::EditSaveAgain => self.edit_save_again(),
-            _ => {}
+            Action::EditIndent | Action::EditOutdent => {
+                self.with_edit(|b, c, _| b.shift_lines(c, a == Action::EditOutdent));
+            }
+            Action::EditComment => self.edit_comment(),
+            Action::EditDuplicate => {
+                self.with_edit(|b, c, _| b.duplicate(c, false));
+            }
+            Action::EditLinesUp | Action::EditLinesDown => {
+                self.with_edit(|b, c, _| b.move_lines(c, a == Action::EditLinesDown));
+            }
+            _ => self.seek_act(a),
         }
     }
 }
@@ -1262,6 +1388,144 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_click_on_the_text_of_a_view_opens_the_file_to_edit_and_a_drag_only_selects() {
+        let (mut app, dir, _w) = edit_app("edit-view-click", &[("t.csv", "a,b\n1,2\n")]);
+        app.builtins = true;
+        app.tree_mut().unwrap().select_path(&dir.join("t.csv"));
+        until(&mut app, "the table", |a| a.tree().and_then(|t| t.shown_preview()).is_some_and(|p| matches!(p.kind, crate::preview::Kind::Styled { .. })));
+        frame(&mut app);
+        let r = app.view.preview_rect.expect("the view is drawn");
+        let r = Rect { y: r.y + 2, ..r };
+        let at = |app: &mut App, kind, dx: u16| app.mouse(MouseEvent { kind, column: r.x + 1 + dx, row: r.y, modifiers: KeyModifiers::NONE }, app.screen);
+        at(&mut app, MouseEventKind::Down(MouseButton::Left), 0);
+        at(&mut app, MouseEventKind::Drag(MouseButton::Left), 2);
+        at(&mut app, MouseEventKind::Up(MouseButton::Left), 2);
+        assert_eq!(app.edit_shown(), None, "a drag selects the view's text");
+        at(&mut app, MouseEventKind::Down(MouseButton::Right), 0);
+        at(&mut app, MouseEventKind::Up(MouseButton::Right), 0);
+        app.overlay = Overlay::None;
+        assert_eq!(app.edit_shown(), None, "a right click opens its menu");
+        at(&mut app, MouseEventKind::Down(MouseButton::Left), 0);
+        at(&mut app, MouseEventKind::Up(MouseButton::Left), 0);
+        until(&mut app, "the editor", |a| a.edit_shown().is_some());
+        assert_eq!(app.focus, Focus::Edit, "the keys go to the text");
+        frame(&mut app);
+        typed(&mut app, "x");
+        assert_eq!(text(&app), b"a,b\nx1,2\n", "typed at the line of the row clicked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option_and_shift_move_select_and_delete_by_words_and_leave_the_editor_only_after_the_prefix() {
+        let (mut app, dir, mut pane) = edit_app("edit-words", &[("a.txt", "one two three\n")]);
+        shows(&mut app, &dir, "a.txt");
+        click(&mut app, 0, 0, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Right, KeyModifiers::ALT);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 3));
+        key(&mut app, KeyCode::Char('f'), KeyModifiers::ALT);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 7), "as Ghostty sends Option + Right");
+        key(&mut app, KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!((app.focus, app.caret().unwrap().selection()), (Focus::Edit, Some((Pos::new(0, 4), Pos::new(0, 7)))));
+        key(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(text(&app), b"one  three\n");
+        key(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(text(&app), b" three\n", "the blanks with the word");
+        key(&mut app, KeyCode::Delete, KeyModifiers::ALT);
+        key(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(text(&app), b"", "Control + K at a line's end takes its break");
+        key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_ne!(app.focus, Focus::Edit, "the prefix and an arrow go to the next area");
+        assert_eq!(written(&mut pane), Vec::<u8>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_moves_the_selections_lines_and_the_line_keys_reach_the_text() {
+        let (mut app, dir, _w) = edit_app("edit-lines", &[("a.rs", "fn a() {\n    b\n}\n")]);
+        shows(&mut app, &dir, "a.rs");
+        click(&mut app, 1, 5, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(text(&app), b"fn a() {\n        b\n    }\n");
+        key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(text(&app), b"fn a() {\n    b\n}\n");
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.edit_click = None;
+        click(&mut app, 1, 5, KeyModifiers::NONE);
+        key(&mut app, KeyCode::Char('7'), KeyModifiers::CONTROL);
+        assert_eq!(text(&app), b"fn a() {\n    // b\n}\n", "Control + / as a terminal sends it");
+        key(&mut app, KeyCode::Char('.'), KeyModifiers::CONTROL);
+        assert_eq!(text(&app), b"fn a() {\n    b\n}\n", "and on the Russian layout");
+        key(&mut app, KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(text(&app), b"fn a() {\n    b\n    b\n}\n");
+        key(&mut app, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(text(&app), b"fn a() {\n    b\n}\n    b\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_lines_wrap_as_the_setting_says_and_a_click_lands_on_the_row_drawn() {
+        let long = format!("{}end\nlast\n", "word ".repeat(60));
+        let (mut app, dir, _w) = edit_app("edit-wrap", &[("a.txt", &long)]);
+        app.cfg.preview_wrap = true;
+        shows(&mut app, &dir, "a.txt");
+        frame(&mut app);
+        click(&mut app, 1, 0, KeyModifiers::NONE);
+        let c = app.caret().unwrap();
+        assert!(c.pos.line == 0 && c.pos.col > 5 && c.pos.col % 5 == 0, "the second row starts at a word: {:?}", c.pos);
+        key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.caret().unwrap().pos, Pos::new(0, 0), "up by a row, not by a line");
+        let s = frame(&mut app);
+        assert!(s.contains("word end") && s.contains("last"), "the whole line is in view: {s}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_caret_left_past_the_end_of_a_text_that_shrank_is_brought_back_before_it_acts() {
+        let (mut app, dir, _w) = edit_app("edit-stale", &[("a.rs", "one\ntwo\n")]);
+        shows(&mut app, &dir, "a.rs");
+        click(&mut app, 0, 0, KeyModifiers::NONE);
+        let key = app.edit_shown().unwrap();
+        for a in [Action::EditComment, Action::EditDuplicate, Action::EditLinesUp, Action::EditIndent, Action::EditOutdent] {
+            app.spaces[0].files.carets.insert(key.clone(), Caret { anchor: Some(Pos::new(90, 7)), ..Caret::at(Pos::new(100, 3)) });
+            app.run_action(a, &MenuCtx::Edit);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_shows_in_the_editor_at_once() {
+        let (mut app, dir, _w) = edit_app("edit-json", &[("a.json", "{\"a\": 1}\n")]);
+        app.builtins = true;
+        shows(&mut app, &dir, "a.json");
+        std::thread::sleep(Duration::from_millis(100));
+        app.take_results();
+        frame(&mut app);
+        click(&mut app, 0, 1, KeyModifiers::NONE);
+        typed(&mut app, " ");
+        assert_eq!(text(&app), b"{ \"a\": 1}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lines_that_differ_from_the_last_commit_are_marked_as_they_are_typed() {
+        if !crate::git::tests::git_available() {
+            return;
+        }
+        let (mut app, _tmp, _w) = edit_app("edit-marks", &[]);
+        let dir = crate::git::tests::init_repo("edit-marks").canonicalize().unwrap();
+        app.spaces[0].cwd = dir.clone();
+        frame(&mut app);
+        shows(&mut app, &dir, "README.md");
+        click(&mut app, 0, 4, KeyModifiers::NONE);
+        typed(&mut app, "\nnew");
+        until(&mut app, "the mark", |a| frame(a).contains("2▎new"));
+        assert!(frame(&mut app).contains("1 test"), "the committed line has none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_editors_menu_names_its_keys_and_acts_like_them() {
         let (mut app, dir, _w) = edit_app("edit-menu", &[("a.txt", "abc\n")]);
         shows(&mut app, &dir, "a.txt");
@@ -1271,7 +1535,7 @@ pub(super) mod tests {
         app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Right), column: r.x + 4, row: r.y, modifiers: KeyModifiers::NONE }, app.screen);
         assert!(matches!(app.overlay, Overlay::Menu(_, MenuCtx::Edit)), "the editor's menu");
         let rows = menu_rows(std::mem::replace(&mut app.overlay, Overlay::None));
-        assert_eq!(rows, ["Undo [⌃+Z]", "~Redo [⌃+Y]", "Cut [⌃+X]", "~Copy [⌃+C]", "Paste [⌃+V]", "Select all [⌘+A]", "Save [⌃+S]", "Discard changes"]);
+        assert_eq!(rows, ["Undo [⌃+Z]", "~Redo [⌃+Y]", "Cut [⌃+X]", "~Copy [⌃+C]", "Paste [⌃+V]", "Select all [⌘+A]", "Find… [⌃+F]", "Replace… [⌃+R]", "Go to line… [⌃+G]", "Indent lines", "Unindent lines [shift+tab]", "Comment lines [⌃+/]", "Duplicate lines [⌃+D]", "Move lines up [⌥+↑]", "Move lines down [⌥+↓]", "Wrap long lines", "Save [⌃+S]", "Discard changes"]);
         app.run_action(Action::EditDiscard, &MenuCtx::Edit);
         assert_eq!(text(&app), b"abc\n", "Discard changes");
         app.run_action(Action::EditUndo, &MenuCtx::Edit);

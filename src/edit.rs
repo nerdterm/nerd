@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::preview::{Carry, Lang};
 
+pub mod find;
+pub mod marks;
+pub mod ops;
+pub mod rows;
+
 /// The largest file nerd's editor takes.
 pub const MAX: u64 = 4 * 1024 * 1024;
 // ceiling: history keeps 10 000 steps and 64 MiB of text per buffer, the oldest dropped; the way past is history on disk.
@@ -208,11 +213,14 @@ impl Pos {
 pub struct Caret {
     pub pos: Pos,
     pub anchor: Option<Pos>,
-    /// The first line drawn and the first column.
+    /// The first line drawn, the first of its rows while lines wrap, and the first column.
     pub top: usize,
+    pub sub: usize,
     pub left: usize,
     /// The column up and down aim for, kept across short lines.
     pub want: Option<usize>,
+    /// The columns long lines wrap at, as the view last was; None: they run past its edge.
+    pub wrap: Option<usize>,
 }
 
 impl Caret {
@@ -236,30 +244,12 @@ impl Caret {
         self.pos = to;
     }
 
-    /// Scrolls so the caret is in a view of `rows` lines and `cols` columns of text.
-    pub fn follow(&mut self, b: &Buffer, rows: usize, cols: usize) {
-        if self.pos.line < self.top {
-            self.top = self.pos.line;
-        } else if rows > 0 && self.pos.line >= self.top + rows {
-            self.top = self.pos.line + 1 - rows;
-        }
-        let x = b.col_of(self.pos);
-        if x < self.left {
-            self.left = x;
-        } else if cols > 0 && x >= self.left + cols {
-            self.left = x + 1 - cols;
-        }
-        // a caret that fits unscrolled shows the lines from their start: after a wider view or a reload too
-        if x < cols {
-            self.left = 0;
-        }
-    }
-
     /// After `change` to its buffer elsewhere: the caret and its anchor keep their place in the text, inside it.
     pub fn shift(&mut self, change: Change, b: &Buffer) {
         self.pos = b.clamp(shifted(self.pos, change));
         self.anchor = self.anchor.map(|a| b.clamp(shifted(a, change)));
         self.top = self.top.min(b.lines.len().saturating_sub(1));
+        self.sub = 0;
     }
 }
 
@@ -346,7 +336,14 @@ pub struct Buffer {
     pub mode: u32,
     /// Whether the text of a serial is the text `disk` holds, kept so a frame does not hash the file again.
     same: std::cell::Cell<Option<(u64, Stamp, bool)>>,
+    /// The file's text in the last commit, and the marks against it of the text of a serial.
+    committed: Option<String>,
+    marked: std::cell::RefCell<Option<Marked>>,
+    /// The file's indent, read off the text at its first use: read again later, lines just shifted would change it.
+    unit: std::cell::OnceCell<String>,
 }
+
+type Marked = (u64, std::sync::Arc<Vec<(usize, marks::Mark)>>);
 
 /// What the bar over an unsaved buffer says happened to its file on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,7 +386,7 @@ impl Buffer {
     pub fn from_lines(path: PathBuf, lines: Vec<Line>, bom: bool, disk: Stamp) -> Buffer {
         let lang = crate::preview::lang_of(&path, lines.first().map_or("", |l| l.text.as_str()));
         let base = serial();
-        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None, mode: 0o600, same: Default::default() };
+        let mut b = Buffer { path, lines, bom, disk, lang, carries: Vec::new(), steps: VecDeque::new(), at: 0, base, saved: Some(base), history: 0, typing: None, change: None, saving: None, bar: None, checked: None, mode: 0o600, same: Default::default(), committed: None, marked: Default::default(), unit: Default::default() };
         b.rescan(0);
         b
     }
@@ -551,11 +548,6 @@ impl Buffer {
         self.slice(a, b).iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
     }
 
-    /// Indent: a tab when a line of the file starts with one, else four spaces.
-    pub fn indent(&self) -> &'static str {
-        if self.lines.iter().any(|l| l.text.starts_with('\t')) { "\t" } else { "    " }
-    }
-
     /// The leading blanks of line `i`, which Enter carries to the new line.
     pub fn leading(&self, i: usize) -> String {
         self.lines.get(i).map(|l| l.text.chars().take_while(|c| *c == ' ' || *c == '\t').collect()).unwrap_or_default()
@@ -564,11 +556,6 @@ impl Buffer {
     /// The columns before `p` on its line, tabs to the next multiple of `TAB`.
     pub fn col_of(&self, p: Pos) -> usize {
         self.lines.get(p.line).map_or(0, |l| col_of(&l.text, p.col))
-    }
-
-    /// The character on line `i` at column `x`, as a click there lands.
-    pub fn at_col(&self, i: usize, x: usize) -> usize {
-        self.lines.get(i).map_or(0, |l| at_col(&l.text, x))
     }
 
     /// The word around `p`: letters, digits and `_`; else the one character there.
@@ -602,12 +589,6 @@ impl Buffer {
         } else {
             p
         }
-    }
-
-    /// `n` lines down (or up, negative) at column `want`.
-    pub fn vertical(&self, p: Pos, n: isize, want: usize) -> Pos {
-        let line = p.line.saturating_add_signed(n).min(self.lines.len() - 1);
-        Pos::new(line, self.at_col(line, want))
     }
 
     /// Replaces the text from `a` to `b` with `text` (line breaks as `\n`, each new one the file's usual); the caret
@@ -676,6 +657,7 @@ impl Buffer {
         let (new, bom) = parse(bytes)?;
         self.seal();
         self.bar = None;
+        self.unit.take();
         // Only what differs goes into history: an appended line costs that line, not the file twice.
         let (len, new_len) = (self.lines.len(), new.len());
         let head = self.lines.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -873,10 +855,21 @@ pub fn text_rows(area: ratatui::layout::Rect) -> usize {
     area.height.saturating_sub(1) as usize
 }
 
-/// Draws `b` in `area` as caret `c` sees it: line numbers, the text in the preview's colours, the selection, and
-/// `foot` on the last row. Returns where the terminal's cursor goes while `focused` and the caret is in view.
-pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b: &Buffer, c: &Caret, focused: bool, foot: &str, theme: &crate::render::Theme) -> Option<(u16, u16)> {
-    use ratatui::style::Style;
+/// What the view shows over the text besides the caret and the selection.
+#[derive(Default)]
+pub struct Over<'a> {
+    /// The text has the keys.
+    pub focused: bool,
+    /// Where the matches of Find start, in order, and their length in characters.
+    pub hits: &'a [Pos],
+    pub len: usize,
+}
+
+/// Draws `b` in `area` as caret `c` sees it: line numbers with the marks against the last commit, the text in the
+/// preview's colours, the matches, the selection, and `foot` on the last row. Returns where the terminal's cursor goes
+/// while the text has the keys and the caret is in view.
+pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b: &Buffer, c: &Caret, over: &Over, foot: &str, theme: &crate::render::Theme) -> Option<(u16, u16)> {
+    use ratatui::style::{Modifier, Style};
     let area = area.intersection(cells.area);
     let w = area.width as usize;
     if w == 0 || area.height == 0 {
@@ -887,29 +880,62 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
     let sel = c.selection();
     let chosen = |p: Pos| sel.is_some_and(|(s, e)| p >= s && p < e);
     let picked = |st: Style| st.bg(theme.fill).fg(theme.on_fill);
+    let found = |p: Pos| over.hits.partition_point(|h| *h <= p).checked_sub(1).is_some_and(|i| over.hits[i].line == p.line && p.col < over.hits[i].col + over.len);
+    let pair = if over.focused { b.pair(c.pos) } else { None };
+    let marks = b.marks();
+    let plain = Style::default().fg(theme.text);
     let mut cursor = None;
-    for row in 0..text_rows(area) {
-        let i = c.top + row;
-        let Some(line) = b.lines.get(i) else { break };
-        let y = area.y + row as u16;
-        cells.set_stringn(area.x, y, format!("{:>d$} ", i + 1, d = gut - 1), w, Style::default().fg(theme.faint));
+    let (mut row, rows) = (0, text_rows(area));
+    for (i, line) in b.lines.iter().enumerate().skip(c.top) {
+        if row >= rows {
+            break;
+        }
+        let starts = rows::starts(&line.text, c.wrap);
+        let sub = if i == c.top { c.sub.min(starts.len() - 1) } else { 0 };
+        let top = row;
+        // where the line's row `n` is drawn, while it is in view
+        let y_of = |n: usize| (n >= sub && top + n - sub < rows).then(|| area.y + (top + n - sub) as u16);
+        // the column a row starts at
+        let left_of = |n: usize| if c.wrap.is_some() { starts[n].1 } else { c.left };
+        row += starts.len() - sub;
+        // a wrapped row has no number of its own: the gutter counts file lines
+        if let Some(y) = y_of(0) {
+            let here = over.focused && c.pos.line == i;
+            cells.set_stringn(area.x, y, format!("{:>d$} ", i + 1, d = gut - 1), w, Style::default().fg(if here { theme.text } else { theme.faint }));
+        }
         if cols == 0 {
             continue;
         }
         let x0 = area.x + gut as u16;
-        let plain = Style::default().fg(theme.text);
+        if let Ok(m) = marks.binary_search_by_key(&i, |m| m.0) {
+            let (sign, colour, drawn) = match marks[m].1 {
+                marks::Mark::Added => ("▎", theme.ok, starts.len()),
+                marks::Mark::Changed => ("▎", theme.warn, starts.len()),
+                marks::Mark::Gone => ("▔", theme.bad, 1),
+            };
+            for y in (0..drawn).filter_map(y_of) {
+                cells.set_stringn(x0 - 1, y, sign, 1, Style::default().fg(colour));
+            }
+        }
         let runs = if line.text.len() > LONG { vec![(line.text.as_str(), plain)] } else { crate::preview::runs(&line.text, b.lang(), b.carry(i), theme) };
-        let (mut x, mut ch) = (0usize, 0usize);
+        let (mut x, mut ch, mut n) = (0usize, 0usize, 0usize);
         // Where the last character was drawn whole: a combining mark after it joins its cell.
-        let mut last = None;
-        for (seg, st) in runs {
+        let mut last: Option<(u16, u16)> = None;
+        'line: for (seg, st) in runs {
             for k in seg.chars() {
+                if starts.get(n + 1).is_some_and(|s| s.0 <= ch) {
+                    n += 1;
+                }
+                if top + n >= rows + sub {
+                    break 'line;
+                }
+                let left = left_of(n);
                 let wd = width(k, x);
                 if wd == 0 {
                     // ceiling: a cell holds its character and marks up to 32 bytes; more marks on one character are not drawn.
                     // A joiner or an emoji selector may widen what the terminal draws, so neither joins the cell.
                     if !matches!(k, '\u{200d}' | '\u{fe0f}')
-                        && let Some(cell) = last.and_then(|at| cells.cell_mut((at, y))).filter(|cell| cell.symbol().len() + k.len_utf8() <= 32)
+                        && let Some(cell) = last.and_then(|at| cells.cell_mut(at)).filter(|cell| cell.symbol().len() + k.len_utf8() <= 32)
                     {
                         let joined = format!("{}{k}", cell.symbol());
                         cell.set_symbol(&joined);
@@ -918,37 +944,51 @@ pub fn draw(cells: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, b:
                     continue;
                 }
                 last = None;
-                let st = if chosen(Pos::new(i, ch)) { picked(st) } else { st };
-                if x + wd > c.left && x < c.left + cols {
-                    let at = x0 + x.saturating_sub(c.left) as u16;
-                    let whole = x >= c.left && x + wd <= c.left + cols;
+                if let Some(y) = y_of(n)
+                    && x + wd > left
+                    && x < left + cols
+                {
+                    let p = Pos::new(i, ch);
+                    let st = if chosen(p) {
+                        picked(st)
+                    } else if found(p) {
+                        st.fg(theme.text).bg(theme.slab)
+                    } else if pair.is_some_and(|(q, r)| q == p || r == p) {
+                        st.fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    } else {
+                        st
+                    };
+                    let at = x0 + x.saturating_sub(left) as u16;
+                    let whole = x >= left && x + wd <= left + cols;
                     if k == '\t' || !whole {
-                        let n = (x + wd).min(c.left + cols) - x.max(c.left);
+                        let n = (x + wd).min(left + cols) - x.max(left);
                         cells.set_stringn(at, y, " ".repeat(n), n, st);
                     } else if crate::render::is_spoofing(k) {
                         cells.set_stringn(at, y, "·", 1, st.fg(theme.faint));
                     } else {
                         let mut tmp = [0u8; 4];
                         cells.set_stringn(at, y, k.encode_utf8(&mut tmp), wd, st);
-                        last = Some(at);
+                        last = Some((at, y));
                     }
                 }
                 x += wd;
                 ch += 1;
             }
         }
+        // the cell of the line's column `x` on its row `n`, while it is in view
+        let cell = |n: usize, x: usize| y_of(n).filter(|_| x >= left_of(n) && x < left_of(n) + cols).map(|y| (x0 + (x - left_of(n)) as u16, y));
         // a line break inside the selection shows as one cell after the text
-        if i + 1 < b.lines.len() && chosen(Pos::new(i, ch)) && x >= c.left && x < c.left + cols {
-            cells.set_stringn(x0 + (x - c.left) as u16, y, " ", 1, picked(plain));
+        if i + 1 < b.lines.len()
+            && chosen(Pos::new(i, b.line_len(i)))
+            && let Some((x, y)) = cell(starts.len() - 1, col_of(&line.text, usize::MAX))
+        {
+            cells.set_stringn(x, y, " ", 1, picked(plain));
         }
-        if focused && c.pos.line == i {
-            let at = b.col_of(c.pos);
-            if at >= c.left && at < c.left + cols {
-                cursor = Some((x0 + (at - c.left) as u16, y));
-            }
+        if over.focused && c.pos.line == i {
+            cursor = cell(rows::row_of(&starts, c.pos.col), b.col_of(c.pos));
         }
     }
-    cells.set_stringn(area.x, area.bottom() - 1, foot, w, Style::default().fg(if focused { theme.muted } else { theme.faint }));
+    cells.set_stringn(area.x, area.bottom() - 1, foot, w, Style::default().fg(if over.focused { theme.muted } else { theme.faint }));
     cursor
 }
 
@@ -1185,7 +1225,7 @@ pub(crate) mod tests {
         let b = buf("a\u{fe0f}b\u{200d}c\u{301}".as_bytes());
         let area = ratatui::layout::Rect::new(0, 0, 20, 3);
         let mut cells = ratatui::buffer::Buffer::empty(area);
-        draw(&mut cells, area, &b, &Caret::default(), false, "", &crate::render::Theme::dark());
+        draw(&mut cells, area, &b, &Caret::default(), &Over::default(), "", &crate::render::Theme::dark());
         let row: Vec<&str> = (2..5).map(|x| cells[(x, 0)].symbol()).collect();
         assert_eq!(row, ["a", "b", "c\u{301}"]);
     }
@@ -1431,7 +1471,7 @@ pub(crate) mod tests {
         let b = Buffer::from_bytes(PathBuf::from("/x/a.txt"), "e\u{301}a\u{200b}b".as_bytes(), Stamp::default()).unwrap();
         let area = ratatui::layout::Rect::new(0, 0, 20, 3);
         let mut cells = ratatui::buffer::Buffer::empty(area);
-        draw(&mut cells, area, &b, &Caret::default(), false, "", &crate::render::Theme::dark());
+        draw(&mut cells, area, &b, &Caret::default(), &Over::default(), "", &crate::render::Theme::dark());
         let row: Vec<&str> = (2..6).map(|x| cells[(x, 0)].symbol()).collect();
         assert_eq!(row, ["e\u{301}", "a", "·", "b"]);
     }

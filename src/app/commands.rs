@@ -852,6 +852,12 @@ impl App {
             Outcome::ViewAt(i) => self.pick_view(i),
             Outcome::Hide => self.close_tree(),
             Outcome::Unfold => self.fold_tree(false),
+            Outcome::PreviewClick(shown, row, of) => {
+                if let Some((key, p)) = self.edit_under_view() {
+                    let line = self.edits.get(&key).map(|b| b.source_line(&shown, row as f64 / of.max(1) as f64) as u32 + 1);
+                    self.edit_open(p, line);
+                }
+            }
             // An SVG is text to edit here, though a selection or Enter shows its picture.
             Outcome::OpenInEditor(p, line) if crate::preview::is_svg(&p) && p.is_file() => self.open_in_editor(p, line, false),
             Outcome::OpenInEditor(p, line) => self.open_chosen(p, line),
@@ -1641,6 +1647,7 @@ impl App {
             (Action::SearchAll, _) => return self.find_overlay(),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(),
             (Action::EditUndo | Action::EditRedo | Action::EditCut | Action::EditCopy | Action::EditPaste | Action::EditSelectAll | Action::EditSave | Action::EditDiscard | Action::EditTakeDisk | Action::EditKeepMine | Action::EditSaveAgain, _) => self.edit_act(action),
+            (Action::EditFind | Action::EditReplace | Action::EditGoLine | Action::EditFindNext | Action::EditFindPrev | Action::EditFindCase | Action::EditFindGo | Action::EditFindClose | Action::EditReplaceOne | Action::EditReplaceAll | Action::EditFieldWhat | Action::EditFieldWith | Action::EditIndent | Action::EditOutdent | Action::EditComment | Action::EditDuplicate | Action::EditLinesUp | Action::EditLinesDown, _) => self.edit_act(action),
             (Action::TreeEdit, MenuCtx::Tree(p)) => self.tree_outcome(crate::tree::Outcome::OpenInEditor(p.clone(), None)),
             (Action::TreeEditNew, MenuCtx::Tree(p)) => self.open_in_editor(p.clone(), None, true),
             (Action::TreeBackToEditor, MenuCtx::Tree(_)) => self.back_to_editor(),
@@ -2233,6 +2240,25 @@ pub enum Action {
     EditTakeDisk,
     EditKeepMine,
     EditSaveAgain,
+    EditIndent,
+    EditOutdent,
+    EditComment,
+    EditDuplicate,
+    EditLinesUp,
+    EditLinesDown,
+    /// Its bar of Find, Replace and Go to line: opened, and its buttons and fields.
+    EditFind,
+    EditReplace,
+    EditGoLine,
+    EditFindNext,
+    EditFindPrev,
+    EditFindCase,
+    EditFindGo,
+    EditFindClose,
+    EditReplaceOne,
+    EditReplaceAll,
+    EditFieldWhat,
+    EditFieldWith,
     /// The main menu's Unsaved files (N)…
     UnsavedFiles,
 

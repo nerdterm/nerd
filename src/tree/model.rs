@@ -275,6 +275,17 @@ impl Tree {
         true
     }
 
+    /// The row of the preview `down` from the top of its view: its text (a blank one's, the one above it), its number,
+    /// and how many there are.
+    // ceiling: a view's lines count as one row each, so below one that wraps the row is a little off; the way past is the draw's own rows.
+    pub(super) fn shown_row(&self, down: usize) -> (String, usize, usize) {
+        let Some(crate::preview::Kind::Styled { lines, .. }) = self.shown_preview().map(|p| &p.kind) else { return Default::default() };
+        let row = (self.pscroll + down).min(lines.len().saturating_sub(1));
+        let text = |i: usize| lines[i].iter().map(|(t, _)| t.as_str()).collect::<String>();
+        let said = (0..lines.len().min(row + 1)).rev().map(text).find(|t| t.chars().any(char::is_alphanumeric)).unwrap_or_default();
+        (said, row, lines.len())
+    }
+
     /// Before a frame: scrolls to keep the selection in the last frame's room, which the draw cannot write.
     pub fn follow(&mut self, v: &TreeView) {
         if !self.preview_on {

@@ -153,7 +153,14 @@ fn run(cmd: Command) -> Result<String, String> {
 }
 
 /// Trimmed stdout of a program that must answer within `limit`, or is killed.
-pub fn run_within(mut cmd: Command, limit: std::time::Duration) -> Result<String, String> {
+pub fn run_within(cmd: Command, limit: std::time::Duration) -> Result<String, String> {
+    // trim_end, not trim: a `git status -z` entry can legitimately start with a
+    // space (code X == ' '), and a full trim() would shift the whole line's parsing.
+    output_within(cmd, limit).map(|out| out.trim_end().to_string())
+}
+
+/// The same with stdout as it came.
+fn output_within(mut cmd: Command, limit: std::time::Duration) -> Result<String, String> {
     // Called from the daemon's loop: without a timeout, a stuck lock or network drive
     // would stop all panes. Thread + channel, same trick as ps.
     let program = cmd.get_program().to_string_lossy().into_owned();
@@ -172,9 +179,7 @@ pub fn run_within(mut cmd: Command, limit: std::time::Duration) -> Result<String
         }
     };
     if output.status.success() {
-        // trim_end, not trim: a `git status -z` entry can legitimately start with a
-        // space (code X == ' '), and a full trim() would shift the whole line's parsing.
-        Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
@@ -348,6 +353,22 @@ pub fn diff(dir: &Path, path: &Path) -> String {
     read_git(&root, ["diff", "--no-color", "--cached", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short", "--", &p], &env).unwrap_or_default()
 }
 
+/// The file at `path` as the last commit holds it; None when git has none, or it is not text.
+/// The blob itself: no filter, no textconv, nothing the repository names runs.
+pub fn committed(path: &Path) -> Option<String> {
+    let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
+    repo_root(dir)?;
+    let blob = format!("HEAD:./{name}");
+    // asked first: a commit may hold gigabytes where the file on disk is small
+    let size: u64 = read_git(dir, ["cat-file", "-s", &blob], &[]).ok()?.trim().parse().ok()?;
+    if size > crate::edit::MAX {
+        return None;
+    }
+    let text = output_within(read_cmd(dir, ["cat-file", "blob", &blob], &[]), std::time::Duration::from_secs(10)).ok()?;
+    // a Large File Storage pointer stands for a file it says nothing of
+    (!text.starts_with("version https://git-lfs") && !text.contains(['\0', '\u{fffd}'])).then_some(text)
+}
+
 pub fn status_marks(dir: &Path) -> HashMap<PathBuf, char> {
     let mut marks = HashMap::new();
     let Some(root) = repo_root(dir) else {
@@ -500,7 +521,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Skip the module instead of failing the build when git isn't on PATH.
-    fn git_available() -> bool {
+    pub(crate) fn git_available() -> bool {
         Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
     }
 

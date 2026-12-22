@@ -108,7 +108,9 @@ impl App {
         // tree impossible to leave, since there the left arrow climbs a directory.
         let arrow = matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
         let chord = if arrow { KeyModifiers::ALT | KeyModifiers::SHIFT } else { KeyModifiers::ALT };
-        if k.modifiers == chord && !self.overlay.is_open() && self.shortcut(k) {
+        // In nerd's editor Option and Shift with an arrow select and copy text, as in any editor; Escape leaves it.
+        let texts = arrow && self.focus == Focus::Edit;
+        if k.modifiers == chord && !texts && !self.overlay.is_open() && self.shortcut(k) {
             return;
         }
         // Cleared on the first key, not a specific one, or the toast would outlive the notice.
@@ -586,6 +588,7 @@ impl App {
                 let at = self.view.hits.menu_at.or(self.view.hits.sidebar_menu.map(|r| (r.x, r.y))).map(|(x, y)| (x, y + 1)).unwrap_or((1, 1));
                 self.overlay = self.global_menu(at);
             }
+            3 if self.focus == Focus::Edit => self.edit_act(super::Action::EditFind),
             3 => {
                 if self.search.take().is_none()
                     && let Some(id) = self.key_pane()
@@ -716,8 +719,8 @@ impl App {
         {
             return s.into();
         }
-        if self.view.edit_bar.iter().any(|(r, _)| hit(r)) {
-            return POINTER.into();
+        if let Some((_, a)) = self.view.edit_bar.iter().find(|(r, _)| hit(r)) {
+            return if matches!(a, super::Action::EditFieldWhat | super::Action::EditFieldWith) { TEXT } else { POINTER }.into();
         }
         // The preview's header holds clickable views: a click target wins over the text it sits on.
         if self.view.preview_rect.as_ref().is_some_and(hit) {

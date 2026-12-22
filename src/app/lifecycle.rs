@@ -812,6 +812,9 @@ impl App {
         if self.tree().is_some() {
             self.ask_marks();
         }
+        if let Some(key) = self.edit_shown() {
+            self.git.ask(GitAsk::Committed(key));
+        }
     }
 
     /// The top row's clock as the menu bar writes it; true when its text changed.
@@ -928,7 +931,8 @@ impl App {
         let cwd = self.spaces.get(self.active).map(|s| s.cwd.clone()).unwrap_or_default();
         let (on, wrap, active, view) = (self.preview_shown(), self.cfg.preview_wrap, self.focus == Focus::Tree, self.image_view());
         self.drop_clean_buffers();
-        let (edit_text, edit_reason, marks) = (self.edit_shown().is_some(), self.edit_reason(), self.edit_marks());
+        self.find_refresh();
+        let (edit_text, edit_reason, marks) = (self.edit_shown().is_some(), self.edit_reason().or_else(|| self.pane_editor_note()), self.edit_marks());
         let Some(Files { tree: Some(tree), editors, unreachable, .. }) = self.spaces.get_mut(self.active).map(|s| &mut s.files) else { return };
         tree.set_root(cwd);
         tree.preview_on = on;
@@ -968,6 +972,10 @@ impl App {
     /// The one source that previews this file's type is asked, off the loop; the plain preview shows until it answers.
     pub(super) fn ask_view(&mut self, w: crate::tree::Wanted) {
         let Some(ext) = crate::previews::extension(&w.path) else { return };
+        // JSON is text to edit: nerd's editor shows it at once, in its own layout.
+        if ext == "json" && self.builtins && self.nerd_editor() {
+            return;
+        }
         let Some(by) = crate::plugins::preview_owner(&ext, self.builtins, &crate::agents::all()) else { return };
         // A plugin hears of the selected file only (docs/plugins.md), never of one Ctrl+click set aside.
         if by.0 && self.tree().and_then(crate::tree::Tree::aside) == Some(w.path.as_path()) {
@@ -1098,6 +1106,11 @@ impl App {
                     changed |= tree.set_git_marks(marks);
                 }
             }
+            GitFound::Committed(key, text) => {
+                if let Some(b) = self.edits.get_mut(&key) {
+                    changed |= b.set_committed(text);
+                }
+            }
             GitFound::Branches(list) => {
                 for (cwd, branch) in list {
                     if let Some(r) = self.repos.get_mut(&cwd)
@@ -1202,6 +1215,8 @@ pub enum GitAsk {
     /// The diff of the wanted file, taken in the space's folder.
     Diff(PathBuf, crate::tree::Wanted),
     Branches(Vec<PathBuf>),
+    /// The file nerd's editor shows, as the last commit holds it.
+    Committed(PathBuf),
     /// Review changes: the files changed in this pane's repository, since the default branch or not.
     Review { pane: PaneId, root: PathBuf, since: bool },
     ReviewDiff { pane: PaneId, root: PathBuf, since: bool, base: String, path: String },
@@ -1213,6 +1228,7 @@ pub enum GitFound {
     Marks(PathBuf, HashMap<PathBuf, char>),
     Diff(crate::tree::Wanted, String),
     Branches(Vec<(PathBuf, Option<String>)>),
+    Committed(PathBuf, Option<String>),
     Review { pane: PaneId, since: bool, base: crate::git::ReviewBase, files: Vec<crate::git::Changed> },
     ReviewDiff { pane: PaneId, since: bool, path: String, text: String },
     ReviewSend { pane: PaneId, req: u64, diffs: Vec<(String, bool, String)> },
@@ -1331,12 +1347,13 @@ pub(super) fn preview_failed(j: &PreviewAsk) -> Option<PreviewFound> {
 
 /// Runs on the git worker. Of each kind only the newest job counts; the diff goes first, a human waits on it.
 pub(super) fn git_work(jobs: Vec<GitAsk>) -> Vec<GitFound> {
-    let (mut marks, mut diff, mut branches, mut review, mut review_diff, mut review_send) = (None, None, None, None, None, None);
+    let (mut marks, mut diff, mut branches, mut committed, mut review, mut review_diff, mut review_send) = (None, None, None, None, None, None, None);
     for j in jobs {
         match j {
             GitAsk::Marks(c) => marks = Some(c),
             GitAsk::Diff(space, w) => diff = Some((space, w)),
             GitAsk::Branches(v) => branches = Some(v),
+            GitAsk::Committed(p) => committed = Some(p),
             GitAsk::Review { pane, root, since } => review = Some((pane, root, since)),
             GitAsk::ReviewDiff { pane, root, since, base, path } => review_diff = Some((pane, root, since, base, path)),
             GitAsk::ReviewSend { pane, req, root, files } => review_send = Some((pane, req, root, files)),
@@ -1364,6 +1381,10 @@ pub(super) fn git_work(jobs: Vec<GitAsk>) -> Vec<GitFound> {
     if let Some((space, w)) = diff {
         let text = crate::git::diff(&space, &w.path);
         out.push(GitFound::Diff(w, text));
+    }
+    if let Some(p) = committed {
+        let text = crate::git::committed(&p);
+        out.push(GitFound::Committed(p, text));
     }
     if let Some(cwd) = marks {
         let m = crate::git::status_marks(&cwd);
