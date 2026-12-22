@@ -125,6 +125,9 @@ pub enum Outcome {
     Hide,
     /// The folded tree's strip was clicked.
     Unfold,
+    /// A click on the preview's text: a press and a release on one cell.
+    /// It carries the text of the row clicked, the row's number and how many the preview has.
+    PreviewClick(String, usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +328,8 @@ pub struct TreeView {
     pub(super) list_h: usize,
     /// Where the preview left room for nerd's own editor in the last frame.
     pub(super) text_area: Option<Rect>,
+    /// Where the preview drew a file's content in the last frame, under its header and any banner.
+    pub(super) body: Option<Rect>,
 }
 
 #[cfg(test)]

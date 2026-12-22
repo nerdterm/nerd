@@ -326,13 +326,14 @@ impl Tree {
                     sel.1 = (ev.row, ev.column);
                 }
             }
-            Up(_) => {
+            Up(b) => {
                 v.pdrag = false;
                 // One cell is a click, not a selection; copying it would wipe the clipboard.
                 if v.psel.is_some_and(|s| s.0 != s.1) {
                     v.psel_copy = true;
-                } else {
-                    v.psel = None;
+                } else if v.psel.take().is_some() && b == crossterm::event::MouseButton::Left && let Some(r) = v.body.filter(|r| r.contains(at)) {
+                    let (text, row, of) = self.shown_row((at.y - r.y) as usize);
+                    return Outcome::PreviewClick(text, row, of);
                 }
             }
             // shift turns a mouse wheel sideways; a trackpad sends the sideways scroll itself

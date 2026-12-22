@@ -23,6 +23,7 @@ mod deliver;
 mod editor;
 mod editing;
 mod find;
+mod finding;
 mod input;
 mod lifecycle;
 mod mail;
@@ -272,6 +273,9 @@ pub struct App {
     /// The editor's last click, for a double and a triple one, and a drag it began.
     edit_click: Option<(crate::edit::Pos, Instant, u8)>,
     edit_drag: bool,
+    /// The bar of Find, Replace and Go to line, and the matches it found.
+    edit_find: Option<finding::Finder>,
+    pub(crate) edit_hits: finding::Hits,
     /// When the shown file was last looked at on disk.
     edit_looked: Instant,
     /// The window that follows the dialog just answered, as Update's follows the unsaved files' Save all.
@@ -458,6 +462,8 @@ impl App {
             edit_said: None,
             edit_click: None,
             edit_drag: false,
+            edit_find: None,
+            edit_hits: Default::default(),
             edit_looked: Instant::now(),
             then: None,
         }
@@ -7493,6 +7499,23 @@ mod tests {
         assert!(!row("b.txt").contains('✎'), "{shown}");
         app.spaces[0].files.editors.remove(5);
         assert!(!screen(&mut app).contains('✎'), "it goes with its editor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_nerds_editor_chosen_a_block_editor_left_under_the_preview_says_whose_pencils_those_are() {
+        let (mut app, dir, _w, _e) = block_with_an_editor("pencil-note");
+        let note = "An editor pane of this block has unsaved changes in 1 file";
+        app.tree_mut().unwrap().select_path(&dir.join("a.txt"));
+        app.spaces[0].files.over = true;
+        app.spaces[0].files.editors.modified.insert(5, [dir.join("a.txt")].into());
+        assert!(!screen(&mut app).replace('\n', " ").contains(note), "its own editor chosen: the marks need no word");
+        app.cfg.editor = String::new();
+        let shown = screen(&mut app);
+        assert!(shown.contains("An editor pane of this block"), "{shown}");
+        assert!(shown.contains("a.txt ✎"), "{shown}");
+        app.spaces[0].files.editors.modified.clear();
+        assert!(!screen(&mut app).contains("An editor pane of this block"), "nothing unsaved in it: no line");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -121,6 +121,7 @@ impl Tree {
         v.btn_fold = Rect::ZERO;
         v.list_h = 0;
         v.text_area = None;
+        v.body = None;
         let lit = self.active || shape.editor_keys;
         let Some(inner) = panel(buf, area, theme, "", lit) else {
             return Pair::default();
@@ -300,6 +301,7 @@ impl Tree {
             v.hide_image();
             return;
         }
+        v.body = Some(content);
 
         // Until the new one is loaded, the previous preview stays.
         let Some(p) = self.preview.as_ref() else { return };

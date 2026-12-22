@@ -379,9 +379,13 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
             {
                 let (r, bar) = app.draw_bar(f.buffer_mut(), r, &key);
                 view.edit_bar = bar;
-                let caret = app.files().and_then(|f| f.carets.get(&key)).copied().unwrap_or_default();
+                let (r, typing) = app.draw_finder(f.buffer_mut(), r, &mut view.edit_bar);
+                let mut caret = app.files().and_then(|f| f.carets.get(&key)).copied().unwrap_or_default();
+                caret.wrap = app.edit_wrap(r.width.saturating_sub(crate::edit::gutter(b)) as usize);
                 let focused = app.focus == crate::app::Focus::Edit;
-                edit_cursor = crate::edit::draw(f.buffer_mut(), r, b, &caret, focused, &app.edit_foot(&key, focused, r.width as usize), &theme);
+                let over = crate::edit::Over { focused, hits: &app.edit_hits.at, len: app.find_len() };
+                let at = crate::edit::draw(f.buffer_mut(), r, b, &caret, &over, &app.edit_foot(&key, focused, r.width as usize), &theme);
+                edit_cursor = typing.or(at);
                 view.edit_rect = Some(r);
             }
             // The border facing the panes drags the width of the half beside it (the content's while the tree is
