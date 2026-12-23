@@ -117,6 +117,9 @@ fn check() -> Result<Found, String> {
     }
 }
 
+/// install.sh's word on an archive that holds more than nerd.
+const OWN_FORMULA: &str = "this release needs Homebrew's own formula";
+
 /// The release `tag` into ~/.local/bin, or through the Homebrew that installed nerd, once the embedded install.sh
 /// checked it: it refuses an archive unless one of nerd's release keys signed its checksum.
 fn install(tag: &str) -> Result<String, String> {
@@ -129,7 +132,14 @@ fn install(tag: &str) -> Result<String, String> {
         }
         match &brew {
             None => install_sh(&dir.join(&name), &home, false),
-            Some(b) => install_sh(&dir.join(&name), &home, true).and_then(|_| b.upgrade(tag, &name, dir, brew::BREW_LIMIT)),
+            Some(b) => {
+                // Checked and signed, but holding more than nerd: only the tap's own formula knows what goes where.
+                let alone = match install_sh(&dir.join(&name), &home, true) {
+                    Err(e) if e == OWN_FORMULA => false,
+                    checked => checked.map(|_| true)?,
+                };
+                b.upgrade(tag, &name, dir, brew::BREW_LIMIT, alone)
+            }
         }
     });
     let place = if brew.is_some() { "with Homebrew" } else { "in ~/.local/bin" };

@@ -1,6 +1,7 @@
 //! A nerd that Homebrew installed from nerdterm/tap, upgraded on the person's click: nerd fetches and checks the release
 //! as for ~/.local/bin, writes its own formula into the tap, has Homebrew install from a primed cache with no network,
-//! and puts the tap's formula back ("What leaves nerd", `egress:release-check`).
+//! and puts the tap's formula back. Where this Homebrew cannot do that, nerd runs `brew update` and `brew upgrade` as the
+//! person would ("What leaves nerd", `egress:release-check`, `egress:brew`).
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -13,9 +14,13 @@ const PUBLISH_FORMULA: &str = include_str!("../../scripts/publish-formula.sh");
 /// No network for brew guards against Homebrew's own habits; what it installs, the signed archive and nerd's formula,
 /// is the boundary. Homebrew binds a unix socket per build, and its own build sandbox starts outside this one.
 const PROFILE: &str = r#"(version 1)(allow default)(deny network*)(allow network-bind network-inbound (local unix-socket))(allow process-exec (literal "/usr/bin/sandbox-exec") (with no-sandbox))"#;
-const REFUSED: &str = "nerd's Homebrew tap is not as nerd expects: run brew update && brew upgrade nerd";
+/// The step whose failure stands: Homebrew's `nerd` is not the checked archive's, and no second try may run it.
+const WRONG: &str = "the installed nerd";
+const REFUSED: &str = "nerd's Homebrew tap is not as nerd expects";
 const STATUS: &[&str] = &["status", "--porcelain", "-z", "--untracked-files=all", "--ignored"];
 pub(super) const BREW_LIMIT: Duration = Duration::from_secs(300);
+/// `brew update` fetches Homebrew itself and every tap.
+const UPDATE_LIMIT: Duration = Duration::from_secs(600);
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 /// Between TERM to brew's group and KILL to its tree: Homebrew's rescue removes a half-built keg.
 const GRACE: Duration = Duration::from_secs(5);
@@ -30,7 +35,7 @@ pub(super) struct Brew {
 
 impl Brew {
     /// The Homebrew that installed this nerd from nerdterm/tap: the file `<prefix>/Cellar/nerd/<v>/bin/nerd`, the file
-    /// `<prefix>/bin/brew`, the keg's receipt naming the tap, and the tap's folder.
+    /// `<prefix>/bin/brew`, and the keg's receipt naming the tap.
     pub(super) fn of(exe: &Path) -> Option<Brew> {
         let real = std::fs::canonicalize(exe).ok()?;
         let up: Vec<&Path> = real.ancestors().take(6).collect();
@@ -41,8 +46,7 @@ impl Brew {
         let (keg, prefix) = (up[2], up[5]);
         let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(keg.join("INSTALL_RECEIPT.json")).ok()?).ok()?;
         let brew = std::fs::symlink_metadata(prefix.join("bin/brew")).is_ok_and(|m| m.file_type().is_file());
-        let tap = std::fs::symlink_metadata(tap_of(prefix)).is_ok_and(|m| m.is_dir());
-        (receipt["source"]["tap"] == "nerdterm/tap" && brew && tap).then(|| Brew { prefix: prefix.to_path_buf(), run: sandbox_exe(), state: crate::paths::state_root() })
+        (receipt["source"]["tap"] == "nerdterm/tap" && brew).then(|| Brew { prefix: prefix.to_path_buf(), run: sandbox_exe(), state: crate::paths::state_root() })
     }
 
     /// Every brew nerd runs: under the profile, with only `brew_env` and no stdin.
@@ -57,18 +61,126 @@ impl Brew {
     fn step(&self, args: &[&str], limit: Duration, dir: &Path) -> Result<String, String> {
         match run(self.cmd(args, &dir.join("tmp")), limit, dir)? {
             (true, out, _) => Ok(out),
-            (false, out, err) => Err(last_line(&err).or_else(|| last_line(&out)).map_or_else(|| "Homebrew gave no reason".into(), |l| format!("Homebrew said \"{l}\""))),
+            (false, out, err) => Err(said(&out, &err)),
         }
     }
 
-    /// The release checked in `dir` installed by this Homebrew with nerd's own formula; the tap's formula back after.
-    pub(super) fn upgrade(&self, tag: &str, name: &str, dir: &Path, limit: Duration) -> Result<String, String> {
-        self.steps(tag, name, dir, limit).map_err(|(step, why)| format!("failed at {step}: {why}"))
+    /// The same brew with the network, for `online`: the person's own Homebrew settings and proxy as well.
+    fn online_cmd(&self, args: &[&str], temp: &Path) -> Command {
+        let mut cmd = crate::spawn::cmd(self.prefix.join("bin/brew"));
+        cmd.args(args).env_clear().envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(theirs)));
+        cmd.envs(brew_env(&self.prefix, temp)).env_remove("HOMEBREW_CURL_RETRIES").stdin(Stdio::null());
+        cmd
     }
 
-    fn steps(&self, tag: &str, name: &str, dir: &Path, limit: Duration) -> Result<String, (&'static str, String)> {
+    /// The release checked in `dir` installed by this Homebrew: with no network first, then, where that cannot work
+    /// here, as `brew update` and `brew upgrade` do it. The person asked for the upgrade once and is not sent to type it.
+    /// `alone`: the archive holds nerd and nothing else, which nerd's own formula needs.
+    pub(super) fn upgrade(&self, tag: &str, name: &str, dir: &Path, limit: Duration, alone: bool) -> Result<String, String> {
+        let _lock = lock(&self.state)?;
+        let before = self.kegs();
+        let why = if alone {
+            let (step, why) = match self.steps(tag, name, dir, limit, &before) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            // What failed nerd's own checks, or was told to stop, is not tried another way.
+            if stopped().is_some() || [WRONG, "checksum", "the archive"].contains(&step) {
+                return Err(format!("failed at {step}: {why}"));
+            }
+            format!("failed at {step}: {why}")
+        } else {
+            if let Err(e) = recover(&tap_of(&self.prefix), &self.state, tag, dir) {
+                crate::log::warn(&format!("release {tag}: recovery: {e}"));
+            }
+            "it holds more than nerd".into()
+        };
+        crate::log::info(&format!("release {tag}: not installed without the network, {why}; running brew update and brew upgrade"));
+        self.online(tag, name, dir, limit, &before)
+    }
+
+    /// `brew update`, then `brew upgrade` with the tap's own formula, once it names the checked archive; the `nerd` it
+    /// installed must be that archive's all the same, before anything links or pins it.
+    fn online(&self, tag: &str, name: &str, dir: &Path, limit: Duration, before: &[PathBuf]) -> Result<String, String> {
+        let version = tag.trim_start_matches('v');
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
+        let sha = checked_sha(dir, name)?;
+        if sha256_hex(&bytes) != sha {
+            return Err("the archive changed after install.sh checked it; try again".into());
+        }
+        let want = sha256_hex(&archived_nerd(&bytes)?);
+        let temp = dir.join("tmp");
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&temp);
+        let brew = |args: &[&str], limit: Duration| match run(self.online_cmd(args, &temp), limit, dir)? {
+            (true, ..) => Ok(()),
+            (false, out, err) => Err(said(&out, &err)),
+        };
+        let mut and = String::new();
+        // `brew update` puts a half-merged tap back on an INT only.
+        ASK.store(nix::libc::SIGINT, std::sync::atomic::Ordering::SeqCst);
+        let updated = brew(&["update"], UPDATE_LIMIT);
+        ASK.store(nix::libc::SIGTERM, std::sync::atomic::Ordering::SeqCst);
+        // Another tap that cannot be fetched fails the update too: the formula tells whether nerd's own came.
+        if let Err(e) = updated {
+            crate::log::warn(&format!("release {tag}: brew update: {e}"));
+            and = format!("; brew update: {e}");
+        }
+        let tap = tap_of(&self.prefix);
+        if !tap.is_dir() {
+            brew(&["tap", "nerdterm/tap"], limit)?;
+        }
+        if !read_nofollow(&tap.join("Formula/nerd.rb")).is_ok_and(|f| String::from_utf8_lossy(&f).contains(&format!("sha256 \"{sha}\""))) {
+            // `brew update` leaves a change of the person's in place, and nerd does not undo it.
+            let by_hand = changes(&tap, dir).is_ok_and(|c| c.iter().any(|l| l.ends_with(" Formula/nerd.rb")));
+            let why = if by_hand { "its Formula/nerd.rb was changed on this Mac" } else { "try again later" };
+            return Err(format!("nerd's Homebrew tap does not hold nerd {version}; {why}{and}"));
+        }
+        // Pinned against a passing `brew upgrade`; this one was asked for, and the pin comes back after it.
+        let pin = self.prefix.join("var/homebrew/pinned/nerd");
+        let is_pinned = || std::fs::symlink_metadata(&pin).is_ok();
+        let pinned = is_pinned();
+        let repin = || {
+            if !pinned || is_pinned() {
+                return;
+            }
+            let Err(e) = brew(&["pin", "nerd"], STEP_LIMIT) else { return };
+            // Told to stop, no brew starts any more: the link Homebrew's own pin is.
+            let by_hand = std::fs::canonicalize(self.prefix.join("opt/nerd")).and_then(|keg| {
+                std::fs::create_dir_all(pin.parent().unwrap_or(&pin))?;
+                std::os::unix::fs::symlink(keg, &pin)
+            });
+            crate::log::warn(&format!("release {tag}: brew pin nerd: {e}; pinned by nerd: {}", by_hand.map_or_else(|e| e.to_string(), |_| "yes".into())));
+        };
+        if pinned && let Err(e) = brew(&["unpin", "nerd"], STEP_LIMIT) {
+            repin();
+            return Err(e);
+        }
+        let done = brew(&["upgrade", "nerdterm/tap/nerd"], limit);
+        let got = self.installed(tag, &want, before);
+        // Neither linked nor pinned: `brew reinstall` refuses a pinned nerd.
+        if let Err((WRONG, why)) = got {
+            return Err(format!("failed at {WRONG}: {why}"));
+        }
+        if !self.prefix.join("bin/nerd").exists()
+            && let Err(e) = brew(&["link", "nerd"], STEP_LIMIT)
+        {
+            crate::log::warn(&format!("release {tag}: brew link nerd: {e}"));
+        }
+        repin();
+        match (got, done) {
+            (Ok(()), _) => Ok(format!("nerd {version}")),
+            (Err((step, why)), Ok(())) => Err(format!("failed at {step}: {why}{and}")),
+            (Err(_), Err(why)) => Err(format!("failed at brew upgrade: {why}{and}")),
+        }
+    }
+
+    /// The versions of nerd this Homebrew holds.
+    fn kegs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.prefix.join("Cellar/nerd")).into_iter().flatten().flatten().map(|e| e.path()).collect()
+    }
+
+    fn steps(&self, tag: &str, name: &str, dir: &Path, limit: Duration, before: &[PathBuf]) -> Result<String, (&'static str, String)> {
         let at = |step: &'static str| move |why: String| (step, why);
-        let _lock = lock(&self.state).map_err(at("the lock"))?;
         let tap = tap_of(&self.prefix);
         recover(&tap, &self.state, tag, dir).map_err(at("recovery"))?;
         // Where Homebrew unpacks the archive: inside nerd's own release folder, which no pane may write.
@@ -87,7 +199,7 @@ impl Brew {
         let staged_shown = crate::render::unspoofed(&staged.to_string_lossy());
         crate::log::info(&format!("release {tag}: Homebrew stages in {staged_shown}"));
         if real(&staged) != real(&temp) {
-            return Err(("Homebrew's temp folder", format!("Homebrew stages in {staged_shown}, not in nerd's own folder (HOMEBREW_TEMP in a brew.env, or the folder not writable); remove HOMEBREW_TEMP from your brew.env, or run brew update && brew upgrade nerd")));
+            return Err(("Homebrew's temp folder", format!("Homebrew stages in {staged_shown}, not in nerd's own folder (HOMEBREW_TEMP in a brew.env, or the folder not writable); remove HOMEBREW_TEMP from your brew.env")));
         }
         let root = PathBuf::from(self.step(&["--cache"], STEP_LIMIT, dir).map_err(at("brew --cache"))?.lines().next().unwrap_or("").trim());
         let root_shown = crate::render::unspoofed(&root.to_string_lossy());
@@ -96,7 +208,7 @@ impl Brew {
         }
         crate::log::info(&format!("release {tag}: Homebrew's cache is {root_shown}"));
         if real(&root) != real(&crate::paths::home().unwrap_or_default().join("Library/Caches/Homebrew")) {
-            return Err(("Homebrew's cache", format!("Homebrew's cache is {root_shown}, not ~/Library/Caches/Homebrew; remove HOMEBREW_CACHE from your brew.env, or run brew update && brew upgrade nerd")));
+            return Err(("Homebrew's cache", format!("Homebrew's cache is {root_shown}, not ~/Library/Caches/Homebrew; remove HOMEBREW_CACHE from your brew.env")));
         }
         // Checked, hashed and primed from one read: what install.sh checked is what Homebrew gets and nerd compares.
         let bytes = std::fs::read(dir.join(name)).map_err(|e| ("checksum", format!("{}: {e}; try again", dir.join(name).display())))?;
@@ -112,32 +224,33 @@ impl Brew {
         match done {
             Ok(_) => {
                 crate::log::info(&format!("release {tag}: brew upgrade done"));
-                self.installed(tag, &want).map_err(at("brew upgrade"))?;
+                self.installed(tag, &want, before)?;
                 Ok(format!("nerd {}", tag.trim_start_matches('v')))
             }
-            // ceiling: matches Homebrew's English wording; another wording gets the advice below, which a pinned nerd cannot follow.
-            Err(why) if why.contains("pinned") => Err(("brew upgrade", format!("{why}; run brew unpin nerd, then brew update && brew upgrade nerd"))),
-            Err(why) if self.prefix.join("bin/nerd").exists() => Err(("brew upgrade", format!("{why}; run brew update && brew upgrade nerd"))),
-            Err(why) => Err(("brew upgrade", format!("{why}; nerd is no longer linked into {}: run brew link nerd, then brew update && brew upgrade nerd", self.prefix.join("bin").display()))),
+            Err(why) => Err(("brew upgrade", why)),
         }
     }
 
     /// With nothing run: Homebrew's linked nerd is this release's keg, and its `nerd` hashes to `want`, the checked
-    /// archive's.
-    fn installed(&self, tag: &str, want: &str) -> Result<(), String> {
+    /// archive's. Another keg, if it was not there `before`, may not run.
+    fn installed(&self, tag: &str, want: &str, before: &[PathBuf]) -> Result<(), (&'static str, String)> {
+        let wrong = |why: String| (WRONG, why);
         let version = tag.trim_start_matches('v');
-        let (opt, keg) = (self.prefix.join("opt/nerd"), self.prefix.join("Cellar/nerd").join(version));
+        let (opt, cellar) = (self.prefix.join("opt/nerd"), self.prefix.join("Cellar/nerd"));
+        let keg = cellar.join(version);
         let exe = keg.join("bin/nerd");
         let linked = std::fs::canonicalize(&opt).ok();
         if linked.as_deref() != Some(keg.as_path()) {
-            let to = linked.map_or_else(|| "nothing".into(), |p| crate::render::unspoofed(&p.to_string_lossy()));
-            return Err(format!("Homebrew did not install nerd {version}: {} leads to {to}; run brew update && brew upgrade nerd", opt.display()));
+            let to = linked.as_ref().map_or_else(|| "nothing".into(), |p| crate::render::unspoofed(&p.to_string_lossy()));
+            if let Some(other) = linked.as_deref().filter(|l| !before.iter().any(|b| b == l) && l.parent() == Some(cellar.as_path())) {
+                disarm(other).map_err(|e| wrong(format!("Homebrew installed {to}, not the nerd {version} nerd checked, and {e}")))?;
+                return Err(wrong(format!("Homebrew installed {to}, not the nerd {version} nerd checked; it will not run: run brew reinstall nerd")));
+            }
+            return Err(("brew upgrade", format!("Homebrew did not install nerd {version}: {} leads to {to}", opt.display())));
         }
-        if !std::fs::symlink_metadata(&exe).is_ok_and(|m| m.file_type().is_file()) {
-            // Not a plain file (a link may lead anywhere): the keg's bin loses its search bit, so nothing runs through it.
-            let bin = keg.join("bin");
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).map_err(|e| format!("Homebrew's nerd {version} has no plain file at {}, and nerd could not stop it running ({}: {e}): run brew reinstall nerd", exe.display(), bin.display()))?;
-            return Err(format!("Homebrew's nerd {version} has no plain file at {}; it will not run: run chmod 755 {}, then brew reinstall nerd", exe.display(), bin.display()));
+        if !is_file(&exe) {
+            disarm(&keg).map_err(|e| wrong(format!("Homebrew's nerd {version} has no plain file at {}, and {e}", exe.display())))?;
+            return Err(wrong(format!("Homebrew's nerd {version} has no plain file at {}; it will not run: run chmod 755 {}, then brew reinstall nerd", exe.display(), keg.join("bin").display())));
         }
         // A keg nerd cannot read counts as not the release: it is disabled too.
         let got = read_nofollow(&exe).map_or_else(|e| format!("unreadable ({e})"), |b| sha256_hex(&b));
@@ -146,9 +259,27 @@ impl Brew {
             return Ok(());
         }
         // ceiling: Homebrew links the keg before this check, so what starts <prefix>/bin/nerd meanwhile could run a swapped binary before nerd disables it; the way past is an install without linking, and nerd linking only after the comparison.
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).map_err(|e| format!("the nerd Homebrew installed is not the release nerd checked, and nerd could not stop it running ({}: {e}): run brew reinstall nerd", exe.display()))?;
-        Err("the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into())
+        disarm(&keg).map_err(|e| wrong(format!("the nerd Homebrew installed is not the release nerd checked, and {e}")))?;
+        Err(wrong("the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()))
     }
+}
+
+fn is_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// The keg's `nerd` loses the permission to run; where it is not a plain file (a link may lead anywhere), the keg's
+/// bin loses its search bit, so nothing runs through it.
+fn disarm(keg: &Path) -> Result<(), String> {
+    let exe = keg.join("bin/nerd");
+    let what = if is_file(&exe) { exe } else { keg.join("bin") };
+    std::fs::set_permissions(&what, std::fs::Permissions::from_mode(0o644)).map_err(|e| format!("nerd could not stop it running ({}: {e}): run brew reinstall nerd", what.display()))
+}
+
+/// What of the person's environment a brew with the network keeps: Homebrew's settings, the proxy, and the ssh agent
+/// that a git told to fetch GitHub over ssh needs.
+fn theirs(k: &str) -> bool {
+    k.starts_with("HOMEBREW_") || ["XDG_CONFIG_HOME", "SSH_AUTH_SOCK"].contains(&k) || k.to_ascii_lowercase().ends_with("_proxy")
 }
 
 /// `nerd` from the checked archive's bytes, through tar's stdin and stdout, written nowhere.
@@ -207,6 +338,8 @@ fn brew_env(prefix: &Path, temp: &Path) -> Vec<(String, std::ffi::OsString)> {
 /// The signal that told this run to stop, or 0; and brew's process group while one runs.
 static STOPPED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The signal brew's group is asked to stop with, before the KILL.
+static ASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(nix::libc::SIGTERM);
 /// The broker kills this run 250 ms after its TERM: brew's group is killed inside that.
 const TERM_GRACE: Duration = Duration::from_millis(100);
 
@@ -217,7 +350,7 @@ extern "C" fn on_stop(sig: nix::libc::c_int) {
     let group = GROUP.load(std::sync::atomic::Ordering::SeqCst);
     if group > 0 {
         // SAFETY: kill is async-signal-safe; the group is the child's this run started last, cleared as it is reaped.
-        unsafe { nix::libc::kill(-group, nix::libc::SIGTERM) };
+        unsafe { nix::libc::kill(-group, ASK.load(std::sync::atomic::Ordering::SeqCst)) };
     }
     STOPPED.store(sig, std::sync::atomic::Ordering::SeqCst);
     nix::errno::Errno::set_raw(errno);
@@ -243,7 +376,7 @@ fn listen() {
 }
 
 /// `cmd` in a process group of its own, its output in files in `dir`; past `limit`, or when this run is told to stop,
-/// TERM to that group, then KILL to the group and every process still under it. `Ok((succeeded, stdout, stderr))`.
+/// `ASK` (TERM) to that group, then KILL to the group and every process still under it. `Ok((succeeded, stdout, stderr))`.
 fn run(mut cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, String), String> {
     #[cfg(not(test))]
     listen();
@@ -285,7 +418,7 @@ fn stop(child: &mut std::process::Child, grace: Duration) {
     use nix::sys::signal::{Signal, kill, killpg};
     use nix::unistd::Pid;
     let group = Pid::from_raw(child.id() as i32);
-    let _ = killpg(group, Signal::SIGTERM);
+    let _ = killpg(group, Signal::try_from(ASK.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(Signal::SIGTERM));
     let t = Instant::now();
     let mut gone = false;
     while !gone && t.elapsed() < grace {
@@ -302,6 +435,11 @@ fn stop(child: &mut std::process::Child, grace: Duration) {
     }
     let _ = killpg(group, Signal::SIGKILL);
     let _ = child.wait();
+}
+
+/// Why a brew run failed, in brew's own last line.
+fn said(out: &str, err: &str) -> String {
+    last_line(err).or_else(|| last_line(out)).map_or_else(|| "Homebrew gave no reason".into(), |l| format!("Homebrew said \"{l}\""))
 }
 
 fn last_line(s: &str) -> Option<String> {
@@ -325,11 +463,17 @@ fn tap_git(tap: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// What git says changed in the tap, but for files brew does not read that are in no commit, such as Finder's .DS_Store.
+fn changes(tap: &Path, dir: &Path) -> Result<Vec<String>, String> {
+    let extra = |l: &str| l.strip_prefix("?? ").or_else(|| l.strip_prefix("!! ")).is_some_and(|p| !p.ends_with('/') && !brew_reads(p));
+    Ok(tap_git(tap, dir, STATUS)?.split('\0').filter(|l| !l.is_empty() && !extra(l)).map(str::to_string).collect())
+}
+
 /// Before nerd touches the tap: nothing changed in it, and no file brew reads but `Formula/nerd.rb`, a plain file.
 fn check_tap(tap: &Path, dir: &Path) -> Result<(), String> {
-    let status = tap_git(tap, dir, STATUS)?;
+    let changed = changes(tap, dir)?;
     let files = tap_git(tap, dir, &["ls-files", "-s", "-z"])?;
-    let mut odd: Vec<String> = status.split('\0').filter(|l| !l.is_empty()).map(|l| format!("changed {l}")).collect();
+    let mut odd: Vec<String> = changed.iter().map(|l| format!("changed {l}")).collect();
     let mut ours = false;
     for entry in files.split('\0').filter(|e| !e.is_empty()) {
         let (meta, path) = entry.split_once('\t').unwrap_or((entry, ""));
@@ -350,9 +494,12 @@ fn check_tap(tap: &Path, dir: &Path) -> Result<(), String> {
     Err(REFUSED.into())
 }
 
-/// The tap's paths that can change what brew loads (Homebrew's formulary.rb).
+/// The tap's paths that can change what brew loads (Homebrew's formulary.rb), in any case, as macOS's disk opens them;
+/// a folder's bare name is a link in its place.
 fn brew_reads(p: &str) -> bool {
-    p.ends_with(".rb") || ["Aliases/", "cmd/", "Casks/", "HomebrewFormula/"].iter().any(|d| p.starts_with(d)) || ["formula_renames.json", "tap_migrations.json"].contains(&p)
+    let p = p.to_ascii_lowercase();
+    let folder = |d: &str| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    p.ends_with(".rb") || ["aliases", "cmd", "casks", "homebrewformula"].into_iter().any(folder) || ["formula_renames.json", "tap_migrations.json"].contains(&p.as_str())
 }
 
 /// The formula nerd's release script writes, filled in for this release: one template, pinned with the script by the
@@ -452,7 +599,7 @@ fn recover(tap: &Path, state: &Path, tag: &str, dir: &Path) -> Result<(), String
     let Ok(saved) = std::fs::read(saved_path(state)) else { return Ok(()) };
     let (hash, orig) = saved.split_at(saved.iter().position(|b| *b == b'\n').unwrap_or(saved.len()));
     let f = tap.join("Formula/nerd.rb");
-    let only_ours = tap_git(tap, dir, STATUS)? == " M Formula/nerd.rb\0";
+    let only_ours = changes(tap, dir)? == [" M Formula/nerd.rb"];
     if only_ours && read_nofollow(&f).is_ok_and(|now| sha256_hex(&now).as_bytes() == hash) {
         write_nofollow(&f, orig.get(1..).unwrap_or_default()).map_err(|e| format!("{}: {e}", f.display()))?;
         crate::log::info(&format!("release {tag}: the tap's formula put back after an interrupted upgrade"));
@@ -492,9 +639,9 @@ fn restore(tap: &Path, state: &Path, tag: &str, formula: &str, orig: &[u8], dir:
         crate::log::warn(&format!("release {tag}: tap changed during the upgrade"));
     }
     let _ = std::fs::remove_file(saved_path(state));
-    match tap_git(tap, dir, STATUS) {
+    match changes(tap, dir) {
         Ok(s) if s.is_empty() => {}
-        Ok(s) => crate::log::warn(&format!("release {tag}: the tap is not clean after the upgrade: {}", crate::render::unspoofed(&s.replace('\0', ", ")))),
+        Ok(s) => crate::log::warn(&format!("release {tag}: the tap is not clean after the upgrade: {}", crate::render::unspoofed(&s.join(", ")))),
         Err(e) => crate::log::warn(&format!("release {tag}: the tap's state after the upgrade is unknown: {e}")),
     }
 }
@@ -506,6 +653,11 @@ mod tests {
     const TAG: &str = "v0.99.0";
     const NAME: &str = "nerd-v0.99.0-macos-arm64.tar.gz";
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// The tap's formula for this release, as `brew update` brings it.
+    fn fresh(sha: &str) -> String {
+        format!("class Nerd < Formula\n  # the tap's own\n  sha256 \"{sha}\"\nend\n")
+    }
+
     const TAPS_OWN: &str = "class Nerd < Formula\n  # the tap's own\nend\n";
 
     fn write(p: &Path, text: &str, mode: u32) {
@@ -586,10 +738,13 @@ mod tests {
         let tap = tap_of(&prefix);
         let r = root.display();
         let brew = format!(
-            "#!/bin/sh\ncase $1 in\n--version) if [ ! -d \"$HOMEBREW_TEMP\" ]; then echo 'Error: no HOMEBREW_TEMP folder' >&2; exit 1; fi; echo 'Homebrew 7.0.11'; echo 'Homebrew/homebrew-core' ;;\n\
+            "#!/bin/sh\nif [ -z \"$HOMEBREW_CURL_RETRIES\" ]; then echo \"$*\" >> '{r}/online'; fi\ncase $1 in\n--version) if [ ! -d \"$HOMEBREW_TEMP\" ]; then echo 'Error: no HOMEBREW_TEMP folder' >&2; exit 1; fi; echo 'Homebrew 7.0.11'; echo 'Homebrew/homebrew-core' ;;\n\
              config) if [ -f '{r}/at-config' ]; then . '{r}/at-config'; fi; echo 'HOMEBREW_PREFIX: {p}'; echo \"HOMEBREW_TEMP: $HOMEBREW_TEMP\" ;;\n\
              --cache) if [ -f '{r}/at-cache' ]; then . '{r}/at-cache'; fi; echo \"$HOME/Library/Caches/Homebrew\" ;;\n\
-             upgrade) cp '{t}/Formula/nerd.rb' '{r}/seen.rb'; echo \"$*\" > '{r}/upgraded'; if [ -f '{r}/does' ]; then . '{r}/does'; fi ;;\n*) exit 9 ;;\nesac\n",
+             upgrade) if [ -d '{t}' ]; then cp '{t}/Formula/nerd.rb' '{r}/seen.rb'; fi; echo \"$*\" > '{r}/upgraded'; if [ -f '{r}/does' ]; then . '{r}/does'; fi ;;\n\
+             update) if [ -d '{t}' ]; then cp '{r}/fresh.rb' '{t}/Formula/nerd.rb'; fi; if [ -f '{r}/at-update' ]; then . '{r}/at-update'; fi ;;\n\
+             tap) mkdir -p '{t}/Formula'; cp '{r}/fresh.rb' '{t}/Formula/nerd.rb' ;;\n\
+             unpin) rm -r '{p}/var/homebrew/pinned' ;;\npin) if [ -f '{r}/at-pin' ]; then . '{r}/at-pin'; fi ;;\nlink) ;;\n*) exit 9 ;;\nesac\n",
             p = prefix.display(),
             t = tap.display()
         );
@@ -609,11 +764,127 @@ mod tests {
         assert!(Command::new("/usr/bin/tar").env("COPYFILE_DISABLE", "1").arg("-czf").arg(&archive).arg("-C").arg(root.join("build")).arg("nerd").status().unwrap().success());
         let sha = sha256_hex(&std::fs::read(&archive).unwrap());
         write(&root.join(format!("run/{NAME}.sha256")), &format!("{sha}  {NAME}\n"), 0o600);
+        write(&root.join("fresh.rb"), &fresh(&sha), 0o644);
         Fake { brew: Brew { prefix, run: root.join("sandbox-exec"), state: root.join("state") }, root, sha, was }
     }
 
+    /// The way with no network, alone.
     fn upgrade(f: &Fake, limit: Duration) -> Result<String, String> {
-        f.brew.upgrade(TAG, NAME, &f.root.join("run"), limit)
+        f.brew.steps(TAG, NAME, &f.root.join("run"), limit, &f.brew.kegs()).map_err(|(step, why)| format!("failed at {step}: {why}"))
+    }
+
+    /// Both ways, as the window's click runs them; what brew was asked with the network.
+    fn asked(f: &Fake) -> (Result<String, String>, String) {
+        let r = f.brew.upgrade(TAG, NAME, &f.root.join("run"), BREW_LIMIT, true);
+        (r, std::fs::read_to_string(f.root.join("online")).unwrap_or_default())
+    }
+
+    #[test]
+    fn where_the_upgrade_without_the_network_cannot_work_nerd_updates_homebrew_itself() {
+        let both = "update\nupgrade nerdterm/tap/nerd\n";
+        // brew config that cannot answer without the network, a staging folder of the person's, a tap changed by hand.
+        let f = fake("brew-online");
+        f.at("config", "echo 'curl: 000' >&2; exit 1");
+        f.does(&f.installs());
+        assert_eq!(asked(&f), (Ok("nerd 0.99.0".into()), both.into()));
+        assert_eq!(std::fs::read_to_string(f.root.join("seen.rb")).unwrap(), fresh(&f.sha), "with the tap's own formula");
+
+        let f = fake("brew-online-tap");
+        write(&f.tap().join("cmd/brew-x.rb"), "", 0o644);
+        f.does(&f.installs());
+        assert_eq!(asked(&f), (Ok("nerd 0.99.0".into()), both.into()));
+
+        let f = fake("brew-online-untapped");
+        std::fs::rename(f.tap(), f.root.join("moved")).unwrap();
+        f.does(&f.installs());
+        assert!(Brew::of(&f.brew.prefix.join("bin/nerd")).is_some(), "still nerd's own");
+        assert_eq!(asked(&f), (Ok("nerd 0.99.0".into()), "update\ntap nerdterm/tap\nupgrade nerdterm/tap/nerd\n".into()));
+
+        // Pinned: the pin comes back; the link Homebrew dropped too.
+        let f = fake("brew-online-pinned");
+        let (pin, link) = (f.brew.prefix.join("var/homebrew/pinned/nerd"), f.brew.prefix.join("bin/nerd"));
+        write(&pin, "", 0o644);
+        f.does(&format!("if [ -e '{0}' ]; then echo 'Error: Not upgrading 1 pinned package:' >&2; exit 1; fi; {1}; rm -f '{2}'", pin.display(), f.installs(), link.display()));
+        assert_eq!(asked(&f), (Ok("nerd 0.99.0".into()), "update\nunpin nerd\nupgrade nerdterm/tap/nerd\nlink nerd\npin nerd\n".into()));
+
+        // Told to stop, no `brew pin` starts: nerd puts the link back itself.
+        let f = fake("brew-online-repinned");
+        let pin = f.brew.prefix.join("var/homebrew/pinned/nerd");
+        write(&pin, "", 0o644);
+        f.at("config", "exit 1");
+        f.at("pin", "exit 1");
+        f.does(&f.installs());
+        assert_eq!(asked(&f).0, Ok("nerd 0.99.0".into()));
+        assert_eq!(std::fs::canonicalize(&pin).unwrap(), f.brew.prefix.join("Cellar/nerd/0.99.0"));
+
+        // Not needed when the first way works, or for what failed nerd's own checks.
+        let f = fake("brew-online-not");
+        f.does(&f.installs());
+        assert_eq!(asked(&f), (Ok("nerd 0.99.0".into()), String::new()));
+        let f = fake("brew-online-wrong");
+        write(&f.root.join("other"), "#!/bin/sh\n", 0o755);
+        f.does(&f.keg(&f.root.join("other")));
+        let (r, online) = asked(&f);
+        assert!(r.unwrap_err().starts_with("failed at the installed nerd: ") && online.is_empty());
+    }
+
+    #[test]
+    fn an_upgrade_with_the_network_is_held_to_the_checked_release_and_asks_for_no_command() {
+        let f = fake("brew-online-other-bytes");
+        write(&f.root.join("other"), "#!/bin/sh\n", 0o755);
+        f.at("config", "exit 1");
+        f.does(&f.keg(&f.root.join("other")));
+        assert_eq!(asked(&f).0, Err("failed at the installed nerd: the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()));
+        assert_eq!(std::fs::metadata(f.brew.prefix.join("Cellar/nerd/0.99.0/bin/nerd")).unwrap().permissions().mode() & 0o777, 0o644);
+
+        let f = fake("brew-online-fails");
+        f.does("echo 'Error: no space left' >&2; exit 1");
+        assert_eq!(asked(&f).0, Err("failed at brew upgrade: Homebrew said \"Error: no space left\"".into()));
+        f.at("update", "echo 'Error: Fetching /x failed!' >&2; exit 1");
+        assert_eq!(asked(&f).0, Err("failed at brew upgrade: Homebrew said \"Error: no space left\"; brew update: Homebrew said \"Error: Fetching /x failed!\"".into()));
+
+        // The tap behind this release, or already past it: brew upgrades nothing.
+        let f = fake("brew-online-other-release");
+        f.at("config", "exit 1");
+        write(&f.root.join("fresh.rb"), TAPS_OWN, 0o644);
+        assert_eq!(asked(&f), (Err("nerd's Homebrew tap does not hold nerd 0.99.0; try again later".into()), "update\n".into()));
+        write(&f.root.join("fresh.rb"), "class Nerd < Formula\n  # mine\nend\n", 0o644);
+        assert_eq!(asked(&f).0, Err("nerd's Homebrew tap does not hold nerd 0.99.0; its Formula/nerd.rb was changed on this Mac".into()));
+
+        // A failed upgrade that links the old nerd again leaves it able to run, though nothing was linked at the start.
+        let f = fake("brew-online-old-again");
+        let (opt, old) = (f.brew.prefix.join("opt/nerd"), f.brew.prefix.join("Cellar/nerd/0.21.0"));
+        std::fs::remove_file(&opt).unwrap();
+        f.does(&format!("ln -sfn '{}' '{}'; exit 1", old.display(), opt.display()));
+        assert_eq!(asked(&f).0, Err("failed at brew upgrade: Homebrew gave no reason".into()));
+        assert_eq!(std::fs::metadata(old.join("bin/nerd")).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // A formula naming this archive and installing another version: that nerd may not run, is not linked or pinned.
+        let f = fake("brew-online-other-version");
+        let (pin, link) = (f.brew.prefix.join("var/homebrew/pinned/nerd"), f.brew.prefix.join("bin/nerd"));
+        write(&pin, "", 0o644);
+        f.at("config", "exit 1");
+        f.does(&format!("{}; rm -f '{}'", f.installs().replace("0.99.0", "9.9.9"), link.display()));
+        let keg = f.brew.prefix.join("Cellar/nerd/9.9.9");
+        let said = format!("failed at the installed nerd: Homebrew installed {}, not the nerd 0.99.0 nerd checked; it will not run: run brew reinstall nerd", keg.display());
+        assert_eq!(asked(&f), (Err(said), "update\nunpin nerd\nupgrade nerdterm/tap/nerd\n".into()));
+        assert_eq!(std::fs::metadata(keg.join("bin/nerd")).unwrap().permissions().mode() & 0o777, 0o644);
+        let old = f.brew.prefix.join("Cellar/nerd/0.21.0/bin/nerd");
+        assert_eq!(std::fs::metadata(old).unwrap().permissions().mode() & 0o777, 0o755, "the nerd there before is left alone");
+
+        // One run at a time on this way too, for an archive that holds more than nerd.
+        let f = fake("brew-online-locked");
+        f.does(&f.installs());
+        let held = lock(&f.brew.state).unwrap();
+        assert!(f.brew.upgrade(TAG, NAME, &f.root.join("run"), BREW_LIMIT, false).is_err() && !f.root.join("online").exists());
+        drop(held);
+        assert_eq!(f.brew.upgrade(TAG, NAME, &f.root.join("run"), BREW_LIMIT, false), Ok("nerd 0.99.0".into()));
+        assert!(!f.root.join("profile").exists(), "never with nerd's formula");
+
+        let keeps = ["HOMEBREW_GITHUB_API_TOKEN", "https_proxy", "ALL_PROXY", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK"];
+        assert!(keeps.iter().all(|k| theirs(k)) && !["NERD_SOCKET", "PATH", "GH_TOKEN", "DYLD_INSERT_LIBRARIES"].iter().any(|k| theirs(k)));
+        let env: std::collections::BTreeMap<_, _> = f.brew.online_cmd(&["update"], Path::new("/x")).get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned()))).collect();
+        assert!(env.contains_key("HOMEBREW_NO_AUTOREMOVE") && env.contains_key("PATH") && !env.keys().any(|k| k.starts_with("NERD_")), "{env:?}");
     }
 
     #[test]
@@ -627,9 +898,6 @@ mod tests {
         std::fs::remove_file(&receipt).unwrap();
         assert!(Brew::of(&exe).is_none(), "no receipt");
         std::fs::write(&receipt, r#"{"source":{"tap":"nerdterm/tap"}}"#).unwrap();
-        std::fs::rename(f.tap(), f.root.join("moved")).unwrap();
-        assert!(Brew::of(&exe).is_none(), "no tap folder");
-        std::fs::rename(f.root.join("moved"), f.tap()).unwrap();
         std::fs::rename(f.brew.prefix.join("bin/brew"), f.root.join("brew")).unwrap();
         std::os::unix::fs::symlink(f.root.join("brew"), f.brew.prefix.join("bin/brew")).unwrap();
         assert!(Brew::of(&exe).is_none(), "brew is a link, not this prefix's own file");
@@ -671,8 +939,24 @@ mod tests {
         assert_eq!(check_tap(&tap, &dir), Ok(()), "a file brew does not read, changed upstream");
         write(&tap.join(".git/info/exclude"), "/x\n", 0o644);
         write(&tap.join("x"), "", 0o644);
-        assert_eq!(check_tap(&tap, &dir), Err(REFUSED.into()), "an ignored file");
+        write(&tap.join(".DS_Store"), "", 0o644);
+        assert_eq!(check_tap(&tap, &dir), Ok(()), "files of no commit that brew does not read: Finder's, an ignored one");
         std::fs::remove_file(tap.join("x")).unwrap();
+        write(&tap.join("Aliases/y"), "", 0o644);
+        assert_eq!(check_tap(&tap, &dir), Err(REFUSED.into()), "one that it reads");
+        std::fs::remove_dir_all(tap.join("Aliases")).unwrap();
+        for (p, link) in [("aliases/y", false), ("FORMULA_RENAMES.json", false), ("Aliases", true), ("casks", true)] {
+            if link {
+                std::os::unix::fs::symlink("/tmp", tap.join(p)).unwrap();
+            } else {
+                write(&tap.join(p), "", 0o644);
+            }
+            assert_eq!(check_tap(&tap, &dir), Err(REFUSED.into()), "{p}");
+            std::fs::remove_file(tap.join(p)).unwrap();
+            let _ = std::fs::remove_dir(tap.join("aliases"));
+        }
+        write(&tap.join("Formula/.DS_Store"), "", 0o644);
+        assert_eq!(check_tap(&tap, &dir), Ok(()), "Finder's, beside the formula");
         for extra in ["cmd/brew-x.rb", "Aliases/nerd2", "formula_renames.json", "tap_migrations.json", "Formula/other.rb", "Casks/x", "HomebrewFormula/x"] {
             write(&tap.join(extra), "", 0o644);
             git(&tap, &["add", "-A"]);
@@ -815,7 +1099,7 @@ mod tests {
             assert_eq!(f.formula_now(), TAPS_OWN);
             assert!(!f.root.join("upgraded").exists() && !f.saved().exists() && !f.cache().exists(), "no brew upgrade, nothing primed");
         };
-        let staged = "failed at Homebrew's temp folder: Homebrew stages in /private/tmp, not in nerd's own folder (HOMEBREW_TEMP in a brew.env, or the folder not writable); remove HOMEBREW_TEMP from your brew.env, or run brew update && brew upgrade nerd";
+        let staged = "failed at Homebrew's temp folder: Homebrew stages in /private/tmp, not in nerd's own folder (HOMEBREW_TEMP in a brew.env, or the folder not writable); remove HOMEBREW_TEMP from your brew.env";
         let f = fake("brew-temp");
         f.at("config", "echo 'HOMEBREW_TEMP: /private/tmp'; exit 0");
         assert_eq!(upgrade(&f, BREW_LIMIT), Err(staged.into()), "a brew.env's HOMEBREW_TEMP");
@@ -826,7 +1110,7 @@ mod tests {
 
         let f = fake("brew-cache-elsewhere");
         f.at("cache", "echo /Users/someone/Homebrew; exit 0");
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at Homebrew's cache: Homebrew's cache is /Users/someone/Homebrew, not ~/Library/Caches/Homebrew; remove HOMEBREW_CACHE from your brew.env, or run brew update && brew upgrade nerd".into()));
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at Homebrew's cache: Homebrew's cache is /Users/someone/Homebrew, not ~/Library/Caches/Homebrew; remove HOMEBREW_CACHE from your brew.env".into()));
         untouched(&f);
     }
 
@@ -864,14 +1148,14 @@ mod tests {
     #[test]
     fn after_the_upgrade_homebrew_s_nerd_must_be_the_checked_release_and_is_never_run() {
         let f = fake("brew-nothing");
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err(format!("failed at brew upgrade: Homebrew did not install nerd 0.99.0: {} leads to {}; run brew update && brew upgrade nerd", f.brew.prefix.join("opt/nerd").display(), f.brew.prefix.join("Cellar/nerd/0.21.0").display())), "brew did nothing and said nothing");
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err(format!("failed at brew upgrade: Homebrew did not install nerd 0.99.0: {} leads to {}", f.brew.prefix.join("opt/nerd").display(), f.brew.prefix.join("Cellar/nerd/0.21.0").display())), "brew did nothing and said nothing");
         assert_eq!(f.formula_now(), TAPS_OWN);
 
         let f = fake("brew-other-bytes");
         let ran = f.root.join("ran");
         write(&f.root.join("other"), &format!("#!/bin/sh\ntouch '{}'\necho 'nerd 0.99.0'\n", ran.display()), 0o755);
         f.does(&f.keg(&f.root.join("other")));
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at brew upgrade: the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()));
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at the installed nerd: the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()));
         let exe = f.brew.prefix.join("Cellar/nerd/0.99.0/bin/nerd");
         assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o644, "kept, not runnable");
         assert!(!ran.exists(), "nerd ran nothing Homebrew installed");
@@ -884,7 +1168,7 @@ mod tests {
         write(&planted, &format!("#!/bin/sh\ntouch '{}'\n", f.root.join("ran").display()), 0o755);
         f.does(&format!("mkdir -p '{k}/bin' && ln -s '{}' '{k}/bin/nerd' && ln -sfn '{k}' '{p}/opt/nerd' && ln -sfn '{k}/bin/nerd' '{p}/bin/nerd'", planted.display(), k = k.display(), p = p.display()));
         let bin = k.join("bin");
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err(format!("failed at brew upgrade: Homebrew's nerd 0.99.0 has no plain file at {}; it will not run: run chmod 755 {}, then brew reinstall nerd", bin.join("nerd").display(), bin.display())));
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err(format!("failed at the installed nerd: Homebrew's nerd 0.99.0 has no plain file at {}; it will not run: run chmod 755 {}, then brew reinstall nerd", bin.join("nerd").display(), bin.display())));
         assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o644, "the keg's bin cannot be searched");
         assert!(Command::new(p.join("bin/nerd")).status().is_err(), "nothing runs through Homebrew's link");
         assert!(!f.root.join("ran").exists(), "the planted program never ran");
@@ -892,33 +1176,26 @@ mod tests {
 
         let f = fake("brew-unreadable");
         f.does(&format!("{} && chmod 311 '{}'", f.installs(), f.brew.prefix.join("Cellar/nerd/0.99.0/bin/nerd").display()));
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at brew upgrade: the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()), "a keg nerd cannot read");
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at the installed nerd: the nerd Homebrew installed is not the release nerd checked; it will not run: run brew reinstall nerd".into()), "a keg nerd cannot read");
         assert_eq!(std::fs::metadata(f.brew.prefix.join("Cellar/nerd/0.99.0/bin/nerd")).unwrap().permissions().mode() & 0o777, 0o644);
     }
 
     #[test]
-    fn a_pinned_nerd_is_told_to_unpin() {
-        let f = fake("brew-pinned");
-        f.does("echo 'Error: Not upgrading 1 pinned package:' >&2; echo 'nerd 0.21.0' ; exit 1");
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at brew upgrade: Homebrew said \"Error: Not upgrading 1 pinned package:\"; run brew unpin nerd, then brew update && brew upgrade nerd".into()));
-    }
-
-    #[test]
-    fn a_failed_or_stopped_brew_leaves_the_tap_as_it_was_and_says_what_to_do() {
+    fn a_failed_or_stopped_brew_leaves_the_tap_as_it_was() {
         let f = fake("brew-fail");
         f.does("exit 1");
-        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at brew upgrade: Homebrew gave no reason; run brew update && brew upgrade nerd".into()));
+        assert_eq!(upgrade(&f, BREW_LIMIT), Err("failed at brew upgrade: Homebrew gave no reason".into()));
         assert_eq!(f.formula_now(), TAPS_OWN);
 
         f.does("sleep 30");
         let e = upgrade(&f, Duration::from_secs(1)).unwrap_err();
-        assert!(e.starts_with("failed at brew upgrade: did not finish in 1 s") && e.ends_with("; run brew update && brew upgrade nerd") && !e.contains("brew link"), "{e}");
+        assert!(e.starts_with("failed at brew upgrade: did not finish in 1 s"), "{e}");
         assert_eq!(f.formula_now(), TAPS_OWN);
         assert!(!f.saved().exists());
 
         f.does(&format!("echo 'Error: nerd: no bottle' >&2; rm -f '{}'; exit 1", f.brew.prefix.join("bin/nerd").display()));
         let e = upgrade(&f, BREW_LIMIT).unwrap_err();
-        assert!(e.starts_with("failed at brew upgrade: Homebrew said \"Error: nerd: no bottle\"; nerd is no longer linked into") && e.ends_with("run brew link nerd, then brew update && brew upgrade nerd"), "{e}");
+        assert_eq!(e, "failed at brew upgrade: Homebrew said \"Error: nerd: no bottle\"");
         assert_eq!(f.formula_now(), TAPS_OWN);
         assert!(!f.saved().exists());
     }

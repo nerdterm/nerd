@@ -4844,13 +4844,24 @@ mod tests {
         let shown = screen(&mut app);
         // a long path wraps under its column, so it is read with the frames and the space taken out
         let flat: String = shown.chars().filter(|c| !c.is_whitespace() && *c != '\u{2502}').collect();
-        for want in [crate::version_line().as_str(), "This server", "running", "config.json", "daemon.log", "Licence", "MIT", "[Enter] copy version", "[Esc] close"] {
+        for want in [crate::version_line().as_str(), "This server", "running", "config.json", "daemon.log", "Website", "https://nerdterm.dev", "Licence", "MIT", "© 2026 Evgeniy Kovrov", "[Enter] copy version", "[w] open website", "[Esc] close"] {
             assert!(flat.contains(&want.replace(' ', "")), "{want}:\n{shown}");
         }
         let (x, y) = find_on_screen(&shown, "[Esc] close").unwrap();
         let down = crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), column: x, row: y, modifiers: KeyModifiers::NONE };
         app.mouse(down, app.screen);
         assert!(!app.overlay.is_open() && !String::from_utf8_lossy(&app.to_client).contains("\x1b]52;"), "[Esc] close is clickable and copies nothing");
+        // A window on another Mac is told the address: nothing opens where nobody sits.
+        app.caps.bye = true;
+        app.overlay = app.run_action(Action::About, &MenuCtx::Global);
+        app.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(app.toast.as_deref().is_some_and(|t| t.contains("https://nerdterm.dev/")), "{:?}", app.toast);
+        app.toast = None;
+        app.overlay = app.run_action(Action::About, &MenuCtx::Global);
+        let (x, y) = find_on_screen(&screen(&mut app), "[w] open website").unwrap();
+        app.mouse(crossterm::event::MouseEvent { column: x, row: y, ..down }, app.screen);
+        assert!(app.toast.as_deref().is_some_and(|t| t.contains("https://nerdterm.dev/")), "by mouse: {:?}", app.toast);
+        app.caps.bye = false;
         app.overlay = app.run_action(Action::About, &MenuCtx::Global);
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(String::from_utf8_lossy(&app.to_client).contains("\x1b]52;"), "the version goes to the clipboard");

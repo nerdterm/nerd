@@ -110,7 +110,7 @@ esac
 # Set by nerd's Homebrew upgrade: Homebrew installs what passed, with nerd's formula, whose only action is bin.install "nerd".
 if [ "${NERD_INSTALL_VERIFY_ONLY:-}" = 1 ]; then
     [ -n "${want:-}" ] || die "not a release archive, nothing installed"
-    [ "$(tar -tzf "$archive")" = nerd ] || die "this release needs Homebrew's own formula: run brew update && brew upgrade nerd"
+    [ "$(tar -tzf "$archive")" = nerd ] || die "this release needs Homebrew's own formula"
     say "verified nerd $got"
     exit 0
 fi
