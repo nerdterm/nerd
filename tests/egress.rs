@@ -102,6 +102,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/trial.rs", "trial", "spawn", "exe --plugin-exec", "local", "a plugin's trial run, with no network"),
     ("src/release.rs", "install_cmd", "spawn", "\"/bin/sh\"", "local", "the embedded install.sh on the downloaded archive: release-key signature with /usr/bin/openssl, checksum, unpack, sign, rename into ~/.local/bin, or for a Homebrew upgrade the checks alone; with an archive it reaches no network"),
     ("src/release/brew.rs", "cmd", "spawn", "& self . run", "local", "brew --version, brew config, brew --cache and brew upgrade nerdterm/tap/nerd for a Homebrew nerd, under /usr/bin/sandbox-exec with the network denied; Homebrew's own build sandbox starts outside it"),
+    ("src/release/brew.rs", "online_cmd", "spawn", "self . prefix . join (\"bin/brew\")", "brew", "brew update, brew tap and brew upgrade nerdterm/tap/nerd on the upgrade's click, only where the upgrade with no network cannot work; brew unpin, pin and link nerd beside it"),
     ("src/release/brew.rs", "tap_git", "spawn", "git", "local", "git status and ls-files on nerd's Homebrew tap before and after its upgrade, only the prefix's or the system's git"),
     ("src/release/brew.rs", "archived_nerd", "spawn", "\"/usr/bin/tar\" -xOzf", "local", "reads nerd out of the checked archive to compare it with the one Homebrew installed, writing no file"),
 ];
@@ -441,6 +442,7 @@ fn the_link_row_names_the_help_page_opened_from_search() {
     let doc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/privacy-and-security.md")).unwrap();
     let row = doc.lines().find(|l| l.contains("<!-- egress:link -->")).expect("the egress:link row");
     assert!(row.contains("Search"), "a help page opened from Search is a link door: {row}");
+    assert!(row.contains("**About nerd…**"), "so is the website opened from About: {row}");
 }
 
 #[test]

@@ -213,7 +213,7 @@ COPYFILE_DISABLE=1 tar -czf "$a" -C "$g/vextra/build" nerd extra
 (cd "$g/vextra" && shasum -a 256 "$(basename "$a")" >"$(basename "$a").sha256")
 sign "$a.sha256" main
 verify "$a" extra
-[ "$rc" = 1 ] && grep -qx "nerd: this release needs Homebrew's own formula: run brew update && brew upgrade nerd" "$t/out" || bad "verify-only, a file beside nerd: $(cat "$t/out")"
+[ "$rc" = 1 ] && grep -qx "nerd: this release needs Homebrew's own formula" "$t/out" || bad "verify-only, a file beside nerd: $(cat "$t/out")"
 a=$(release "$g/vname" 0.99.0 main)
 cp "$a" "$g/vname/nerd.tar.gz"
 (cd "$g/vname" && shasum -a 256 nerd.tar.gz >nerd.tar.gz.sha256)

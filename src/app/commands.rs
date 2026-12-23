@@ -211,6 +211,7 @@ impl App {
             Pending::DisconnectAll => "Disconnect everyone",
             Pending::LeaveTmux | Pending::CopyResumeCommand => "nerd is inside tmux",
             Pending::OpenRemote(_) | Pending::CopyCommand(_) | Pending::Dismiss => "Servers",
+            Pending::About(_) => "About nerd",
             Pending::OpenServer(..) => "Open a server",
             Pending::ServerStop(_) | Pending::StrayStop(..) => "Stop server",
             Pending::ServerUpdate(_) => "Update server",
@@ -291,7 +292,7 @@ impl App {
             Pending::DeletePath(_) => 0,
             // Detach never reaches here: its dialog is built on its own.
             Pending::Detach | Pending::DisconnectAll | Pending::Update | Pending::LeaveTmux | Pending::CopyResumeCommand => 0,
-            Pending::OpenRemote(_) | Pending::OpenServer(..) | Pending::CopyCommand(_) | Pending::Dismiss | Pending::ShowInFinder(_) | Pending::InstallHook(_) | Pending::ConfirmResume(_) | Pending::RemoveHook | Pending::StopServer | Pending::PluginReady(..) | Pending::RemovePlugin(_) | Pending::Rename(..) | Pending::Topology(..) | Pending::Preset(..) => 0,
+            Pending::OpenRemote(_) | Pending::OpenServer(..) | Pending::CopyCommand(_) | Pending::About(_) | Pending::Dismiss | Pending::ShowInFinder(_) | Pending::InstallHook(_) | Pending::ConfirmResume(_) | Pending::RemoveHook | Pending::StopServer | Pending::PluginReady(..) | Pending::RemovePlugin(_) | Pending::Rename(..) | Pending::Topology(..) | Pending::Preset(..) => 0,
             Pending::ServerStop(_) | Pending::ServerUpdate(_) | Pending::ServerRemove(_) | Pending::StrayStop(..) => 0,
             Pending::ReleaseInstall(_) | Pending::ReleaseDaily | Pending::Unsaved(_) => 0,
             Pending::CloseGroup(key) => self
@@ -338,11 +339,13 @@ impl App {
             vec!["This server".into(), format!("{}{up}", crate::session::instance_label(&id))],
             vec!["Settings".into(), crate::paths::shown(&crate::paths::config_path())],
             vec!["Logs".into(), crate::paths::shown(&crate::session::state_dir().join("daemon.log"))],
+            vec!["Website".into(), crate::help::SITE.trim_end_matches('/').into()],
             vec!["Licence".into(), "MIT".into()],
+            vec!["Copyright".into(), "© 2026 Evgeniy Kovrov".into()],
         ];
         let version = crate::version_line();
-        let dialog = crate::menu::Confirm::new("About nerd", version.clone()).rows(rows).labels(" [Enter] copy version ", " [Esc] close ");
-        Overlay::Confirm(dialog, Pending::CopyCommand(version))
+        let dialog = crate::menu::Confirm::new("About nerd", version.clone()).rows(rows).labels(" [Enter] copy version ", " [Esc] close ").other(" [w] open website ");
+        Overlay::Confirm(dialog, Pending::About(version))
     }
 
     /// The way back names the server's own Mac: a window from another one would otherwise read it as its own.
@@ -580,6 +583,9 @@ impl App {
                 self.remove_plugin(n, true);
             }
         }
+        if matches!(what, Pending::About(_)) {
+            self.open_page(crate::help::SITE);
+        }
         if let Pending::ReleaseInstall(tag) = &what {
             self.skip_release(tag);
         }
@@ -667,7 +673,7 @@ impl App {
                 self.to_client.extend(crate::select::copy(&cmd));
                 self.toast = Some(format!("copied: {cmd}"));
             }
-            Pending::CopyCommand(cmd) => {
+            Pending::CopyCommand(cmd) | Pending::About(cmd) => {
                 self.to_client.extend(crate::select::copy(&cmd));
                 self.toast = Some(format!("copied: {cmd}"));
             }
@@ -2468,6 +2474,8 @@ pub enum Pending {
     StrayStop(i32, PathBuf),
     /// A command for the human to run; the button copies it.
     CopyCommand(String),
+    /// About nerd, with its version line: yes copies it, the third button opens the website.
+    About(String),
     /// A dialog that only informs.
     Dismiss,
     /// Reveal a saved report in Finder.

@@ -302,7 +302,7 @@ impl App {
     }
 
     /// A help page on nerdterm.dev, opened on the server's Mac; a window from another Mac is told the address.
-    fn open_page(&mut self, url: &str) {
+    pub(super) fn open_page(&mut self, url: &str) {
         if self.caps.bye {
             self.toast = Some(format!("this window is on another Mac; the page is {url}"));
             return;

@@ -132,7 +132,7 @@ impl Env {
         std::os::unix::fs::symlink(keg.join("bin/nerd"), prefix.join("bin/nerd")).unwrap();
         std::fs::create_dir_all(prefix.join("opt")).unwrap();
         std::os::unix::fs::symlink(&keg, prefix.join("opt/nerd")).unwrap();
-        let (r, t, p) = (root.display(), tap.display(), prefix.display());
+        let (r, t, p, s) = (root.display(), tap.display(), prefix.display(), self.served.display());
         let script = |p: &Path, text: String| {
             std::fs::write(p, text).unwrap();
             std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -141,7 +141,7 @@ impl Env {
         script(
             &prefix.join("bin/brew"),
             format!(
-                "#!/bin/sh\ncase $1 in\n--version) echo 'Homebrew 7.0.11' ;;\nconfig) echo \"HOMEBREW_TEMP: $HOMEBREW_TEMP\" ;;\n--cache) echo \"$HOME/Library/Caches/Homebrew\" ;;\n\
+                "#!/bin/sh\nif [ -z \"$HOMEBREW_CURL_RETRIES\" ]; then echo \"$*\" >> '{r}/online'; fi\ncase $1 in\nupdate) printf 'class Nerd < Formula\\n  sha256 \"%s\"\\nend\\n' \"$(cut -c1-64 '{s}/{ARCHIVE}.sha256')\" > '{t}/Formula/nerd.rb' ;;\n--version) echo 'Homebrew 7.0.11' ;;\nconfig) echo \"HOMEBREW_TEMP: $HOMEBREW_TEMP\" ;;\n--cache) echo \"$HOME/Library/Caches/Homebrew\" ;;\n\
                  upgrade) cp '{t}/Formula/nerd.rb' '{r}/seen.rb'; d=\"$HOME/Library/Caches/Homebrew/downloads\"; ls \"$d\" > '{r}/cached'; k='{p}/Cellar/nerd/99.0.0'; mkdir -p \"$k/bin\" && tar -xOzf \"$d\"/*--{ARCHIVE} nerd > \"$k/bin/nerd\" && chmod 755 \"$k/bin/nerd\" && ln -sfn \"$k\" '{p}/opt/nerd' ;;\n*) exit 9 ;;\nesac\n"
             ),
         );
@@ -431,7 +431,15 @@ fn a_homebrew_upgrade_takes_only_a_signed_archive_of_nerd_alone() {
     e.archive_with("#!/bin/sh\necho 'nerd 99.0.0 (test)'\n", &["LICENSE"]);
     std::fs::write(&go, TAG).unwrap();
     e.run(&nerd, &["--check-update", "--install", "--window"], &vars);
-    assert_eq!(e.said()["Failed"], "this release needs Homebrew's own formula: run brew update && brew upgrade nerd");
+    // Signed, but more than nerd in it: left to the tap's own formula, with the network, and no command asked for.
+    let failed = e.said()["Failed"].as_str().unwrap_or_default().to_string();
+    assert!(failed.starts_with("failed at brew upgrade: Homebrew said ") && !failed.contains("run brew"), "the stand-in finds no primed archive: {failed}");
+    assert!(e.log().contains("release v99.0.0: not installed without the network, it holds more than nerd; running brew update and brew upgrade"), "{}", e.log());
+    let online = std::fs::read_to_string(root.join("online")).unwrap();
+    assert_eq!(online, "update\nupgrade nerdterm/tap/nerd\n");
+    assert!(!root.join("profile").exists(), "not with nerd's formula");
+    let _ = std::fs::remove_file(root.join("seen.rb"));
+    let _ = std::fs::remove_file(root.join("online"));
 
     e.archive("#!/bin/sh\necho 'nerd 99.0.0 (test)'\n");
     e.sign("other");
@@ -439,6 +447,6 @@ fn a_homebrew_upgrade_takes_only_a_signed_archive_of_nerd_alone() {
     e.run(&nerd, &["--check-update", "--install", "--window"], &vars);
     assert_eq!(e.said()["Failed"], "the signature does not check against nerd's release keys, nothing installed");
 
-    assert!(!root.join("profile").exists() && !root.join("seen.rb").exists(), "brew never ran");
+    assert!(!root.join("profile").exists() && !root.join("online").exists(), "brew never ran");
     assert!(!e.home.join(".local/bin").exists());
 }
