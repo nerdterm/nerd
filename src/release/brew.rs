@@ -3,6 +3,7 @@
 //! and puts the tap's formula back. Where this Homebrew cannot do that, nerd runs `brew update` and `brew upgrade` as the
 //! person would ("What leaves nerd", `egress:release-check`, `egress:brew`).
 
+use nix::sys::signal::Signal;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
@@ -111,15 +112,14 @@ impl Brew {
         let want = sha256_hex(&archived_nerd(&bytes)?);
         let temp = dir.join("tmp");
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&temp);
-        let brew = |args: &[&str], limit: Duration| match run(self.online_cmd(args, &temp), limit, dir)? {
+        let asking = |args: &[&str], limit: Duration, ask: Signal| match run_asking(self.online_cmd(args, &temp), limit, dir, ask)? {
             (true, ..) => Ok(()),
             (false, out, err) => Err(said(&out, &err)),
         };
+        let brew = |args: &[&str], limit: Duration| asking(args, limit, Signal::SIGTERM);
         let mut and = String::new();
         // `brew update` puts a half-merged tap back on an INT only.
-        ASK.store(nix::libc::SIGINT, std::sync::atomic::Ordering::SeqCst);
-        let updated = brew(&["update"], UPDATE_LIMIT);
-        ASK.store(nix::libc::SIGTERM, std::sync::atomic::Ordering::SeqCst);
+        let updated = asking(&["update"], UPDATE_LIMIT, Signal::SIGINT);
         // Another tap that cannot be fetched fails the update too: the formula tells whether nerd's own came.
         if let Err(e) = updated {
             crate::log::warn(&format!("release {tag}: brew update: {e}"));
@@ -338,7 +338,7 @@ fn brew_env(prefix: &Path, temp: &Path) -> Vec<(String, std::ffi::OsString)> {
 /// The signal that told this run to stop, or 0; and brew's process group while one runs.
 static STOPPED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// The signal brew's group is asked to stop with, before the KILL.
+/// For the handler: the signal the running group is asked to stop with, before the KILL.
 static ASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(nix::libc::SIGTERM);
 /// The broker kills this run 250 ms after its TERM: brew's group is killed inside that.
 const TERM_GRACE: Duration = Duration::from_millis(100);
@@ -375,9 +375,13 @@ fn listen() {
     });
 }
 
+fn run(cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, String), String> {
+    run_asking(cmd, limit, dir, Signal::SIGTERM)
+}
+
 /// `cmd` in a process group of its own, its output in files in `dir`; past `limit`, or when this run is told to stop,
-/// `ASK` (TERM) to that group, then KILL to the group and every process still under it. `Ok((succeeded, stdout, stderr))`.
-fn run(mut cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, String), String> {
+/// `ask` to that group, then KILL to the group and every process still under it. `Ok((succeeded, stdout, stderr))`.
+fn run_asking(mut cmd: Command, limit: Duration, dir: &Path, ask: Signal) -> Result<(bool, String, String), String> {
     #[cfg(not(test))]
     listen();
     if let Some((_, why)) = stopped() {
@@ -386,13 +390,14 @@ fn run(mut cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, S
     let (o, e) = (dir.join("out"), dir.join("err"));
     let file = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
     cmd.stdout(file(&o)?).stderr(file(&e)?).process_group(0);
+    ASK.store(ask as i32, std::sync::atomic::Ordering::SeqCst);
     let mut child = cmd.spawn().map_err(|e| format!("did not start: {e}"))?;
     GROUP.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     let start = Instant::now();
     let done = loop {
         if let Some((sig, why)) = stopped() {
             // ceiling: after a TERM Homebrew's rescue is cut to 100 ms, and on a busy Mac the broker's KILL can still come first, leaving the formula to the next run's recovery; the way past is a longer grace in the broker for the release run.
-            stop(&mut child, if sig == nix::libc::SIGTERM { TERM_GRACE } else { GRACE });
+            stop(&mut child, ask, if sig == nix::libc::SIGTERM { TERM_GRACE } else { GRACE });
             break Err(why);
         }
         match child.try_wait() {
@@ -405,7 +410,7 @@ fn run(mut cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, S
             Err(e) => break Err(e.to_string()),
         }
         if start.elapsed() >= limit {
-            stop(&mut child, GRACE);
+            stop(&mut child, ask, GRACE);
             break Err(format!("did not finish in {} s and was stopped; a build Homebrew started may still be running", limit.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -414,11 +419,11 @@ fn run(mut cmd: Command, limit: Duration, dir: &Path) -> Result<(bool, String, S
     done
 }
 
-fn stop(child: &mut std::process::Child, grace: Duration) {
-    use nix::sys::signal::{Signal, kill, killpg};
+fn stop(child: &mut std::process::Child, ask: Signal, grace: Duration) {
+    use nix::sys::signal::{kill, killpg};
     use nix::unistd::Pid;
     let group = Pid::from_raw(child.id() as i32);
-    let _ = killpg(group, Signal::try_from(ASK.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(Signal::SIGTERM));
+    let _ = killpg(group, ask);
     let t = Instant::now();
     let mut gone = false;
     while !gone && t.elapsed() < grace {

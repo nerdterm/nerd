@@ -287,6 +287,16 @@ fn a_trial_runs_the_plugin_without_network_and_says_what_it_did() {
     let (ok, out) = env.nerd(&["--plugin-trial", concat!(env!("CARGO_MANIFEST_DIR"), "/templates/segment")]);
     assert!(ok && out.contains("  connected\n") && out.contains("it sent Segment"), "{out}");
 
+    // A stand-in for a system program, first on PATH in a folder that is not the system's (GNU coreutils, a wrapper).
+    let shadow = env.home.join("shadow");
+    std::fs::create_dir_all(&shadow).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/false", shadow.join("nc")).unwrap();
+    std::fs::write(shadow.join("mkfifo"), "#!/bin/sh\nexec /usr/bin/mkfifo \"$@\"\n").unwrap();
+    std::fs::set_permissions(shadow.join("mkfifo"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", shadow.display(), std::env::var("PATH").unwrap());
+    let (ok, out) = env.nerd_with(&["--plugin-trial", concat!(env!("CARGO_MANIFEST_DIR"), "/templates/segment")], &[("PATH", &path)]);
+    assert!(ok && out.contains("  connected\n") && out.contains("it sent Segment"), "{out}");
+
     let quiet = env.home.join("quiet");
     std::fs::create_dir_all(&quiet).unwrap();
     std::fs::write(quiet.join("plugin.json"), serde_json::json!({ "name": "quiet", "title": "Q", "exec": { "command": "sh", "args": ["p.sh"] }, "events": ["command"], "permissions": { "network": { "hosts": ["one.one.one.one"], "ports": [80] } } }).to_string()).unwrap();

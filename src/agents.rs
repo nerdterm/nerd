@@ -1009,7 +1009,7 @@ fn version(v: &str) -> Option<(u32, u32, u32)> {
     p.next().is_none().then_some(r)
 }
 
-/// Where a bare command name is looked for after PATH; a plugin's own PATH ends with the same folders.
+/// Where a bare command name is looked for after PATH; a plugin's own PATH takes from them what `plugins::plugin_path` keeps.
 pub const PATH_FALLBACK: [&str; 4] = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"];
 
 /// The program a plugin runs, as a canonical path: inside its folder, or an absolute or PATH-found binary.

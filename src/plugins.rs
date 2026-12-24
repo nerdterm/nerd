@@ -528,7 +528,7 @@ pub fn exec_main(args: &[String]) -> std::io::Result<()> {
     let mut cmd = crate::spawn::cmd(program);
     // Only these reach it: a token in the broker's environment is not the plugin's to read.
     cmd.args(&args[1..]).env_clear().envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(passed)));
-    cmd.env("PATH", plugin_path(&std::env::var("PATH").unwrap_or_default()));
+    cmd.env("PATH", plugin_path(&std::env::var("PATH").unwrap_or_default(), Path::new(program)));
     let Ok(net) = std::env::var("NERD_PLUGIN_NET") else { return become_plugin(cmd, &profile) };
     let net = crate::proxy::Net::parse(&net).ok_or_else(|| std::io::Error::other("NERD_PLUGIN_NET does not parse"))?;
     let listeners = crate::proxy::bind()?;
@@ -565,9 +565,15 @@ fn become_plugin(mut cmd: std::process::Command, profile: &str) -> std::io::Resu
     Err(cmd.exec())
 }
 
-/// The server's PATH, then the folders a plugin's command was looked for in: under a bare PATH it still finds its own program by name.
-fn plugin_path(path: &str) -> String {
-    path.split(':').filter(|d| !d.is_empty()).chain(crate::agents::PATH_FALLBACK).collect::<Vec<_>>().join(":")
+/// The server's PATH, then the folders a plugin's command was looked for in, less those that are neither the
+/// system's nor hold its own program: a program there of a system one's name (GNU coreutils' `rm`, a wrapper) would be found first and refused.
+// ceiling: the folder of the plugin's own `program` stays whole, so another program in it can still stand before a system one; a folder with a link to `program` alone is the way past.
+fn plugin_path(path: &str, program: &Path) -> String {
+    let runs = |d: &&str| {
+        let real = canon(Path::new(d));
+        real.starts_with("/bin") || real.starts_with("/usr/bin") || std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| e.path().canonicalize().is_ok_and(|p| p == program))
+    };
+    path.split(':').filter(|d| !d.is_empty()).chain(crate::agents::PATH_FALLBACK).filter(runs).collect::<Vec<_>>().join(":")
 }
 
 /// The environment a plugin gets: its own variables, and what a program needs to run at all.
@@ -1198,6 +1204,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plugin_s_path_holds_only_folders_it_can_run_programs_from() {
+        let dir = std::env::temp_dir().join(format!("nerd-plugin-path-{}", std::process::id()));
+        let (gnu, brew, keg) = (dir.join("gnubin"), dir.join("brew"), dir.join("Cellar/node"));
+        for d in [&gnu, &brew, &keg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(gnu.join("rm"), "").unwrap();
+        std::fs::write(keg.join("node-25"), "").unwrap();
+        // Homebrew's way: the name on PATH is a link to a program of another name.
+        std::os::unix::fs::symlink(keg.join("node-25"), brew.join("node")).unwrap();
+        let path = format!("{}::{}:/usr/bin:/nowhere:/bin", gnu.display(), brew.display());
+        let program = keg.join("node-25").canonicalize().unwrap();
+        let (sh, node) = (plugin_path(&path, Path::new("/bin/sh")), plugin_path(&path, &program));
+        let bare = plugin_path("", Path::new("/bin/sh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sh, "/usr/bin:/bin:/usr/bin:/bin");
+        assert_eq!(node, format!("{}:/usr/bin:/bin:/usr/bin:/bin", brew.display()), "it finds its own program by name, where it did");
+        assert_eq!(bare, "/usr/bin:/bin");
+    }
+
+    #[test]
     fn a_link_in_a_secret_folder_or_a_linked_file_denies_its_target_unless_home_above_or_a_device() {
         let home = std::env::temp_dir().join(format!("nerd-secret-links-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".ssh/deep")).unwrap();
@@ -1240,13 +1267,6 @@ mod tests {
         named.sort();
         secret.sort();
         assert_eq!(named, secret, "docs/plugins.md and SECRET disagree");
-    }
-
-    #[test]
-    fn a_plugin_s_path_ends_with_the_folders_its_command_was_looked_for_in() {
-        assert_eq!(plugin_path("/usr/bin:/bin"), "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
-        assert_eq!(plugin_path("/a::/b"), "/a:/b:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", "an empty entry is the current folder, and is dropped");
-        assert_eq!(plugin_path(""), "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
     }
 
     #[test]

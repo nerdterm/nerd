@@ -206,7 +206,10 @@ and `permissions` need an `exec`. `previews` is a built-in's name and is refused
 The plugin's environment: `NERD_SOCKET` (the plugin socket, below), `NERD_PLUGIN` (its name), `NERD_PLUGIN_DATA`
 (its writable folder, `<state root>/plugin-data/<name>/`), and `TMPDIR` set to the same folder; of the rest only
 `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*` and `TZ` pass, so no token in nerd's environment reaches it.
-`PATH` ends with the folders a bare `exec.command` is looked for in, so a plugin finds its own program by name.
+`PATH` holds only `/usr/bin`, `/bin` and those folders of your `PATH`, `/usr/local/bin` and `/opt/homebrew/bin` that hold
+the plugin's own program, so a program of a system one's name in another folder (GNU coreutils' `rm`) does not get in the
+way. Other programs in a folder that holds the plugin's own can still stand before the system's, and are refused: call
+the system's by its full path (`/usr/bin/nc`) there.
 Its stdout and stderr go to `output.log` there, made anew inside its sandbox at each start and never through a link.
 
 ## Protocol 2
