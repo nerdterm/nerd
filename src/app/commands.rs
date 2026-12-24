@@ -534,7 +534,10 @@ impl App {
         let (title, text) = match (self.notice.take(), self.toast.take()) {
             (Some(n), _) => ("What went wrong", n),
             (None, Some(t)) => ("Message", t),
-            (None, None) => return Overlay::None,
+            (None, None) => match self.standing {
+                Some(t) => ("Message", t.to_string()),
+                None => return Overlay::None,
+            },
         };
         let text = crate::render::unspoofed(&text);
         Overlay::Confirm(crate::menu::Confirm::new(title, text).info(), Pending::Dismiss)

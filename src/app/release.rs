@@ -31,16 +31,20 @@ impl App {
         self.dirty = true;
         if self.release_job.is_some() {
             if ask != ReleaseAsk::Daily {
-                self.notice = Some("nerd is already asking GitHub; the answer comes here".into());
+                self.release_busy();
             }
             return;
         }
         match self.release_exec(ask == ReleaseAsk::Install) {
             Ok(id) => {
                 self.release_job = Some((id, ask));
+                self.release_unheard = false;
                 match ask {
                     ReleaseAsk::Menu => self.toast = Some(ASKING.into()),
-                    ReleaseAsk::Install => self.toast = Some(if self.release_found.as_ref().is_some_and(|f| f.brew) { UPGRADING } else { DOWNLOADING }.into()),
+                    ReleaseAsk::Install => {
+                        self.toast = None;
+                        self.stand_release();
+                    }
                     ReleaseAsk::Daily => {}
                 }
             }
@@ -49,9 +53,53 @@ impl App {
         }
     }
 
+    fn stand_release(&mut self) {
+        self.standing = Some(if self.release_brew { UPGRADING } else { DOWNLOADING });
+    }
+
+    /// The install the broker runs, for the build an update hands over to; a check asked for is not carried.
+    pub fn installing(&self) -> Option<(usize, bool)> {
+        self.release_job.filter(|(_, ask)| *ask == ReleaseAsk::Install).map(|(id, _)| (id, self.release_brew))
+    }
+
+    /// The counterpart of `installing` after the handover.
+    pub(super) fn adopt_install(&mut self, (id, brew): (usize, bool)) {
+        self.release_job = Some((id, ReleaseAsk::Install));
+        self.release_brew = brew;
+        self.release_unheard = true;
+        self.stand_release();
+    }
+
+    /// A run whose end no note tells: the build before an update took the note, or the broker that ran it is gone.
+    // ceiling: a run killed with no answer in the second an update takes leaves the card up until ×; its pid in the handover is the way past.
+    pub(super) fn settle_release(&mut self, broker_gone: bool) {
+        let Some((_, ask)) = self.release_job else { return };
+        let said = if (self.release_unheard || broker_gone) && crate::release::answered() {
+            crate::release::take_said()
+        } else if broker_gone {
+            Said::Failed("nerd's helper ended before the answer came; nerd's log says more".into())
+        } else {
+            return;
+        };
+        self.release_job = None;
+        self.release_said(said, ask);
+    }
+
+    /// A second click while a run goes on: what that run does.
+    fn release_busy(&mut self) {
+        let doing = match self.release_job {
+            Some((_, ReleaseAsk::Install)) if self.release_brew => "upgrading with Homebrew",
+            Some((_, ReleaseAsk::Install)) => "downloading the release",
+            _ => "already asking GitHub",
+        };
+        self.notice = Some(format!("nerd is {doing}; the answer comes here"));
+    }
+
     /// `nerd --check-update --window`, run by the broker outside the sandbox with no tab and no terminal; it leaves
     /// its answer in a file.
     fn release_exec(&mut self, install: bool) -> Result<usize, String> {
+        // What a run nobody waited for left behind is not this one's answer.
+        crate::release::forget_said();
         let exec = self.plugins.take_id();
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nerd".into());
         let mut argv = vec![exe, "--check-update".to_string()];
@@ -88,15 +136,16 @@ impl App {
     fn release_said(&mut self, said: Said, ask: ReleaseAsk) {
         self.dirty = true;
         // The run's own card is answered now; anything said since stays.
-        if self.toast.as_deref().is_some_and(|t| t == ASKING || t == DOWNLOADING || t == UPGRADING) {
+        if self.toast.as_deref() == Some(ASKING) {
             self.toast = None;
         }
+        self.standing = None;
         match said {
             // The run logged it; a check nobody asked for just now does not interrupt.
             Said::Failed(_) if ask == ReleaseAsk::Daily => {}
             Said::Failed(e) => self.notice = Some(e),
             Said::Installed(v) => {
-                let place = if self.release_found.as_ref().is_some_and(|f| f.brew) { "with Homebrew" } else { "in ~/.local/bin" };
+                let place = if self.release_brew { "with Homebrew" } else { "in ~/.local/bin" };
                 self.release_found = None;
                 self.toast = Some(format!("{v} installed {place}"));
             }
@@ -145,6 +194,7 @@ impl App {
     pub(super) fn release_window(&mut self, f: Found) -> Overlay {
         use crate::menu::Confirm;
         self.dirty = true;
+        self.release_brew = f.brew;
         let (running, newest) = (crate::version_line(), format!("nerd {}", f.tag.trim_start_matches('v')));
         if self.release_on_disk(&f.tag) {
             let body = format!("The newest release is {newest}, and {} is already installed here: Update… switches {running} to it.", self.update_info);
@@ -180,7 +230,7 @@ impl App {
             return;
         }
         if self.release_job.is_some() {
-            self.notice = Some("nerd is already asking GitHub; the answer comes here".into());
+            self.release_busy();
             return;
         }
         if let Err(e) = crate::release::allow_install(&tag) {
@@ -242,6 +292,8 @@ impl App {
         if self.release_ask && !self.overlay.is_open() {
             self.offer_release_check();
         }
+        // Beside a broker too old to run it, the helper that does tells its runs' end itself.
+        self.settle_release(crate::broker::protocol() >= 1 && crate::broker::gone());
         // Not under an open release window: a run in flight would refuse its install button.
         let window = matches!(self.overlay, Overlay::Confirm(_, Pending::ReleaseInstall(_)));
         if self.release_at.elapsed() < RELEASE_EVERY || self.release_job.is_some() || window {

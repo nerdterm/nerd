@@ -685,6 +685,13 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
                 app.exited(id);
             }
             app.settle_exits();
+            // An install that left its answer is told by the next build: told here, the words would go with this one.
+            app.release_unheard = true;
+            while let Ok(n) = notes.try_recv() {
+                if !crate::release::answered() {
+                    app.exec_note(n);
+                }
+            }
             save_now(&mut app);
             app.plugins.stop_all();
             app.keep_unsaved();
@@ -1070,6 +1077,8 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
             next_id: app.next_id,
             from: crate::version_line(),
             hooks_since: app.hooks_since(),
+            // A helper beside an older broker ends with this build, and its runs with it.
+            installing: app.installing().filter(|_| crate::broker::protocol() >= 1),
         };
         crate::session::write_handover(&h)?;
         info(&format!("handover: {} panes, exec {}", h.panes.len(), std::env::current_exe()?.display()));

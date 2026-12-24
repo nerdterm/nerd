@@ -926,8 +926,9 @@ impl App {
             }
             Action::ToggleSidebar => self.toggle_sidebar(),
             Action::NoticeClose => {
-                self.notice = None;
-                self.toast = None;
+                if self.notice.take().is_none() & self.toast.take().is_none() {
+                    self.standing = None;
+                }
                 self.dirty = true;
             }
             Action::NoticeOpen => self.overlay = self.notice_window(),

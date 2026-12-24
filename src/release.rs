@@ -431,6 +431,15 @@ pub fn take_said() -> Said {
     take(&said_path()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| Said::Failed("the check ended without an answer; nerd's log says why".into()))
 }
 
+/// The last run left its answer, not taken yet.
+pub fn answered() -> bool {
+    said_path().exists()
+}
+
+pub fn forget_said() {
+    let _ = std::fs::remove_file(said_path());
+}
+
 /// The tag the window's install button was pressed for; the next `--install --window` run takes it.
 pub fn allow_install(tag: &str) -> std::io::Result<()> {
     crate::paths::write_private(&go_path(), "tmp", tag.as_bytes())

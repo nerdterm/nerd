@@ -147,6 +147,8 @@ pub struct App {
     pub notice: Option<String>,
     /// Neutral message ("copied"): not an error, no need to color it. It goes by itself after `TOAST`.
     pub toast: Option<String>,
+    /// What a run in the background does, until it ends: shown while no notice or toast is; only × puts it away early.
+    pub standing: Option<&'static str>,
     /// The toast on screen and since when.
     toast_since: Option<(String, Instant)>,
     /// Bytes for the client terminal, bypassing the frame (OSC 52). The daemon picks them up.
@@ -210,6 +212,10 @@ pub struct App {
     pub release_job: Option<(usize, ReleaseAsk)>,
     /// The newer release the last check found, neither installed nor skipped: its card's window and the menu's mark.
     pub release_found: Option<crate::release::Found>,
+    /// The release window last shown offered Homebrew's upgrade, not install.sh's: a skipped release is not in `release_found`.
+    release_brew: bool,
+    /// The end of the run may have gone to nobody, in an update: its answer file is looked for.
+    pub release_unheard: bool,
     /// When the daily check was last looked at.
     release_at: Instant,
     /// The first-start question waits for this window's first dialog to close.
@@ -382,6 +388,7 @@ impl App {
             cfg_save_pending: None,
             cfg_mtime: crate::config::mtime(),
             cfg_poll_at: Instant::now(),
+            standing: None,
             toast_since: None,
             plugins_seen: crate::install::seen(),
             plugins_commits: crate::install::commits(),
@@ -446,6 +453,8 @@ impl App {
             update_skipped: false,
             release_job: None,
             release_found: None,
+            release_brew: false,
+            release_unheard: false,
             release_at: Instant::now() - RELEASE_EVERY,
             release_ask: false,
             updated_changes: None,
@@ -1964,6 +1973,14 @@ mod tests {
         assert!(String::from_utf8_lossy(&out).contains("a=d,d=i,i=1"), "the picture goes under the notice card");
         app.notice = None;
         assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it closes");
+        let rows = std::mem::replace(&mut app.sidebar, false);
+        let _ = frame(&mut app);
+        app.standing = Some("upgrading with Homebrew…");
+        let (shown, out) = frame(&mut app);
+        assert!(shown.contains("upgrading with Homebrew…") && !String::from_utf8_lossy(&out).contains("a=d,d=i,i=1"), "a run's card stands beside the picture: {shown}");
+        app.standing = None;
+        app.sidebar = rows;
+        let _ = frame(&mut app);
         // Another space, with no tree of its own: the picture goes, and comes back with its space.
         app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: Vec::new(), active_tab: 0, isolation_new: None, files: Default::default() });
         app.active = 1;
@@ -2036,9 +2053,9 @@ mod tests {
             let drawn: String = buf.content().iter().map(|c| c.symbol()).collect();
             assert!(!body.contains("~/.local/bin") && drawn.contains(" upgrade with Homebrew "), "click_yes drops [Enter] from the shown label");
             app.perform(Pending::ReleaseInstall("v9.2.0".into()));
-            assert_eq!(app.toast.as_deref(), Some("upgrading with Homebrew…"));
+            assert_eq!(app.standing, Some("upgrading with Homebrew…"));
             release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
-            assert_eq!(app.toast.as_deref(), Some("nerd 9.2.0 installed with Homebrew"));
+            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
 
             app.overlay = app.check_release();
             release_ends(&mut app, Said::Failed("could not reach GitHub: (6) no host".into()));
@@ -2060,6 +2077,116 @@ mod tests {
             release_ends(&mut app, Said::Found(crate::release::Found { newer: false, ..found("v0.1.0") }));
             let Overlay::Confirm(c, Pending::Dismiss) = &app.overlay else { panic!("only told") };
             assert!(c.body_lines(200).join(" ").starts_with("Nothing newer: the newest release is nerd 0.1.0"));
+        });
+    }
+
+    #[test]
+    fn an_upgrade_is_said_until_it_ends_and_a_second_click_names_it() {
+        use crate::release::Said;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        const LINE: &str = "upgrading with Homebrew…";
+        let close = |app: &mut App| {
+            let _ = screen(app);
+            let x = app.view.hits.notice_close.expect("a ×");
+            app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x.x + 1, row: x.y, modifiers: KeyModifiers::NONE }, app.screen);
+        };
+        with_release_home("release-standing", || {
+            let mut app = with_one_space();
+            // Skipped earlier, so it is not kept as news: the words still name Homebrew.
+            crate::release::skip("v9.2.0").unwrap();
+            app.overlay = app.check_release();
+            release_ends(&mut app, Said::Found(crate::release::Found { brew: true, ..found("v9.2.0") }));
+            assert!(app.release_found.is_none());
+            app.overlay = Overlay::None;
+            app.perform(Pending::ReleaseInstall("v9.2.0".into()));
+            assert!(screen(&mut app).contains(LINE));
+
+            press(&mut app, KeyCode::Char('x'));
+            app.paste("text");
+            let sidebar = app.sidebar;
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+            assert_ne!(app.sidebar, sidebar, "Option and S did its work");
+            assert!(screen(&mut app).contains(LINE));
+            let card = app.view.hits.notice.expect("a card");
+            app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: card.x + 3, row: card.y + 1, modifiers: KeyModifiers::NONE }, app.screen);
+            assert!(matches!(&app.overlay, Overlay::Confirm(c, Pending::Dismiss) if c.body_lines(80).join(" ").contains(LINE)), "a click opens it in full");
+            press(&mut app, KeyCode::Esc);
+            assert!(screen(&mut app).contains(LINE), "and leaves it");
+            app.toast = Some("copied".into());
+            assert!(!screen(&mut app).contains(LINE), "a message said meanwhile goes over it");
+            app.tick_cfg();
+            app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - super::lifecycle::TOAST));
+            app.tick_cfg();
+            assert!(screen(&mut app).contains(LINE), "neither a key nor time takes it away");
+
+            app.overlay = app.check_release();
+            assert_eq!(app.notice.as_deref(), Some("nerd is upgrading with Homebrew; the answer comes here"));
+            close(&mut app);
+            assert!(screen(&mut app).contains(LINE), "× closes only what it stands on");
+            close(&mut app);
+            assert!(!screen(&mut app).contains(LINE) && app.release_job.is_some(), "put away, the upgrade goes on");
+
+            release_ends(&mut app, Said::Failed("Homebrew: no".into()));
+            assert_eq!((app.standing, app.notice.take().as_deref()), (None, Some("Homebrew: no")));
+            app.perform(Pending::ReleaseInstall("v9.2.0".into()));
+            release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
+            assert_eq!(app.toast.take().as_deref(), Some("nerd 9.2.0 installed with Homebrew"));
+
+            app.overlay = app.release_window(found("v9.3.0"));
+            app.overlay = Overlay::None;
+            app.perform(Pending::ReleaseInstall("v9.3.0".into()));
+            assert!(screen(&mut app).contains("downloading the release…"));
+            app.perform(Pending::ReleaseInstall("v9.3.0".into()));
+            assert_eq!(app.notice.take().as_deref(), Some("nerd is downloading the release; the answer comes here"));
+            release_ends(&mut app, Said::Installed("nerd 9.3.0".into()));
+            assert!(app.standing.is_none());
+
+            app.overlay = app.check_release();
+            app.overlay = app.check_release();
+            assert_eq!(app.notice.as_deref(), Some("nerd is already asking GitHub; the answer comes here"));
+        });
+    }
+
+    #[test]
+    fn an_install_outlives_an_update_and_a_lost_end_is_still_told() {
+        use crate::release::Said;
+        with_release_home("release-handover", || {
+            let mut old = with_one_space();
+            old.overlay = old.release_window(crate::release::Found { brew: true, ..found("v9.2.0") });
+            old.perform(Pending::ReleaseInstall("v9.2.0".into()));
+            let handed = old.installing().expect("a running install is handed over");
+            let h: crate::session::Handover = serde_json::from_value(serde_json::json!({"snapshot": {"version": 2, "spaces": []}, "panes": [], "broker_fd": 3, "listener_fd": 4, "client": null, "installing": handed})).unwrap();
+            let adopted = || {
+                let mut app = with_one_space();
+                app.adopt(&h);
+                assert_eq!((app.standing, app.release_job), (Some("upgrading with Homebrew…"), Some((handed.0, ReleaseAsk::Install))));
+                app
+            };
+            let mut app = adopted();
+            release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
+            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
+
+            // Its end went to the build before.
+            let mut app = adopted();
+            app.settle_release(false);
+            assert!(app.standing.is_some(), "still running");
+            crate::release::leave(&Said::Installed("nerd 9.2.0".into())).unwrap();
+            app.tick_release();
+            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
+
+            let mut app = adopted();
+            app.settle_release(true);
+            assert!(app.standing.is_none() && app.release_job.is_none() && app.notice.as_deref().is_some_and(|n| n.contains("helper ended")));
+
+            app.release_unheard = true;
+            crate::release::leave(&Said::Failed("an older run".into())).unwrap();
+            app.overlay = app.check_release();
+            app.settle_release(false);
+            assert!(app.release_job.is_some(), "what an older run left is not this one's answer");
+            crate::release::leave(&Said::Failed("a check from before an update".into())).unwrap();
+            app.settle_release(false);
+            assert!(app.release_job.is_some(), "a run of this build ends by its note");
+            assert!(app.installing().is_none(), "a check is not handed over");
         });
     }
 
