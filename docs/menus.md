@@ -241,7 +241,8 @@ from (turning a plugin on, removing, installing, updating).
 - Every change these windows make is refused from a window attached from inside a pane; reading them is not.
 - Main menu, after **Update…**: **Check for a new release…** asks GitHub, then opens "Check for a new release". For a newer
   release it shows the changelog, then **install** (**upgrade with Homebrew** for a Homebrew nerd; a click only), **[Esc] later**
-  and **[s] skip this release**; with nothing newer, or the newest already installed, it says so with **[Esc] close**. Install is
+  and **[s] skip this release**; with nothing newer, or the newest already installed, it says so with **[Esc] close**. While
+  a release installs, the card says so until it ends; × puts it away, and a second click names what is running. Install is
   refused from a window inside a pane or from another Mac. Settings → Updates: **Check for new releases**, off or daily, stored per Mac beside config.json
   and changed only from nerd's own window on that Mac.
 

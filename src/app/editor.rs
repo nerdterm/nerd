@@ -2065,6 +2065,7 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: 0,
+                installing: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
@@ -2160,6 +2161,7 @@ mod tests {
                 next_id: 4,
                 from: String::new(),
                 hooks_since: 0,
+                installing: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
@@ -2443,6 +2445,7 @@ mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: old.hooks_since(),
+            installing: None,
         };
         std::mem::forget(old);
         let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
@@ -2507,6 +2510,7 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: old.hooks_since(),
+                installing: None,
             };
             std::mem::forget(old);
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });

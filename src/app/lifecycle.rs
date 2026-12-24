@@ -158,6 +158,9 @@ impl App {
             pane.activity.wrote = ph.wrote.iter().map(|call| crate::hook::Wrote { call: call.clone(), path: String::new(), at: 0 }).collect();
             Some(pane)
         });
+        if let Some(run) = h.installing {
+            self.adopt_install(run);
+        }
         if h.hooks_since > 0 {
             self.editors.since = self.editors.since.min(h.hooks_since);
         }

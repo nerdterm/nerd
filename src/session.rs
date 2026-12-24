@@ -182,6 +182,9 @@ pub struct Handover {
     /// Unix seconds the first server of this run started: a hook call that ended before is no news to an editor; 0 from an older build.
     #[serde(default)]
     pub hooks_since: u64,
+    /// A release install the adopted broker runs: its exec id, and whether Homebrew does it.
+    #[serde(default)]
+    pub installing: Option<(usize, bool)>,
 }
 
 pub fn handover_path() -> PathBuf {
@@ -650,6 +653,7 @@ pub(crate) mod tests {
             next_id: 1,
             from: "nerd 0.6.0 (abc1234, 2026-09-30 22:25)".into(),
             hooks_since: 0,
+            installing: None,
         };
         let mut v = serde_json::to_value(&h).unwrap();
         for key in ["graphics", "terminal", "opened_by_nerd", "dark", "clients", "bye", "connects", "reattach", "machine"] {
@@ -1106,6 +1110,7 @@ pub(crate) mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: 0,
+            installing: Some((77, true)),
         }
     }
 
@@ -1149,6 +1154,7 @@ pub(crate) mod tests {
         assert!(h.caps.opens_windows);
         assert_eq!(h.caps.cell_px, 35, "the row height survives a handover");
         assert_eq!(h.broker_pid, 4321, "the broker pid survives a handover");
+        assert_eq!(h.installing, Some((77, true)), "a running install survives a handover");
         assert!(h.caps.switches, "a client that switches servers still does after an update");
         assert!(h.caps.command_keys, "a client that sends Command keys still may after an update");
     }

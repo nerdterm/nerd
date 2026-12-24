@@ -344,10 +344,15 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     let msg = match (&app.notice, &app.toast) {
         (Some(m), _) => Some((m.as_str(), true)),
         (None, Some(m)) => Some((m.as_str(), false)),
-        _ => None,
+        (None, None) => app.standing.map(|m| (m, false)),
     };
     let card_area = Rect { x: a.panes.x, width: full.right().saturating_sub(a.panes.x), ..body };
-    let card = msg.and_then(|(m, _)| notice_rect(card_area, m, app.card_more().is_some()));
+    let card = msg.and_then(|(m, _)| {
+        let r = notice_rect(card_area, m, app.card_more().is_some())?;
+        // A run's card can stand for minutes, and a picture under it goes: beside the file block where it fits whole.
+        let beside = notice_rect(a.panes, m, false).filter(|b| app.notice.is_none() && app.toast.is_none() && b.width == r.width);
+        Some(beside.unwrap_or(r))
+    });
 
     let tw = a.tree_w;
     // Kitty bytes only reach a terminal that answered the graphics query; tmux/screen would mangle them.
