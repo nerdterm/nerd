@@ -30,6 +30,8 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
     // No way the server ends drops an unsaved edit: the next start on this instance brings it back.
     app.keep_unsaved();
     app.dump_screens();
+    // At a logout the broker and the agents have the signal first: their sessions go into this last save.
+    hear_the_signal(app);
     save_now(app);
     sink.drain(Duration::from_secs(1));
     let level = if reason.starts_with("error:") || reason.starts_with("panic:") { Level::Error } else { Level::Info };
@@ -39,6 +41,47 @@ fn shut_down(app: &mut App, sink: &Sink, path: &std::path::Path, reason: &str) {
     let _ = std::fs::remove_file(crate::session::msock_path());
     let _ = std::fs::remove_file(crate::session::esock_path());
     crate::isolation::remove_shared();
+}
+
+/// Held while this server lives: two started at the same moment would both find no server, and both restore the session.
+/// An Update lets go of it for the exec, while its socket still answers.
+fn the_only_server(path: &std::path::Path, state: &std::path::Path, handed_over: bool) -> std::io::Result<Option<nix::fcntl::Flock<std::fs::File>>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let without = |why: &str| {
+        warn(&format!("going on without server.lock: {why}"));
+        Ok(None)
+    };
+    // No lock is no reason to end: at an Update every pane would end with this process.
+    let mut f = match std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(state.join("server.lock")) {
+        Ok(f) => f,
+        Err(e) => return without(&e.to_string()),
+    };
+    // A server on its way out has removed its socket and is still exiting.
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        match nix::fcntl::Flock::lock(f, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+            Ok(held) => return Ok(Some(held)),
+            Err((back, nix::errno::Errno::EWOULDBLOCK)) => f = back,
+            Err((_, e)) => return without(&e.to_string()),
+        }
+        if !handed_over && UnixStream::connect(path).is_ok() {
+            return Err(std::io::Error::other("server already running"));
+        }
+        if Instant::now() >= until {
+            if handed_over {
+                return without("another process holds it");
+            }
+            return Err(std::io::Error::other("another server holds server.lock and does not answer; nerd --list shows it"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Takes the broker's word of a forced quit's signal; before exits are settled, or a shell that ended of it takes its pane along.
+fn hear_the_signal(app: &mut App) {
+    if crate::broker::take_terminated() {
+        app.agents_cut();
+    }
 }
 
 /// Waits for every child that already finished, without blocking on a live one (the adopted broker).
@@ -159,6 +202,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
         .and_then(|b| serde_json::from_slice(&b).ok());
 
     crate::policy::init();
+    let _only = the_only_server(&path, &state, handover.is_some())?;
     let plugin_listener;
     let msock_listener;
     let esock_listener;
@@ -616,6 +660,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
         while let Ok(id) = exits.try_recv() {
             app.exited(id);
         }
+        hear_the_signal(&mut app);
         while let Ok(n) = notes.try_recv() {
             app.exec_note(n);
             redraw = true;
@@ -643,6 +688,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             redraw |= app.tick_battery();
             redraw |= app.tick_opening();
             redraw |= app.tick_spawns();
+            app.tick_cut();
             redraw |= app.tick_editor();
             redraw |= app.tick_edit();
             redraw |= app.tick_remote();
@@ -666,25 +712,32 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
 
         // On success, handover_exec never returns: the process image is the new build.
         if std::mem::take(&mut app.upgrade) {
-            // A pane with no master yet cannot cross over: its answer is waited for, or it fails.
-            while let Some(until) = app.spawn_wait() {
-                match spawns.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(s) => {
-                        app.spawned(s);
-                    }
-                    Err(_) => {
-                        if !crate::broker::gone() {
-                            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            loop {
+                // A pane with no master yet cannot cross over: its answer is waited for, or it fails.
+                while let Some(until) = app.spawn_wait() {
+                    match spawns.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                        Ok(s) => {
+                            app.spawned(s);
                         }
-                        app.tick_spawns();
+                        Err(_) => {
+                            if !crate::broker::gone() {
+                                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                            }
+                            app.tick_spawns();
+                        }
                     }
                 }
+                // A pane whose process already left must not cross over as if it were alive.
+                while let Ok(id) = exits.try_recv() {
+                    app.exited(id);
+                }
+                hear_the_signal(&mut app);
+                app.settle_exits();
+                // Settling may have put a shell back, which starts now.
+                if app.spawn_wait().is_none() {
+                    break;
+                }
             }
-            // A pane whose process already left must not cross over as if it were alive.
-            while let Ok(id) = exits.try_recv() {
-                app.exited(id);
-            }
-            app.settle_exits();
             // An install that left its answer is told by the next build: told here, the words would go with this one.
             app.release_unheard = true;
             while let Ok(n) = notes.try_recv() {
@@ -695,6 +748,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             save_now(&mut app);
             app.plugins.stop_all();
             app.keep_unsaved();
+            hear_the_signal(&mut app);
             let e = handover_exec(&mut app, &sink, listener_fd, current);
             app.handover_failed();
             app.unkeep_unsaved();
@@ -1079,6 +1133,7 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
             hooks_since: app.hooks_since(),
             // A helper beside an older broker ends with this build, and its runs with it.
             installing: app.installing().filter(|_| crate::broker::protocol() >= 1),
+            signalled_ms_ago: app.signalled_ms_ago(),
         };
         crate::session::write_handover(&h)?;
         info(&format!("handover: {} panes, exec {}", h.panes.len(), std::env::current_exe()?.display()));

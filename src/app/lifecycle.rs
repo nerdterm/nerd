@@ -86,7 +86,7 @@ impl App {
                 restored += 1;
             }
             let _ = std::fs::remove_file(crate::session::screen_path(ps.id));
-            Some(Pane { command, label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), argv) })
+            Some(Pane { command, label: ps.label.clone(), agent_session: ps.session(), awaited: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), argv) })
         });
         if !failed.is_empty() {
             self.notice = Some(format!("{} not restored: {}", if failed.len() == 1 { "1 pane".into() } else { format!("{} panes", failed.len()) }, failed.join("; ")));
@@ -129,6 +129,9 @@ impl App {
                 channel_next,
                 wrote: p.activity.wrote.iter().map(|w| w.call.clone()).collect(),
                 looks: self.editors.looks(p.id),
+                cut: p.cut.is_some(),
+                awaited: p.awaited.is_some(),
+                cut_over: p.cut.as_ref().is_some_and(|c| c.over(self.mail.owner_typed.get(&p.id))),
             });
         }
         Ok(out)
@@ -137,6 +140,7 @@ impl App {
     /// The counterpart of `restore` after a handover: same processes, same descriptors, screens replayed from the dumps.
     pub fn adopt(&mut self, h: &crate::session::Handover) -> bool {
         self.next_id = self.next_id.max(h.next_id);
+        self.signalled(h.signalled_ms_ago);
         self.clients = crate::clients::carry(h.clients.clone(), h.client.map(|c| c.0), crate::clients::now());
         self.rebuild_tabs(&h.snapshot, true, |app, ps| {
             let ph = h.panes.iter().find(|p| p.id == ps.id)?;
@@ -154,6 +158,8 @@ impl App {
             }
             term.carry(ph.changed_ms_ago.map(Duration::from_millis), ph.unseen);
             let mut pane = Pane { label: ps.label.clone(), agent_session: ps.session(), isolation: ps.isolation.clone(), ..Pane::new(ps.id, term, pty, ps.cwd.clone(), ps.argv.clone()) };
+            pane.awaited = ps.session().filter(|_| ph.awaited);
+            pane.cut = ps.session().filter(|_| ph.cut).map(|s| super::cut::Cut::carried(s, ph.cut_over));
             // What the build before read of its hook is no news here; what it had not read yet is.
             pane.activity.wrote = ph.wrote.iter().map(|call| crate::hook::Wrote { call: call.clone(), path: String::new(), at: 0 }).collect();
             Some(pane)
@@ -311,7 +317,7 @@ impl App {
     /// A broker gone, or silent for its whole wait, fails every spawn still waiting on it.
     pub fn tick_spawns(&mut self) -> bool {
         let (now, gone) = (Instant::now(), crate::broker::gone());
-        let why = if gone { "the broker is gone" } else { "the broker did not answer" };
+        let why = if gone { crate::broker::GONE_WHY } else { "the broker did not answer" };
         let late: Vec<PaneId> = self
             .all_panes()
             .filter(|p| p.pty.until().is_some_and(|u| gone || now >= u))
@@ -431,7 +437,7 @@ impl App {
         }
         self.probed_at = Instant::now();
         let panes = self.spaces.iter().flat_map(|sp| sp.all_panes().map(|p| (p, sp.files.editors.files_of(p.id))));
-        self.probe.ask(panes.map(|(p, files)| ProbeAsk { id: p.id, pid: p.pty.shell_pid().map(|c| c as i32), agent: p.agent.clone(), key: p.activity_key, files }).collect());
+        self.probe.ask(panes.map(|(p, files)| ProbeAsk { id: p.id, pid: p.pty.shell_pid().map(|c| c as i32), agent: p.agent.clone(), holds: p.agent_session.as_ref().map(|s| s.0.clone()), waits: p.cut.as_ref().map(|c| c.session.clone()), key: p.activity_key, files }).collect());
         if let Some(run) = &self.run
             && let Some((_, session)) = self.pane(run.pane).and_then(|p| p.agent_session.as_ref()).filter(|(a, _)| a == "claude")
         {
@@ -464,13 +470,13 @@ impl App {
             let (id, mtimes) = (f.id, std::mem::take(&mut f.mtimes));
             if let Some(p) = self.pane_mut(f.id) {
                 // A new hook state shows on the next tick, which reads the state anyway.
-                let before = (p.agent.clone(), p.command.clone(), p.activity_key);
+                let before = (p.agent.clone(), p.agent_session.clone(), p.command.clone(), p.activity_key);
                 let read = f.activity.is_some();
                 let seen: Vec<String> = if read { p.activity.wrote.iter().map(|w| w.call.clone()).collect() } else { Vec::new() };
                 p.apply_probe(f);
                 // Calls that ended before the run's first server started were before any editor; an Update hands over what was read.
                 let new: Vec<String> = p.activity.wrote.iter().filter(|w| read && w.at >= since && !seen.contains(&w.call)).map(|w| w.path.clone()).collect();
-                changed |= before != (p.agent.clone(), p.command.clone(), p.activity_key);
+                changed |= before != (p.agent.clone(), p.agent_session.clone(), p.command.clone(), p.activity_key);
                 if !new.is_empty() {
                     changed |= self.agent_wrote(id, new);
                 }
@@ -1151,6 +1157,10 @@ pub struct ProbeAsk {
     pid: Option<i32>,
     /// The agent that ran there at the last look.
     agent: Option<String>,
+    /// The agent whose session the pane holds, in case no process table says who runs there.
+    holds: Option<String>,
+    /// A session to be resumed there once nobody holds it.
+    waits: Option<(String, String)>,
     key: [Option<(std::time::SystemTime, u64)>; 2],
     /// The files a block editor holds, whose times of change are looked up.
     files: Vec<PathBuf>,
@@ -1167,6 +1177,8 @@ pub struct Probed {
     pub key: [Option<(std::time::SystemTime, u64)>; 2],
     /// Read again only when its files changed.
     pub activity: Option<crate::hook::Activity>,
+    /// The process table held nobody with the session waited for; false with no table.
+    pub free: bool,
     /// The folder its shell is in now; None when the kernel did not say.
     pub cwd: Option<PathBuf>,
     /// A block editor's files and when each last changed.
@@ -1196,9 +1208,10 @@ pub(super) fn probe_work(mut jobs: Vec<Vec<ProbeAsk>>) -> Vec<Vec<Probed>> {
                 id: p.id,
                 fg,
                 hook: agent.then(|| crate::hook::read_state(p.id)).flatten(),
-                session: name.and_then(|n| crate::hook::read_session(p.id, &n)),
+                session: name.or(p.holds.filter(|_| procs.is_none())).and_then(|n| crate::hook::read_session(p.id, &n)),
                 activity: (agent && key != p.key).then(|| crate::hook::read_activity(p.id)),
                 key,
+                free: procs.as_deref().zip(p.waits).is_some_and(|(t, (agent, id))| crate::agents::get(&agent).is_some_and(|m| !crate::detect::holds(t, &id, &m.agent.names))),
                 cwd: p.pid.and_then(crate::detect::cwd_of),
                 mtimes: p.files.into_iter().map(|f| {
                     let f = f.canonicalize().unwrap_or(f);

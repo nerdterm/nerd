@@ -995,7 +995,10 @@ fn a_server_under_nerd_state_dir_is_never_discarded() {
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     ClientMsg::Detach.write_to(&mut client).unwrap();
     assert!(wait_reading(&mut client, Duration::from_secs(10), || daemon_log(&env).contains("server 1 not discarded: it was started at NERD_STATE_DIR")), "{}", daemon_log(&env));
-    assert!(daemon.0.try_wait().unwrap().is_none() && env.dir.join("session.json").exists(), "the state root stays: {}", daemon_log(&env));
+    // The first save may still be on its way to the disk.
+    let saved = || env.dir.join("session.json").exists();
+    assert!(wait_reading(&mut client, Duration::from_secs(5), saved) || saved(), "no save: {}", daemon_log(&env));
+    assert!(daemon.0.try_wait().unwrap().is_none() && saved(), "the state root stays: {}", daemon_log(&env));
     stop_and_wait(&env, &mut daemon);
     let _ = std::fs::remove_dir_all(&env.dir);
 }
@@ -3246,10 +3249,312 @@ fn a_broker_that_is_gone_fails_the_pane_at_once() {
     let broker = String::from_utf8_lossy(&found.stdout).trim().to_string();
     assert!(Command::new("kill").args(["-9", &broker]).status().unwrap().success(), "no broker: {broker:?}");
     let t = Instant::now();
-    let failed = "pane 1: failed to launch /bin/sh with 1 argument: the broker is gone";
+    let failed = "pane 1: failed to launch /bin/sh with 1 argument: nerd can start no more programs; choose Stop this server… in the menu, then start nerd again";
     assert!(wait_reading(&mut client, Duration::from_secs(4), || daemon_log(&env).contains(failed)), "{}", daemon_log(&env));
     assert!(t.elapsed() < Duration::from_secs(2), "failed only after the wait: {:?}", t.elapsed());
     let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Force Quit of the terminal app the server came from sends SIGTERM to the broker (seen on macOS 27, 2026-12-24).
+#[test]
+fn a_broker_told_to_terminate_still_opens_panes() {
+    let env = setup_env("term-broker");
+    let daemon = slow_broker(&env, 1500, &[]);
+    let mut client = connect(&env, 80, 24);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(2)), "no frame: {}", daemon_log(&env));
+    let children = |of: &str, what: &str| {
+        let found = Command::new("pgrep").args(["-P", of, "-f", what]).output().unwrap();
+        String::from_utf8_lossy(&found.stdout).trim().to_string()
+    };
+    let broker = children(&daemon.0.id().to_string(), "[-]-broker$");
+    assert!(Command::new("kill").args(["-TERM", &broker]).status().unwrap().success(), "no broker: {broker:?}");
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || !children(&broker, "/sh").is_empty()), "no pane: {}", daemon_log(&env));
+    assert!(!daemon_log(&env).contains("broker ended"), "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// A server whose pane runs a stand-in for Claude Code and its hook: it notes how it was started, says its session, and
+/// ends on SIGTERM.
+struct Agent {
+    env: Env,
+    daemon: DaemonGuard,
+    client: UnixStream,
+    id: String,
+    broker: String,
+}
+
+impl Agent {
+    /// `shell_ends`: its shell ends on SIGTERM too, as fish does, after so many seconds; zsh and bash ignore it at their prompt.
+    fn new(name: &str, shell_ends: Option<f32>) -> Agent {
+        let env = setup_env(name);
+        std::fs::write(env.dir.join(".zshrc"), format!("PATH={}:$PATH\n{}", env.dir.display(), shell_ends.map(|s| format!("trap 'sleep {s}; exit 0' TERM\n")).unwrap_or_default())).unwrap();
+        let id = format!("{:08x}-1d2f-4e6a-9b8c-{:012x}", std::process::id(), name.bytes().fold(0u64, |a, b| a * 31 + u64::from(b)) & 0xffff_ffff_ffff);
+        std::fs::write(env.dir.join("hook-confirmed.json"), r#"{"claude": "claude --resume=<id>"}"#).unwrap();
+        let (bin, runs) = (env.dir.join("claude"), env.dir.join("runs"));
+        std::fs::write(&bin, format!("#!/bin/sh\ntrap 'exit 143' TERM\nmkdir -p \"$NERD_STATE\"\necho {id} > \"$NERD_STATE/$NERD_PANE.session\"\necho idle > \"$NERD_STATE/$NERD_PANE\"\necho \"$$ $*\" >> {runs:?}\nwhile :; do sleep 0.1; done\n")).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let daemon = slow_broker(&env, 1, &[("SHELL", "/bin/zsh".into()), ("ZDOTDIR", env.dir.clone().into())]);
+        let mut client = connect(&env, 80, 24);
+        assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+        let found = Command::new("pgrep").args(["-P", &daemon.0.id().to_string(), "-f", "[-]-broker$"]).output().unwrap();
+        let broker = String::from_utf8_lossy(&found.stdout).trim().to_string();
+        type_line(&mut client, "claude");
+        let mut a = Agent { env, daemon, client, id, broker };
+        a.runs(1);
+        a
+    }
+
+    fn shell(&self) -> String {
+        let found = Command::new("pgrep").args(["-P", &self.broker, "-f", "zsh"]).output().unwrap();
+        String::from_utf8_lossy(&found.stdout).trim().to_string()
+    }
+
+    /// The pid and the arguments of each start.
+    fn started(&self) -> Vec<String> {
+        std::fs::read_to_string(self.env.dir.join("runs")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    /// Whether the saved session names the agent's.
+    fn known(&self) -> bool {
+        std::fs::read_to_string(self.env.dir.join("session.json")).unwrap_or_default().contains(&self.id)
+    }
+
+    fn until(&mut self, what: &str, limit: Duration, done: impl Fn(&Agent) -> bool) {
+        let mut client = self.client.try_clone().unwrap();
+        assert!(wait_reading(&mut client, limit, || done(self)), "{what}: {:?} {}", self.started(), daemon_log(&self.env));
+    }
+
+    /// Started for the nth time, and its session known.
+    fn runs(&mut self, n: usize) {
+        self.until("not started", Duration::from_secs(15), |a| a.started().len() == n && a.known());
+    }
+
+    fn wait(&mut self, ms: u64) {
+        wait_reading(&mut self.client, Duration::from_millis(ms), || false);
+    }
+
+    /// SIGTERM to the agent as last started, after `first`.
+    fn terminate(&self, first: &[&str]) {
+        let last = self.started().last().unwrap().split(' ').next().unwrap().to_string();
+        assert!(Command::new("kill").arg("-TERM").args(first).arg(&last).status().unwrap().success(), "{first:?} {last}");
+    }
+}
+
+/// The signal of a forced quit of the terminal app ends the agent too: it is resumed in its pane, and only then.
+#[test]
+fn an_agent_ended_with_a_forced_quit_is_resumed_and_one_that_ended_alone_is_not() {
+    let mut a = Agent::new("cut-agent", None);
+    a.terminate(&[]);
+    a.until("still held", Duration::from_secs(10), |a| !a.known());
+    a.wait(4000);
+    assert_eq!(a.started().len(), 1, "resumed though only it was ended");
+
+    type_line(&mut a.client, "claude");
+    a.runs(2);
+    // Keys of the last 2 s could be at the shell's prompt: such a pane is left alone.
+    a.wait(2500);
+    a.terminate(&[&a.broker]);
+    a.runs(3);
+    assert!(a.started()[2].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    assert!(daemon_log(&a.env).contains("a broker had SIGTERM from pid"), "{}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// The broker and the agents have the signal first, the server a moment later.
+#[test]
+fn a_logout_keeps_the_session_of_an_agent_that_ended_before_the_server() {
+    logout("cut-logout", None);
+}
+
+#[test]
+fn a_logout_keeps_the_pane_of_a_shell_that_ended_before_the_server() {
+    logout("cut-logout-shell", Some(0.5));
+}
+
+#[test]
+fn a_shell_ended_with_a_forced_quit_comes_back_and_its_agent_is_resumed() {
+    let mut a = Agent::new("cut-shell", Some(0.5));
+    a.wait(2500);
+    a.terminate(&[&a.broker, &a.shell()]);
+    a.runs(2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    assert!(daemon_log(&a.env).contains("its process ended of the signal"), "{}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+fn logout(name: &str, shell_ends: Option<f32>) {
+    let mut a = Agent::new(name, shell_ends);
+    // Nothing may resume it before the server stops.
+    std::fs::remove_file(a.env.dir.join("hook-confirmed.json")).unwrap();
+    a.wait(2500);
+    a.terminate(&[&a.broker, &a.shell()]);
+    a.wait(1500);
+    assert!(Command::new("kill").args(["-TERM", &a.daemon.0.id().to_string()]).status().unwrap().success());
+    a.until("not stopped", Duration::from_secs(5), |a| daemon_log(&a.env).contains("stopped by SIGTERM"));
+    assert!(a.known(), "the session was lost: {}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// The shell takes 2 s to end, so its exit falls into the update or after it.
+#[test]
+fn a_shell_ending_of_a_forced_quit_during_an_update_comes_back_and_its_agent_is_resumed() {
+    let mut a = Agent::new("cut-shell-update", Some(2.0));
+    a.wait(2500);
+    a.terminate(&[&a.broker, &a.shell()]);
+    a.until("no word", Duration::from_secs(5), |a| daemon_log(&a.env).contains("a broker had SIGTERM"));
+    update_and_wait(&a.env, &mut a.client);
+    a.runs(2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    let log = daemon_log(&a.env);
+    assert!(log.find("handover:") < log.find("its process ended of the signal"), "the exit came before the update: {log}");
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// As a broker of an older build ends: nothing tells the new build what runs in the panes, twice, and then a full restart.
+#[test]
+fn updates_with_the_broker_gone_and_a_restart_still_resume_the_agent() {
+    let mut a = Agent::new("cut-gone", None);
+    assert!(Command::new("kill").args(["-KILL", &a.broker]).status().unwrap().success());
+    a.until("broker still there", Duration::from_secs(5), |a| daemon_log(&a.env).contains("broker ended"));
+    for n in 1..=2 {
+        ClientMsg::Update.write_to(&mut a.client).unwrap();
+        a.until("no handover", Duration::from_secs(5), |a| daemon_log(&a.env).matches("carried over").count() == n);
+        a.wait(2500);
+        assert!(a.known(), "update {n} lost the session: {}", daemon_log(&a.env));
+    }
+    // A new conversation (`/clear`) is the one to come back, though nothing can tell what runs in the pane.
+    let file = std::fs::read_dir(a.env.dir.join("agents")).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "session")).unwrap();
+    let other = "0b5e7c3a-1d2f-4e6a-9b8c-3f4a5b6c7d8e";
+    std::fs::write(&file, other).unwrap();
+    a.until("the new session is not saved", Duration::from_secs(5), |a| std::fs::read_to_string(a.env.dir.join("session.json")).unwrap_or_default().contains(other));
+    std::fs::write(&file, &a.id).unwrap();
+    a.until("nor the next", Duration::from_secs(5), |a| a.known());
+    assert!(Command::new("kill").args(["-TERM", &a.daemon.0.id().to_string()]).status().unwrap().success());
+    a.until("not stopped", Duration::from_secs(5), |a| daemon_log(&a.env).contains("stopped by SIGTERM"));
+    a.daemon = slow_broker(&a.env, 1, &[("SHELL", "/bin/zsh".into()), ("ZDOTDIR", a.env.dir.clone().into())]);
+    a.client = connect(&a.env, 80, 24);
+    a.runs(2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+impl Agent {
+    /// The Mac froze or lost power: everything ends at once and nothing is saved last.
+    fn crash(&mut self) {
+        let mut all = vec![self.daemon.0.id().to_string(), self.broker.clone()];
+        all.extend(self.shell().split_whitespace().map(str::to_string));
+        let agent = self.started().last().unwrap().split(' ').next().unwrap().to_string();
+        let _ = Command::new("kill").arg("-KILL").args(&all).arg(&agent).stderr(std::process::Stdio::null()).status();
+        let _ = self.daemon.0.wait();
+    }
+
+    fn server(&self) -> DaemonGuard {
+        slow_broker(&self.env, 1, &[("SHELL", "/bin/zsh".into()), ("ZDOTDIR", self.env.dir.clone().into())])
+    }
+
+    fn attach(&mut self) {
+        self.client = connect(&self.env, 80, 24);
+        let found = Command::new("pgrep").args(["-P", &self.daemon.0.id().to_string(), "-f", "[-]-broker$"]).output().unwrap();
+        self.broker = String::from_utf8_lossy(&found.stdout).trim().to_string();
+    }
+}
+
+/// The stale socket of a crash and several starts in the same moment, as two terminal windows at login make them.
+#[test]
+fn after_a_crash_many_starts_at_once_make_one_server_and_it_resumes_the_agent() {
+    let mut a = Agent::new("cut-crash", None);
+    a.crash();
+    assert!(!daemon_log(&a.env).contains("stopped by"), "{}", daemon_log(&a.env));
+    // The moment itself is too short to hit: with the lock taken, starts that find no server must wait, not serve.
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(a.env.dir.join("server.lock")).unwrap();
+    let lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock).map_err(|e| e.1).expect("a dead server still holds the lock");
+    let mut servers: Vec<_> = std::thread::scope(|scope| {
+        let starts: Vec<_> = (0..8).map(|_| scope.spawn(|| slow_broker(&a.env, 1, &[("SHELL", "/bin/zsh".into()), ("ZDOTDIR", a.env.dir.clone().into())]))).collect();
+        std::thread::sleep(Duration::from_millis(1000));
+        let started = daemon_log(&a.env).matches("server started").count();
+        drop(lock);
+        let servers = starts.into_iter().map(|s| s.join().unwrap()).collect();
+        assert_eq!(started, 1, "served beside the lock's holder: {}", daemon_log(&a.env));
+        servers
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    servers.retain_mut(|s| s.0.try_wait().unwrap().is_none());
+    assert_eq!(servers.len(), 1, "{}", daemon_log(&a.env));
+    a.daemon = servers.pop().unwrap();
+    a.attach();
+    a.runs(2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    assert_eq!(daemon_log(&a.env).matches("resumed; typed:").count(), 1, "{}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// A lock file that cannot be opened, as one a `sudo nerd` left, must not end the server and every pane with it at an Update.
+#[test]
+fn an_update_without_its_lock_file_keeps_the_panes() {
+    let mut a = Agent::new("cut-lock", None);
+    std::fs::remove_file(a.env.dir.join("server.lock")).unwrap();
+    std::fs::create_dir(a.env.dir.join("server.lock")).unwrap();
+    update_and_wait(&a.env, &mut a.client);
+    a.wait(1500);
+    assert!(daemon_log(&a.env).contains("going on without server.lock"), "{}", daemon_log(&a.env));
+    assert!(a.daemon.0.try_wait().unwrap().is_none() && a.started().len() == 1 && a.known(), "{}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// The Mac restarts again before the agent is up: the session is still known the time after, across an Update too.
+#[test]
+fn a_restart_before_the_agent_is_up_again_does_not_lose_its_session() {
+    let mut a = Agent::new("cut-twice", None);
+    let (bin, away) = (a.env.dir.join("claude"), a.env.dir.join("claude-away"));
+    a.crash();
+    std::fs::rename(&bin, &away).unwrap();
+    std::fs::write(&bin, "#!/bin/sh\nsleep 1.5\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    a.daemon = a.server();
+    a.attach();
+    // Its agent is seen for a moment and fails, which is not the person closing it.
+    a.wait(4500);
+    assert!(a.known(), "lost at the first look: {}", daemon_log(&a.env));
+    update_and_wait(&a.env, &mut a.client);
+    a.wait(3000);
+    assert!(a.known(), "lost at the update: {}", daemon_log(&a.env));
+    a.crash();
+    std::fs::rename(&away, &bin).unwrap();
+    a.daemon = a.server();
+    a.attach();
+    a.runs(2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+/// The person was typing at the prompt the agent left: neither build adds its line to theirs.
+#[test]
+fn an_update_after_a_forced_quit_types_nothing_where_the_person_typed() {
+    let mut a = Agent::new("cut-typed", None);
+    a.wait(2500);
+    a.terminate(&[&a.broker]);
+    for c in "echo half".chars() {
+        send_key(&mut a.client, c);
+    }
+    a.until("not given up", Duration::from_secs(5), |a| daemon_log(&a.env).contains("the pane was typed into"));
+    update_and_wait(&a.env, &mut a.client);
+    a.wait(4000);
+    // Not the count of starts: the line would join theirs and start nothing.
+    assert!(!daemon_log(&a.env).contains("resumed after the signal; typed:"), "typed into the person's line: {}", daemon_log(&a.env));
+    assert!(a.known(), "the session was lost: {}", daemon_log(&a.env));
+    let _ = std::fs::remove_dir_all(&a.env.dir);
+}
+
+#[test]
+fn an_update_right_after_a_forced_quit_still_resumes_the_agent() {
+    let mut a = Agent::new("cut-update", None);
+    a.wait(2500);
+    a.terminate(&[&a.broker]);
+    a.until("no word", Duration::from_secs(5), |a| daemon_log(&a.env).contains("a broker had SIGTERM"));
+    update_and_wait(&a.env, &mut a.client);
+    a.until("not resumed", Duration::from_secs(15), |a| a.started().len() == 2);
+    assert!(a.started()[1].ends_with(&format!(" --resume={}", a.id)), "{:?}", a.started());
+    let _ = std::fs::remove_dir_all(&a.env.dir);
 }
 
 /// As before panes started in the background: every failed pane is said, one fresh space is tried, and the client stays.

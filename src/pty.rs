@@ -372,7 +372,7 @@ fn group(pgid: i32) -> Vec<i32> {
 }
 
 /// A process's short name; unlike `proc_name`, also another user's, such as root's sudo.
-fn comm(pid: i32) -> Option<String> {
+pub fn comm(pid: i32) -> Option<String> {
     // SAFETY: a zeroed proc_bsdshortinfo is a valid value, and proc_pidinfo writes at most its size.
     let mut info: nix::libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<nix::libc::proc_bsdshortinfo>() as i32;
