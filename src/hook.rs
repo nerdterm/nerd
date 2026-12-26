@@ -80,8 +80,6 @@ pub struct Sub {
     pub stopped: Option<u64>,
     /// Oldest first.
     pub calls: Vec<Call>,
-    /// The pane's agent has ended its turn: nothing it does waits on this one.
-    pub alone: bool,
 }
 
 /// How a subagent's row reads.
@@ -90,17 +88,22 @@ pub enum SubState {
     Running,
     Done,
     Failed,
-    /// Silent with nothing in flight while its agent's turn is over: its stop was lost.
+    /// Quiet for `LOST` with nothing in flight: its stop was lost.
     Unknown,
 }
 
-/// A finished or failed subagent keeps its row this long.
+impl SubState {
+    /// Not stopped, as far as nerd knows: a failed call ends no subagent. The pane's mark and the sidebar's count both go by this.
+    pub fn live(self) -> bool {
+        matches!(self, SubState::Running | SubState::Failed)
+    }
+}
+
+/// A finished subagent keeps its row this long; a call that failed marks its subagent failed after it.
 pub const LINGER: u64 = 30;
 /// A subagent silent this long reads as stuck.
 pub const QUIET: u64 = 120;
-/// Silent this long after its agent ended the turn: its stop was lost (a subagent stopped from outside sends none).
-pub const ORPHAN: u64 = 60;
-/// Quiet this long with nothing in flight after its agent's turn: taken for lost, off the sidebar.
+/// Quiet this long with nothing in flight: taken for lost (a subagent stopped from outside sends no stop), off the sidebar.
 pub const LOST: u64 = 600;
 
 impl Sub {
@@ -109,7 +112,7 @@ impl Sub {
             SubState::Done
         } else if self.calls.last().is_some_and(|c| c.outcome == Outcome::Failed) && now.saturating_sub(self.last) >= LINGER {
             SubState::Failed
-        } else if self.silent(now, ORPHAN) || self.quiet(now, LOST) {
+        } else if self.quiet(now, LOST) {
             SubState::Unknown
         } else {
             SubState::Running
@@ -119,11 +122,6 @@ impl Sub {
     /// Still in the sidebar: running, or finished moments ago.
     pub fn shown(&self, now: u64) -> bool {
         self.stopped.is_none_or(|t| now.saturating_sub(t) < LINGER) && !self.quiet(now, LOST)
-    }
-
-    /// Not stopped, nothing in flight, and quiet `secs` since its agent ended the turn.
-    fn silent(&self, now: u64, secs: u64) -> bool {
-        self.alone && self.quiet(now, secs)
     }
 
     /// Not stopped, nothing in flight, and quiet `secs`, whatever its agent is doing.
@@ -162,7 +160,7 @@ pub struct Wrote {
 
 impl Activity {
     pub fn live(&self, now: u64) -> bool {
-        self.subs.iter().any(|s| s.stopped.is_none() && !s.quiet(now, LOST) && !s.silent(now, ORPHAN))
+        self.subs.iter().any(|s| s.shown(now) && s.state(now).live())
     }
 
     /// A start the files do not give (a line an older hook wrote) is when nerd first saw the id, never epoch 0.
@@ -231,7 +229,7 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
     let (mut stopped_at, mut heard_at): (HashMap<&str, usize>, HashMap<&str, usize>) = Default::default();
     // when each subagent last handed back its report
     let mut handed: HashMap<&str, u64> = HashMap::new();
-    let (mut cut, mut idle) = (false, false);
+    let mut cut = false;
     // each call's target uncut, by its agent and place in that agent's list
     let mut targets: HashMap<(&str, usize), &str> = HashMap::new();
     let mut wrote = Vec::new();
@@ -244,7 +242,6 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
                     types.insert(who, t);
                 }
                 heard_at.insert(who, n);
-                idle &= who != "-";
                 let list = calls.entry(who).or_default();
                 // only the latest start is in flight: an earlier one went unanswered
                 for c in list.iter_mut().filter(|c| c.outcome == Outcome::Running) {
@@ -295,8 +292,6 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
                 }
             }
             // a new prompt or the end of a turn: nothing of the main thread is in flight any more
-            // how the turn went, on a line of its own that an older nerd skips
-            ("end", 4) if who == "-" => idle = matches!(f[3], "idle" | "failed"),
             ("turn", 3) if who == "-" => {
                 for c in calls.entry(who).or_default().iter_mut().filter(|c| c.outcome == Outcome::Running) {
                     c.outcome = Outcome::Dropped;
@@ -322,7 +317,6 @@ pub(crate) fn parse_activity(events: &str, subagents: &str) -> Activity {
         if heard_at.get(id) == stopped_at.get(id) && let Some(&t) = handed.get(id) {
             s.stopped = Some(t);
         }
-        s.alone = idle;
         if s.kind == "agent" && let Some(t) = types.get(id) {
             s.kind = clean(t, 32);
         }
@@ -1937,7 +1931,7 @@ if (mode === "backoff") {{
     }
 
     #[test]
-    fn a_silent_subagent_after_its_agent_ended_the_turn_is_not_running() {
+    fn a_silent_subagent_after_its_agent_ended_the_turn_runs_until_it_is_lost() {
         let h = Hook::new("lost");
         h.run("working", "{}");
         h.run("sub-start", r#"{"agent_id":"a1","agent_type":"Explore"}"#);
@@ -1951,11 +1945,8 @@ if (mode === "backoff") {{
         h.run("tool-ok", r#"{"agent_id":"a1","tool_use_id":"t1"}"#);
         let a = h.activity();
         let s = &a.subs[0];
-        assert_eq!(s.state(s.last + ORPHAN - 1), SubState::Running, "not quiet long enough yet");
-        assert!(a.live(s.last + ORPHAN - 1), "a minute's grace: it may still be thinking");
-        assert_eq!(s.state(s.last + ORPHAN), SubState::Unknown);
-        assert!(!a.live(s.last + ORPHAN) && s.shown(s.last + ORPHAN), "its stop was lost: the pane rests, the row stays marked unknown");
-        assert!(s.shown(s.last + LOST - 1));
+        assert_eq!(s.state(s.last + LOST - 1), SubState::Running, "it may still be thinking");
+        assert!(a.live(s.last + LOST - 1) && s.shown(s.last + LOST - 1));
         assert!(!a.live(s.last + LOST) && !s.shown(s.last + LOST), "taken for lost: the row goes");
         assert_eq!(s.state(s.last + LOST), SubState::Unknown, "its run still says so");
 
@@ -1964,10 +1955,7 @@ if (mode === "backoff") {{
         let a = h.activity();
         let s = a.subs[0].clone();
         assert_eq!(s.state(s.last + QUIET - 1), SubState::Running);
-        assert!(a.live(s.last + ORPHAN), "resumed: the pane is at work again");
-        // woken without a prompt (a background subagent's result), the agent is at work again
-        h.run("tool-start", r#"{"tool_name":"Agent","tool_use_id":"t3","tool_input":{"description":"more"}}"#);
-        assert!(!h.activity().subs[0].alone);
+        assert!(a.live(s.last + QUIET), "resumed: the pane is at work again");
     }
 
     #[test]
@@ -1979,7 +1967,6 @@ if (mode === "backoff") {{
         h.run("tool-start", r#"{"tool_name":"Bash","tool_use_id":"m1","tool_input":{"command":"ls"}}"#);
         let a = h.activity();
         let s = &a.subs[0];
-        assert!(!s.alone);
         assert_eq!(s.state(s.last + QUIET), SubState::Running, "the agent is at work: too early to doubt it");
         assert!(s.shown(s.last + LOST - 1) && a.live(s.last + LOST - 1));
         assert!(!s.shown(s.last + LOST) && !a.live(s.last + LOST), "ten quiet minutes: the row goes");
@@ -2363,7 +2350,6 @@ await ev("session.idle", { sessionID: "m" })
         assert_eq!((c.tool.as_str(), c.target.as_str(), c.outcome), ("read", "src/a.rs", Outcome::Dropped), "the child went idle with it unanswered");
         assert_eq!(h.file(".session").trim(), "m", "the main session, not its child");
         assert!(h.file(".events").contains("\t-\tturn\n") && h.file(".events").ends_with("\t-\tend\tfailed\n"), "the turn's word on a line of its own");
-        assert!(a.subs[0].alone);
 
         // started with a state directory outside its root, it hooks nothing
         std::fs::write(h.0.join("stray.mjs"), "import { NerdPlugin } from \"./nerd.mjs\"\nconsole.log(Object.keys(await NerdPlugin()).length)\n").unwrap();

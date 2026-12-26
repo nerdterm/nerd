@@ -233,7 +233,7 @@ pub(crate) fn agent_pane(app: &App, id: PaneId, state: AgentState, subs: usize) 
     let mut activity = crate::hook::Activity::default();
     for i in 0..subs {
         let now = crate::hook::now();
-        activity.subs.push(crate::hook::Sub { id: format!("s{i}"), kind: "x".into(), task: String::new(), started: now, last: now, stopped: None, calls: Vec::new(), alone: false });
+        activity.subs.push(crate::hook::Sub { id: format!("s{i}"), kind: "x".into(), task: String::new(), started: now, last: now, stopped: None, calls: Vec::new() });
     }
     let mut p = Pane {
         id,
