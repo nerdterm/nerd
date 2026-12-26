@@ -21,6 +21,10 @@ const GRACE: Duration = Duration::from_millis(250);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Its connection ended: a pane still starting will never be answered.
 static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// It said it had SIGTERM, and the app has not taken that yet.
+static TERMINATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why nothing starts once the broker is gone, and the way back: an Update keeps the dead broker.
+pub const GONE_WHY: &str = "nerd can start no more programs; choose Stop this server… in the menu, then start nerd again";
 /// This-folder-only panes' own temp folders, each removed when its pane's process ends or the broker leaves.
 static TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -39,6 +43,11 @@ pub fn spawn_wait() -> Duration {
 
 pub fn gone() -> bool {
     GONE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The broker had SIGTERM since the last call.
+pub fn take_terminated() -> bool {
+    TERMINATED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +91,8 @@ pub enum Rep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         how: Option<String>,
     },
+    /// It had SIGTERM and stays; an older daemon skips the line.
+    Terminated { by: String },
 }
 
 /// What this build's broker understands; a handover carries the adopted broker's, 0 before `Exec` existed.
@@ -339,6 +350,11 @@ fn replies(sock: UnixStream, spawns: Sender<Spawned>, ps_tx: Sender<String>, exi
                 let _ = exits.send((id, how));
                 bell.ring();
             }
+            Rep::Terminated { by } => {
+                crate::log::warn_limited("broker signalled", &format!("a broker had SIGTERM from {by} and stays"));
+                TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
+                bell.ring();
+            }
             Rep::Ps { text } => {
                 let _ = ps_tx.send(text);
             }
@@ -367,8 +383,7 @@ impl Broker {
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
         let mut g = self.req.lock().unwrap_or_else(|e| e.into_inner());
-        g.write_all(&line)?;
-        g.flush()
+        g.write_all(&line).map_err(|e| if e.kind() == std::io::ErrorKind::BrokenPipe { std::io::Error::other(GONE_WHY) } else { e })
     }
 
     /// Returns once the request is written; the answer comes back as a `Spawned`.
@@ -508,8 +523,42 @@ pub fn run_beside(path: &str) -> std::io::Result<()> {
     serve(sock)
 }
 
+static TERM_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Signal-safe: one write, the sender's pid, to a pipe that never blocks.
+extern "C" fn on_sigterm(_: i32, info: *mut nix::libc::siginfo_t, _: *mut nix::libc::c_void) {
+    let errno = nix::errno::Errno::last_raw();
+    // SAFETY: the kernel hands a valid siginfo to an SA_SIGINFO handler; the pid outlives the write.
+    unsafe {
+        let pid = if info.is_null() { 0 } else { (*info).si_pid() }.to_ne_bytes();
+        nix::libc::write(TERM_TO.load(std::sync::atomic::Ordering::SeqCst), pid.as_ptr().cast(), pid.len());
+    }
+    nix::errno::Errno::set_raw(errno);
+}
+
+/// Force Quit of the terminal app the server came from sends SIGTERM to the broker, the shells and the agents. The broker
+/// says so and stays: it ends with its server's connection. A handler, not SIG_IGN, which its children would inherit.
+fn outlive_sigterm(out: Arc<Mutex<UnixStream>>) -> std::io::Result<()> {
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet};
+    let (mut told, tell) = UnixStream::pair()?;
+    tell.set_nonblocking(true)?;
+    TERM_TO.store(std::os::fd::IntoRawFd::into_raw_fd(tell), std::sync::atomic::Ordering::SeqCst);
+    let action = SigAction::new(SigHandler::SigAction(on_sigterm), SaFlags::SA_RESTART, SigSet::empty());
+    // SAFETY: the handler makes one write and restores errno.
+    unsafe { sigaction(Signal::SIGTERM, &action) }.map_err(std::io::Error::from)?;
+    std::thread::spawn(move || {
+        let mut pid = [0u8; 4];
+        while std::io::Read::read_exact(&mut told, &mut pid).is_ok() {
+            let pid = i32::from_ne_bytes(pid);
+            reply(&out, &Rep::Terminated { by: format!("pid {pid} {}", crate::pty::comm(pid).unwrap_or_else(|| "gone".into())) }, None);
+        }
+    });
+    Ok(())
+}
+
 fn serve(sock: UnixStream) -> std::io::Result<()> {
     let out = Arc::new(Mutex::new(sock.try_clone()?));
+    outlive_sigterm(out.clone())?;
     let kids: Arc<Mutex<HashMap<usize, Child>>> = Arc::new(Mutex::new(HashMap::new()));
     // Plugin process groups by id; a group leader's pid is also its group id.
     let groups: Arc<Mutex<HashMap<usize, i32>>> = Arc::new(Mutex::new(HashMap::new()));

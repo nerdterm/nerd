@@ -14,6 +14,17 @@ pub struct Pane {
     /// Foreground command and agent name, read from the process table — not
     /// argv, since a human might type `claude` inside a plain shell.
     pub agent: Option<String>,
+    /// The session a restore brings back, until its agent is `UP` with its session known: a restart before that must not lose it.
+    // ceiling: one whose agent never came up here and was opened in another pane is resumed in both; comparing the panes at the save would tell. One the person closes before `UP` comes back once more.
+    pub(super) awaited: Option<(String, String)>,
+    /// When the agent here now was first seen.
+    pub(super) came: Instant,
+    /// The session of the agent that left last, and when.
+    pub(super) left: Option<((String, String), Instant)>,
+    /// When a process table last showed an agent here.
+    pub(super) seen: Option<Instant>,
+    /// Its agent ends of a forced quit's signal, and is to be resumed.
+    pub(super) cut: Option<super::cut::Cut>,
     pub command: String,
     /// What the agent and its subagents are doing, from the hook's files.
     pub activity: crate::hook::Activity,
@@ -29,6 +40,9 @@ pub struct Pane {
     pub(super) behind: bool,
 }
 
+/// A restored agent that ran this long came up; one that ends sooner failed, and its session is kept.
+const UP: Duration = Duration::from_secs(10);
+
 impl Pane {
     pub(crate) fn new(id: PaneId, term: Term, pty: Pty, cwd: PathBuf, argv: Vec<String>) -> Self {
         Pane {
@@ -41,6 +55,11 @@ impl Pane {
             label: None,
             agent_session: None,
             agent: None,
+            awaited: None,
+            came: Instant::now(),
+            left: None,
+            seen: None,
+            cut: None,
             activity: Default::default(),
             activity_key: [None, None],
             mouse_left_on: false,
@@ -125,14 +144,39 @@ impl Pane {
         if let Some(cwd) = found.cwd {
             self.cwd = cwd;
         }
+        let held = self.agent_session.clone();
+        // With no process table, as once the broker is gone, nothing says the agent left: its session stays for a restart.
+        // ceiling: one the person closed meanwhile is resumed once more; only the table tells.
+        if found.fg.is_some() || found.session.is_some() {
+            self.agent_session = found.session;
+        }
         if let Some(fg) = found.fg {
+            // Another agent in its place, or closed after it was up: the person has decided. One that ends sooner failed to start.
+            let closed = self.agent.is_some() && fg.agent.is_none() && self.came.elapsed() >= UP;
+            if closed || fg.agent.is_some() && fg.agent.as_ref() != self.awaited.as_ref().map(|a| &a.0) {
+                self.awaited = None;
+            }
+            if fg.agent != self.agent {
+                self.came = Instant::now();
+            }
             if fg.agent != self.agent {
                 self.term.set_blocked_text(crate::agents::blocked_text(fg.agent.as_deref()));
             }
+            if self.agent.is_some() && fg.agent.is_none() {
+                self.left = held.map(|s| (s, Instant::now()));
+            }
+            if fg.agent.is_some() {
+                self.seen = Some(Instant::now());
+            }
             self.agent = fg.agent;
+            if self.agent.is_some() && self.agent_session.is_some() && self.came.elapsed() >= UP {
+                self.awaited = None;
+            }
             self.command = fg.command;
         }
-        self.agent_session = found.session;
+        if let Some(cut) = &mut self.cut {
+            cut.free = found.free;
+        }
         if found.key != self.activity_key {
             self.activity_key = found.key;
             let before = std::mem::take(&mut self.activity);
@@ -578,22 +622,26 @@ impl App {
         self.editors.forget(&live);
     }
 
-    /// Puts a shell back into a pane whose process was something else. Returns false for a
-    /// pane that was already the shell - that one closes, as a shell always has.
+    /// Puts a shell back into a pane whose process was something else, or ended of a forced quit's signal. Returns false
+    /// for a pane that was already the shell - that one closes, as a shell always has.
     fn reshell_pane(&mut self, si: usize, ti: usize, id: PaneId, exit: Option<&str>) -> bool {
         let shell = user_shell();
         let bell = self.bell.clone();
+        let signalled = exit.is_some() && self.left_of_the_signal(id);
         let panes = &mut self.spaces[si].tabs[ti].panes;
         let Some(old) = panes.remove(&id) else { return false };
         // A shell for a pane still starting would reuse an id with the broker's reply in flight; an editor pane closes with its editor.
-        if !pane_was_a_command(&old.argv, &shell) || super::editor::started_editor(&old.argv) || old.pty.starting() {
+        if !(signalled || pane_was_a_command(&old.argv, &shell) && !super::editor::started_editor(&old.argv)) || old.pty.starting() {
             panes.insert(id, old);
             return false;
         }
         // The old pty's Drop asks the broker to kill this id, and the broker keys panes by id
         // alone: it has to be gone before the new shell exists, or the kill lands on the shell
         // we just started. That is how the first attempt at this closed the tab anyway.
-        let Pane { mut term, cwd, label, isolation, pty, .. } = old;
+        let Pane { mut term, cwd, label, isolation, pty, mut cut, awaited, .. } = old;
+        if let Some(c) = &mut cut {
+            c.afresh();
+        }
         term.modes_off();
         let (cols, rows) = (pty.cols, pty.rows);
         drop(pty);
@@ -605,10 +653,11 @@ impl App {
             }
         };
         let how = exit.map(|h| format!(" ({h})")).unwrap_or_default();
-        crate::log::info(&format!("pane {id}: the command left{how}, the shell is back"));
+        let what = if signalled { "its process ended of the signal" } else { "the command left" };
+        crate::log::info(&format!("pane {id}: {what}{how}, the shell is back"));
         crate::hook::clear_state(id);
         // The screen is kept: what the agent printed is still worth reading above the prompt.
-        self.spaces[si].tabs[ti].panes.insert(id, Pane { label, isolation, ..Pane::new(id, term, pty, cwd, shell_argv()) });
+        self.spaces[si].tabs[ti].panes.insert(id, Pane { label, isolation, cut, awaited, ..Pane::new(id, term, pty, cwd, shell_argv()) });
         true
     }
 
@@ -687,7 +736,7 @@ impl App {
         // The old pty drops here: the broker kills its program.
         let Pane { mut term, cwd, label, isolation, .. } = old;
         term.modes_off();
-        let pane = Pane { label, isolation, command, agent_session, ..Pane::new(new, term, pty, cwd, shell_argv()) };
+        let pane = Pane { label, isolation, command, awaited: agent_session.clone(), agent_session, ..Pane::new(new, term, pty, cwd, shell_argv()) };
         let tab = &mut self.spaces[si].tabs[ti];
         tab.panes.insert(new, pane);
         tab.layout.replace(id, new);
@@ -850,13 +899,14 @@ impl App {
 
 /// What a snapshot keeps of a pane.
 fn pane_snapshot(p: &Pane) -> PaneSnapshot {
+    let session = p.agent_session.as_ref().or(p.cut.as_ref().map(|c| &c.session)).or(p.awaited.as_ref());
     PaneSnapshot {
         id: p.id,
         cwd: p.cwd.clone(),
         argv: p.argv.clone(),
         label: p.label.clone(),
-        agent: p.agent_session.as_ref().map_or_else(crate::session::default_agent, |s| s.0.clone()),
-        agent_session: p.agent_session.as_ref().map(|s| s.1.clone()),
+        agent: session.map_or_else(crate::session::default_agent, |s| s.0.clone()),
+        agent_session: session.map(|s| s.1.clone()),
         title: p.term.clean_title().map(str::to_string),
         cols: p.pty.cols,
         rows: p.pty.rows,

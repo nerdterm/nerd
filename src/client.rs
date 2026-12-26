@@ -1551,7 +1551,7 @@ fn connect_or_spawn() -> std::io::Result<UnixStream> {
         std::thread::sleep(Duration::from_millis(if start.elapsed() < Duration::from_millis(100) { 3 } else { 50 }));
     }
     Err(std::io::Error::other(format!(
-        "server did not start within {} s (socket {})",
+        "server did not start within {} s (socket {}); `nerd --list` shows one that runs and does not answer",
         SPAWN_WAIT.as_secs(),
         path.display()
     )))

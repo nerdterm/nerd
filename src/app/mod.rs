@@ -19,6 +19,7 @@ use crate::term::{AgentState, Term};
 pub const CFG_BROKEN: &str = "config.json does not parse; nerd keeps the last good settings and does not write the file until it parses";
 
 mod commands;
+mod cut;
 mod deliver;
 mod editor;
 mod editing;
@@ -200,6 +201,8 @@ pub struct App {
     offered: Option<u64>,
     /// The `open` process started by the offer, until a client attaches or the wait runs out.
     pub opening: Option<Opening>,
+    /// When a forced quit's signal last came.
+    word: Option<cut::Word>,
     /// The pane of the space a failed spawn opened in place of the last one.
     fresh: Option<PaneId>,
     /// Its version line, as printed by `nerd --version`, for the dialog.
@@ -447,6 +450,7 @@ impl App {
             default_state_root: std::env::var_os("NERD_SOCKET").is_none() && std::env::var_os("NERD_STATE_DIR").is_none(),
             offered: None,
             opening: None,
+            word: None,
             fresh: None,
             update_info: String::new(),
             update_changes: Vec::new(),
@@ -1185,7 +1189,7 @@ mod tests {
         });
     }
 
-    fn with_one_space() -> App {
+    pub(super) fn with_one_space() -> App {
         let mut app = App::new(Config::default());
         app.spaces.push(Space {
             name: Some("s".into()),
@@ -1871,7 +1875,7 @@ mod tests {
     }
 
     /// A pane with an agent in it and no process behind it: its pty reads /dev/null.
-    fn agent_pane(app: &App, id: PaneId, activity: crate::hook::Activity) -> Pane {
+    pub(super) fn agent_pane(app: &App, id: PaneId, activity: crate::hook::Activity) -> Pane {
         use std::os::fd::IntoRawFd;
         let fd = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
         Pane {
@@ -1883,6 +1887,11 @@ mod tests {
             label: None,
             agent_session: None,
             agent: Some("claude".into()),
+            awaited: None,
+            came: Instant::now(),
+            left: None,
+            seen: None,
+            cut: None,
             command: "claude".into(),
             activity,
             activity_key: [None, None],
@@ -4502,7 +4511,7 @@ mod tests {
         let pane = agent_pane(&app, 1, Default::default());
         app.spaces[0].tabs[0].panes.insert(1, pane);
         let shell = crate::detect::Foreground { pid: 9, command: "zsh".into(), argv: vec!["-zsh".into()], agent: None };
-        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: Vec::new() };
+        let found = |id, fg: Option<crate::detect::Foreground>| Probed { id, fg, hook: None, session: None, key: [None, None], activity: None, free: false, cwd: None, mtimes: Vec::new() };
         assert!(app.apply_foregrounds(vec![found(1, Some(shell.clone()))]), "the agent left");
         assert_eq!(app.pane(1).map(|p| p.label()), Some("zsh".into()));
         assert!(!app.apply_foregrounds(vec![found(1, Some(shell)), found(99, None)]), "nothing new, and a pane gone is skipped");
@@ -4880,7 +4889,7 @@ mod tests {
         app.spaces[0].tabs[0].panes.insert(1, pane);
         let key = [Some((std::time::SystemTime::now(), 1)), None];
         let activity = Some(crate::hook::parse_activity(&events, &format!("a1\tExplore\tfind\t{at}\n")));
-        app.apply_foregrounds(vec![Probed { id: 1, fg: None, hook: Some(AgentState::Idle), session: None, key, activity, cwd: None, mtimes: Vec::new() }]);
+        app.apply_foregrounds(vec![Probed { id: 1, fg: None, hook: Some(AgentState::Idle), session: None, key, activity, free: false, cwd: None, mtimes: Vec::new() }]);
         app.tick_states();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
         term.draw(|f| {

@@ -2065,7 +2065,7 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: 0,
-                installing: None,
+                installing: None, signalled_ms_ago: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
@@ -2161,7 +2161,7 @@ mod tests {
                 next_id: 4,
                 from: String::new(),
                 hooks_since: 0,
-                installing: None,
+                installing: None, signalled_ms_ago: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
             assert!(new.adopt(&h));
@@ -2258,7 +2258,7 @@ mod tests {
         let activity = crate::hook::parse_activity(events, "");
         let key = [Some((std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(n), n)), None];
         app.notice = None;
-        app.apply_foregrounds(vec![Probed { id: 1, fg: None, hook: None, session: None, key, activity: Some(activity), cwd: None, mtimes: Vec::new() }]);
+        app.apply_foregrounds(vec![Probed { id: 1, fg: None, hook: None, session: None, key, activity: Some(activity), free: false, cwd: None, mtimes: Vec::new() }]);
         app.notice.take()
     }
 
@@ -2297,9 +2297,9 @@ mod tests {
         let mut found = Vec::new();
         if let Some((events, n)) = events {
             let key = [Some((SystemTime::UNIX_EPOCH + Duration::from_secs(n), n)), None];
-            found.push(Probed { id: 1, fg: None, hook: None, session: None, key, activity: Some(crate::hook::parse_activity(events, "")), cwd: None, mtimes: Vec::new() });
+            found.push(Probed { id: 1, fg: None, hook: None, session: None, key, activity: Some(crate::hook::parse_activity(events, "")), free: false, cwd: None, mtimes: Vec::new() });
         }
-        found.push(Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: vec![(file.to_path_buf(), Some(m), SystemTime::now())] });
+        found.push(Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, free: false, cwd: None, mtimes: vec![(file.to_path_buf(), Some(m), SystemTime::now())] });
         app.notice = None;
         app.apply_foregrounds(found);
         app.notice.take()
@@ -2404,7 +2404,7 @@ mod tests {
             let twice = |app: &mut App, m: SystemTime| {
                 let now = SystemTime::now();
                 app.notice = None;
-                app.apply_foregrounds(vec![Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, cwd: None, mtimes: vec![(file.clone(), Some(m), now), (file.clone(), Some(m), now)] }]);
+                app.apply_foregrounds(vec![Probed { id: 2, fg: None, hook: None, session: None, key: [None, None], activity: None, free: false, cwd: None, mtimes: vec![(file.clone(), Some(m), now), (file.clone(), Some(m), now)] }]);
                 app.notice.take()
             };
             assert_eq!(twice(app, SystemTime::now() - Duration::from_secs(3600)), None);
@@ -2445,7 +2445,7 @@ mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: old.hooks_since(),
-            installing: None,
+            installing: None, signalled_ms_ago: None,
         };
         std::mem::forget(old);
         let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
@@ -2510,7 +2510,7 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: old.hooks_since(),
-                installing: None,
+                installing: None, signalled_ms_ago: None,
             };
             std::mem::forget(old);
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });

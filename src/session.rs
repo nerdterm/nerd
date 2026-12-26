@@ -138,6 +138,15 @@ pub struct PaneHandover {
     /// A block editor's files as the time-of-change check last saw them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub looks: Vec<Look>,
+    /// Its agent ended of a forced quit's signal and is still to be resumed: the snapshot holds its session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// That session is only kept: its line is typed, or the person typed there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_over: bool,
+    /// The snapshot's session is one a restore still waits for: its agent has not been seen yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaited: bool,
 }
 
 /// A file a block editor holds, as the time-of-change check last saw it.
@@ -185,6 +194,9 @@ pub struct Handover {
     /// A release install the adopted broker runs: its exec id, and whether Homebrew does it.
     #[serde(default)]
     pub installing: Option<(usize, bool)>,
+    /// Milliseconds since a forced quit's signal came: a shell that ends of it during the update keeps its pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signalled_ms_ago: Option<u64>,
 }
 
 pub fn handover_path() -> PathBuf {
@@ -436,11 +448,13 @@ pub fn save(snap: &WorkspaceSnapshot) -> std::io::Result<()> {
 
     let json = serde_json::to_vec_pretty(snap).map_err(std::io::Error::other)?;
     let _ = std::fs::remove_file(dir.join("session.json.tmp"));
-    let path = state_path();
+    let (path, next) = (state_path(), dir.join("session.json.next"));
+    // On disk before the old one moves away: a power cut leaves this session or the one before it.
+    crate::paths::write_private_synced(&next, "tmp", &json)?;
     if path.exists() {
         let _ = std::fs::rename(&path, backup_path());
     }
-    crate::paths::write_private(&path, "tmp", &json)
+    std::fs::rename(&next, &path)
 }
 
 /// Pane text dumps, one file per pane; `.noindex` keeps Spotlight out.
@@ -602,7 +616,10 @@ fn save_loop(rx: std::sync::mpsc::Receiver<SaveMsg>) {
         if let Some(snap) = pending.take() {
             match save(&snap) {
                 Ok(()) => last = Some(snap),
-                Err(_) => pending = Some(snap),
+                Err(e) => {
+                    crate::log::warn_every("session not saved", Duration::from_secs(60), &format!("session not saved, trying again: {e}"));
+                    pending = Some(snap);
+                }
             }
         }
         if let Some(ack) = ack {
@@ -653,7 +670,7 @@ pub(crate) mod tests {
             next_id: 1,
             from: "nerd 0.6.0 (abc1234, 2026-09-30 22:25)".into(),
             hooks_since: 0,
-            installing: None,
+            installing: None, signalled_ms_ago: None,
         };
         let mut v = serde_json::to_value(&h).unwrap();
         for key in ["graphics", "terminal", "opened_by_nerd", "dark", "clients", "bye", "connects", "reattach", "machine"] {
@@ -863,7 +880,7 @@ pub(crate) mod tests {
         with_temp_state_dir("retry", || {
             let mut saver = Saver::new();
             std::fs::create_dir_all(state_dir()).unwrap();
-            let blocker = state_path().with_extension("tmp");
+            let blocker = state_dir().join("session.json.tmp");
             std::fs::create_dir(&blocker).unwrap();
             saver.request(sample_snapshot());
             saver.flush();
@@ -883,7 +900,7 @@ pub(crate) mod tests {
         with_temp_state_dir("stop", || {
             let mut saver = Saver::new();
             std::fs::create_dir_all(state_dir()).unwrap();
-            let blocker = state_path().with_extension("tmp");
+            let blocker = state_dir().join("session.json.tmp");
             std::fs::create_dir(&blocker).unwrap();
             saver.request(sample_snapshot());
             saver.flush();
@@ -1080,7 +1097,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new() };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new(), cut: false, cut_over: false, awaited: false };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),
@@ -1110,7 +1127,7 @@ pub(crate) mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: 0,
-            installing: Some((77, true)),
+            installing: Some((77, true)), signalled_ms_ago: None,
         }
     }
 

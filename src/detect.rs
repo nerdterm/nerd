@@ -133,6 +133,11 @@ pub fn procs() -> Option<Vec<Proc>> {
     ps_snapshot_uncached().map(|t| parse_ps(&t))
 }
 
+/// Whether a process of one of these names has the session `id` in its arguments, as `Manifest::session_is_live` looks.
+pub fn holds(procs: &[Proc], id: &str, names: &[String]) -> bool {
+    procs.iter().any(|p| p.argv.iter().any(|a| a.contains(id)) && p.argv.iter().any(|a| names.iter().any(|n| a.contains(n.as_str()))))
+}
+
 fn parse_line(line: &str) -> Option<Proc> {
     let mut rest = line.trim_start();
     let mut nums = [0i32; 3];

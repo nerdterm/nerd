@@ -77,6 +77,11 @@ WARN:
 - `client N lost: ...`, `frame did not go out: ...`, `client gone: ...` - the link to a window broke; routine when an ssh link drops.
 - `broker exited (code N | signal N (SIGNAME))` (`not seen how: ...` if it could not be waited on) and `broker ended; new panes cannot launch`,
   in either order - the process that starts panes is gone; restart the server. A broker adopted across an update writes only `broker ended`.
+- `a broker had SIGTERM from pid N <name> and stays` - `Dock`: Force Quit of the terminal app the server was started from,
+  which macOS sends to the broker, the shells and the agents; `loginwindow` or `launchd`: a logout; else someone's `kill`.
+  Then, for each agent that had a session, INFO `pane N: <agent> session <id> resumed after the signal; typed: <line>` or
+  `... not resumed after the signal: <why>`; no line when the agent outlived it. `pane N: its process ended of the
+  signal (<how>), the shell is back` - a shell that does not ignore SIGTERM, as fish; its pane stays. An update keeps an older broker, which ends.
 - `client backlog passed N MiB` - a window is not reading; its frames wait.
 - `refused a connection from uid ...` - another user tried the socket.
 - `refused <stop|update|disconnect|attach> from pid P, inside a pane` - a program in one of this server's panes (an agent's
