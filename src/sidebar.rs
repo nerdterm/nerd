@@ -464,7 +464,7 @@ impl Rows {
             return x.saturating_sub(1);
         }
         // Counts the running ones; with none running the rows still open from here, in faint.
-        let running = p.subagents.iter().filter(|s| s.state == crate::hook::SubState::Running).count();
+        let running = p.subagents.iter().filter(|s| s.state.live()).count();
         let (n, color) = if running > 0 { (running, theme.warn) } else { (p.subagents.len(), theme.faint) };
         let label = format!("\u{25e6}{n}");
         let end = buf.set_stringn(x, y, &label, (self.right - x) as usize, Style::new().fg(color)).0;
@@ -900,10 +900,10 @@ mod tests {
         assert_eq!(row(&done), ("Bash".into(), SubState::Done));
         assert_eq!(row(&failed), ("Edit".into(), SubState::Failed));
         assert_eq!(row(&base), ("find the callers".into(), SubState::Running), "no call yet: the task says what it is for");
-        let lost = Sub { alone: true, last: 130, calls: vec![call("Bash", Outcome::Ok)], ..base.clone() };
+        let lost = Sub { last: 130, calls: vec![call("Bash", Outcome::Ok)], ..base.clone() };
         assert_eq!(row(&lost), ("Bash".into(), SubState::Running));
-        let quiet = SubRow::of(&lost, 100 + 5 * crate::hook::QUIET);
-        assert_eq!(quiet.doing, "no report", "silent after the turn ended");
+        let quiet = SubRow::of(&lost, 130 + crate::hook::LOST);
+        assert_eq!(quiet.doing, "no report", "quiet until taken for lost");
         assert!(!quiet.stale && quiet.age.as_secs() == 30, "its clock stopped at its last word, not ticking in warning");
         assert_eq!(SubRow::of(&base, 175).age, std::time::Duration::from_secs(75));
     }
@@ -933,6 +933,7 @@ mod tests {
         solo.panes = vec![claude];
         let (buf, _) = render(&[], &[solo]);
         let t = Theme::dark();
+        assert!(line(&buf, FIRST).contains("◦2"), "a failed call ended no subagent: both count");
         assert!(line(&buf, FIRST + 1).ends_with("5m │"));
         assert_eq!(buf[(W - 4, FIRST + 1)].fg, t.warn, "quiet for two minutes: the time turns warn");
         assert!(line(&buf, FIRST + 2).starts_with("│ └ ✕ critic · Edit"), "{:?}", line(&buf, FIRST + 2));

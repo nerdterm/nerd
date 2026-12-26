@@ -434,7 +434,6 @@ mod tests {
                 call("Edit", "foo.rs", Outcome::Failed, "String to replace not found"),
                 call("Bash", "cargo test", Outcome::Ok, ""),
             ],
-            alone: false,
         }
     }
 
@@ -518,9 +517,11 @@ mod tests {
         assert!(lines[2][40..].starts_with('┌') && lines[2].ends_with('┐') && lines[23].ends_with('┘'));
         assert!(!run.claims(&ev(MouseEventKind::Moved, 39, 10)), "no seam to drag while zoomed");
 
-        // silent since 60 with nothing in flight, after its agent ended the turn: its stop was lost
-        let lost = Sub { alone: true, started: 20, last: 50, calls: vec![call("Bash", "cargo test", Outcome::Ok, "")], ..live };
-        let (_, lines) = drawn(&mut run, Some(&lost));
+        // quiet since 50 with nothing in flight: its stop was lost
+        let lost = Sub { started: 20, last: 50, calls: vec![call("Bash", "cargo test", Outcome::Ok, "")], ..live };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        run.draw(&mut buf, SECTION, Some(PARENT), true, t.border_focus, true, "claude", &t, Some(&lost), false, 50 + crate::hook::LOST);
+        let lines = text(&buf);
         assert!(lines.iter().any(|l| l.contains("no report")) && !lines.iter().any(|l| l.contains("Running")), "{lines:#?}");
         assert!(lines[2].contains(" · 30s "), "its time stops at its last word: {:?}", lines[2]);
     }

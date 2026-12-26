@@ -4704,7 +4704,7 @@ mod tests {
         let call = |tool: &str, target: &str, outcome| Call { id: String::new(), tool: tool.into(), target: target.into(), at: now, outcome, summary: String::new() };
         Activity {
             main: Some(call("Agent", "Find the callers", Outcome::Running)),
-            subs: vec![Sub { id: "a1".into(), kind: "Explore".into(), task: "Find the callers".into(), started: now, last: now, stopped: None, calls: vec![call("Read", "src/client.rs", Outcome::Ok)], alone: false }],
+            subs: vec![Sub { id: "a1".into(), kind: "Explore".into(), task: "Find the callers".into(), started: now, last: now, stopped: None, calls: vec![call("Read", "src/client.rs", Outcome::Ok)] }],
             cut: false,
             wrote: Vec::new(),
         }
@@ -4867,6 +4867,47 @@ mod tests {
         term.draw(|f| fx = crate::ui::frame(f, &mut app)).unwrap();
         assert_eq!(fx.toast.as_deref(), Some("copied"));
         assert!(fx.copy.as_deref().is_some_and(|t| t.contains("Read(")), "{:?}", fx.copy);
+    }
+
+    /// An idle agent whose subagent fell silent `ago` seconds ago, its last call ended by `end`: the agent's state, its
+    /// mark, and the count of running subagents beside it (a faint count says none runs).
+    fn mark_and_count(ago: u64, end: &str) -> (AgentState, String, Option<String>) {
+        let at = crate::hook::now() - ago;
+        let end = if end.is_empty() { String::new() } else { format!("{at}\ta1\t{end}\tt1\n") };
+        let events = format!("{at}\ta1\tstart\tt1\tBash\tls\n{at}\t-\tturn\n{at}\t-\tend\tidle\n{end}");
+        let mut app = with_one_space();
+        let pane = agent_pane(&app, 1, Default::default());
+        app.spaces[0].tabs[0].panes.insert(1, pane);
+        let key = [Some((std::time::SystemTime::now(), 1)), None];
+        let activity = Some(crate::hook::parse_activity(&events, &format!("a1\tExplore\tfind\t{at}\n")));
+        app.apply_foregrounds(vec![Probed { id: 1, fg: None, hook: Some(AgentState::Idle), session: None, key, activity, cwd: None, mtimes: Vec::new() }]);
+        app.tick_states();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| {
+            crate::ui::frame(f, &mut app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let row: Vec<_> = (0..40).map(|y| (0..app.cfg.sidebar_width).map(|x| &buf[(x, y)]).collect::<Vec<_>>()).find(|r| ["●", "○"].contains(&r[2].symbol())).unwrap();
+        let count = row.iter().position(|c| c.symbol() == "◦" && c.fg == crate::render::Theme::dark().warn).map(|x| row[x + 1].symbol().to_string());
+        (app.pane(1).unwrap().term.shown(), row[2].symbol().to_string(), count)
+    }
+
+    #[test]
+    fn an_agents_mark_is_filled_while_its_count_shows_a_running_subagent() {
+        assert_eq!(mark_and_count(120, "ok"), (AgentState::Working, "●".into(), Some("1".into())), "silent for two minutes after the turn ended");
+        assert_eq!(mark_and_count(120, "fail"), (AgentState::Working, "●".into(), Some("1".into())), "a failed call ended no subagent");
+    }
+
+    #[test]
+    fn an_agents_mark_and_count_end_together_once_its_subagent_is_lost() {
+        use crate::hook::LOST;
+        for end in ["ok", "fail"] {
+            // a few seconds to spare: the clock moves on while the frame is drawn
+            assert_eq!(mark_and_count(LOST - 5, end), (AgentState::Working, "●".into(), Some("1".into())), "{end}");
+            assert_eq!(mark_and_count(LOST, end), (AgentState::Idle, "○".into(), None), "{end}");
+        }
+        assert_eq!(mark_and_count(2 * LOST, ""), (AgentState::Working, "●".into(), Some("1".into())), "a call in flight is work, however long");
     }
 
     #[test]
