@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.2.0](https://github.com/nerdterm/nerd/compare/v1.1.0...v1.2.0) (2026-12-26)
+
+
+### Added
+
+* find and replace, words, line actions, wrapping and changed lines in nerd's editor ([#243](https://github.com/nerdterm/nerd/issues/243)) ([94099b0](https://github.com/nerdterm/nerd/commit/94099b02dbdf4748ec0ef264a239369b3e3f4a86))
+
+
+### Fixed
+
+* a forced quit of the terminal app no longer stops new panes, and agents it ended resume ([#254](https://github.com/nerdterm/nerd/issues/254)) ([05260f5](https://github.com/nerdterm/nerd/commit/05260f53a0ffe1c86ea0402f33ac978e381d59f6))
+* a plugin's PATH holds only folders it can run programs from ([#250](https://github.com/nerdterm/nerd/issues/250)) ([d4cf8f9](https://github.com/nerdterm/nerd/commit/d4cf8f961717a20d8b524d9d40d29a78710b88a9))
+* an agent stays marked as working while its subagent count shows one running ([#253](https://github.com/nerdterm/nerd/issues/253)) ([6832bab](https://github.com/nerdterm/nerd/commit/6832bab8520dcb9f54fea0f46db095cb58d31ba4))
+* nerd upgrades its Homebrew install by itself, and About shows the website and copyright ([#246](https://github.com/nerdterm/nerd/issues/246)) ([165b6d6](https://github.com/nerdterm/nerd/commit/165b6d618d96147bba709981fd332508f4badcd9))
+* the card for a running install stays until the install ends ([#248](https://github.com/nerdterm/nerd/issues/248)) ([a54e07e](https://github.com/nerdterm/nerd/commit/a54e07ebc3374cb085c9fbb4bcee40f3b9cf69f8))
+
 ## [1.1.0](https://github.com/nerdterm/nerd/compare/v1.0.0...v1.1.0) (2026-12-18)
 
 
