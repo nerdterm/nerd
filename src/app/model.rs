@@ -30,6 +30,8 @@ pub struct Pane {
     pub activity: crate::hook::Activity,
     /// Those files as last parsed: unchanged ones are not read again.
     pub(super) activity_key: [Option<(std::time::SystemTime, u64)>; 2],
+    /// A key that stops a turn went to its agent at work: when, and whether the agent was back at its prompt at the last look.
+    pub(super) stopping: Option<(Instant, bool)>,
     /// A program in front of the shell left mouse reporting on.
     pub(super) mouse_left_on: bool,
     /// What the pane's programs may reach: files and network.
@@ -42,6 +44,9 @@ pub struct Pane {
 
 /// A restored agent that ran this long came up; one that ends sooner failed, and its session is kept.
 const UP: Duration = Duration::from_secs(10);
+
+/// An agent not back at its prompt this long after the key that stops a turn went on working.
+const STOPPING: Duration = Duration::from_secs(10);
 
 impl Pane {
     pub(crate) fn new(id: PaneId, term: Term, pty: Pty, cwd: PathBuf, argv: Vec<String>) -> Self {
@@ -62,6 +67,7 @@ impl Pane {
             cut: None,
             activity: Default::default(),
             activity_key: [None, None],
+            stopping: None,
             mouse_left_on: false,
             isolation: Default::default(),
             unanswered: None,
@@ -185,7 +191,56 @@ impl Pane {
                 self.activity.carry_starts(&before, crate::hook::now());
             }
         }
-        self.term.set_hook_state(with_subagents(found.hook, self.activity.live(crate::hook::now())));
+        let word = self.stopped(found.hook);
+        self.term.set_hook_state(with_subagents(word, self.activity.live(crate::hook::now())));
+    }
+
+    /// Before what the person typed goes to the pane: Escape and Control + C, as any layout sends them, stop an agent's
+    /// turn, and no hook nerd installs is told of it.
+    pub(super) fn typed(&mut self, bytes: &[u8]) {
+        let stops = matches!(bytes, b"\x1b" | b"\x03");
+        if !stops && self.stopping.is_none() {
+            return;
+        }
+        let Some(agent) = self.agent.as_deref().and_then(crate::agents::get) else { return };
+        let looks = super::deliver::looks(&agent.agent);
+        if stops {
+            if self.term.stoppable(&looks) {
+                self.stopping = Some((Instant::now(), false));
+            }
+            return;
+        }
+        match self.term.prompt_busy(&looks) {
+            // it works on: a menu this key opens may hide the status line
+            Some(true) => self.stopping = None,
+            // the next prompt: its own hook speaks from here
+            Some(false) if bytes == b"\r" => self.stopping = None,
+            _ => {}
+        }
+    }
+
+    /// The hook's word; `idle`, written where the hook writes, once a stopped agent was at its prompt at two looks in a row.
+    // ceiling: read off the screen, so an agent that hides its status line by itself within `STOPPING` of the key reads as stopped until its next tool call; Claude Code's Interrupt hook (2.1.335 on), a new entry in the person's settings, is the way past.
+    fn stopped(&mut self, word: Option<AgentState>) -> Option<AgentState> {
+        let Some((at, rested)) = self.stopping else { return word };
+        let Some(agent) = self.agent.as_deref().and_then(crate::agents::get).filter(|_| at.elapsed() < STOPPING) else {
+            self.stopping = None;
+            return word;
+        };
+        // this look may have read the file before the hook wrote the turn's start
+        let rests = matches!(word, Some(AgentState::Working | AgentState::Blocked)) && self.term.at_rest(&super::deliver::looks(&agent.agent));
+        if !(rests && rested) {
+            self.stopping = Some((at, rests));
+            return word;
+        }
+        self.stopping = None;
+        match crate::hook::write_state(self.id, "idle") {
+            Ok(()) => Some(AgentState::Idle),
+            Err(e) => {
+                crate::log::warn_limited("stopped agent not written", &format!("pane {}: its agent was stopped, and the state was not written: {e}", self.id));
+                word
+            }
+        }
     }
 }
 

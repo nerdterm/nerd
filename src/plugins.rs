@@ -16,6 +16,9 @@ use crate::log::{error, info, warn};
 use crate::proto::{ClientMsg, PluginMsg};
 use crate::transport::{Inbound, Inbox};
 
+/// From a plugin's start to its `Connect`. On a Mac busy with a login a small one took 4.9 s.
+pub const START: Duration = Duration::from_secs(20);
+/// From a connection's opening to its first line.
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const CRASHES: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(180);
@@ -819,7 +822,8 @@ impl Conn {
 
 struct Run {
     exec: usize,
-    since: Instant,
+    /// When the broker had started it. None until then: how long it waits its turn is not the plugin's doing.
+    since: Option<Instant>,
     conn: Option<Conn>,
     queue: VecDeque<Event>,
     /// nerd asked it to stop: its exit is not a crash.
@@ -942,7 +946,7 @@ impl Plugins {
             return Err(format!("plugin {}: the broker did not take it: {e}", m.name));
         }
         info(&format!("plugin {} started: runs {}, network {}", m.name, m.program.display(), m.permissions.network.said()));
-        self.runs.insert(m.name.clone(), Run { exec: id, since: Instant::now(), conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
+        self.runs.insert(m.name.clone(), Run { exec: id, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
         Ok(())
     }
 
@@ -962,6 +966,9 @@ impl Plugins {
             ExecNote::Started { id, pid } => {
                 if let Some(name) = self.by_exec(id) {
                     info(&format!("plugin {name}: started, pid {pid}"));
+                    if let Some(run) = self.runs.get_mut(&name) {
+                        run.since = Some(Instant::now());
+                    }
                 }
             }
             ExecNote::Failed { id, message } => {
@@ -1008,7 +1015,8 @@ impl Plugins {
         // A plugin that starts after the panes did hears them as they are now, however late it came.
         let now = pane_events(&HashMap::new(), &self.panes);
         let Some(run) = self.runs.get_mut(&name).filter(|r| !r.greeted && !r.stopping) else {
-            refuse(&stream, &format!("plugin {name:?} is already connected"));
+            let connected = self.runs.get(&name).is_some_and(|r| r.greeted && !r.stopping);
+            refuse(&stream, &format!("plugin {name:?} is {}", if connected { "already connected" } else { "being stopped" }));
             return;
         };
         run.greeted = true;
@@ -1134,9 +1142,9 @@ impl Plugins {
         if self.autostart {
             self.start_slots();
         }
-        let late: Vec<String> = self.runs.iter().filter(|(_, r)| !r.greeted && !r.stopping && r.since.elapsed() >= HANDSHAKE).map(|(n, _)| n.clone()).collect();
+        let late: Vec<String> = self.runs.iter().filter(|(_, r)| !r.greeted && !r.stopping && r.since.is_some_and(|t| t.elapsed() >= START)).map(|(n, _)| n.clone()).collect();
         for name in late {
-            warn(&format!("plugin {name}: no Connect within {} s, stopped", HANDSHAKE.as_secs()));
+            warn(&format!("plugin {name}: no Connect within {} s, stopped", START.as_secs()));
             self.stop(&name);
             self.crashed(&name);
         }
@@ -1286,6 +1294,28 @@ mod tests {
         assert!(!within_a_plugin(me));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// Right after a login the broker started a plugin 8 s and 54 s after it was asked to, and each wait counted as a crash.
+    #[test]
+    fn a_plugin_waiting_for_the_broker_is_not_late_and_its_time_runs_from_its_start() {
+        let long_ago = Instant::now().checked_sub(START).unwrap();
+        let mut p = Plugins::default();
+        p.runs.insert("slow".into(), Run { exec: 7, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
+        p.tick();
+        assert!(!p.runs["slow"].stopping && p.crashes.is_empty(), "it has not started yet");
+        p.note(ExecNote::Started { id: 7, pid: 1 });
+        p.tick();
+        assert!(!p.runs["slow"].stopping && p.crashes.is_empty(), "it started just now");
+        p.runs.get_mut("slow").unwrap().since = Some(long_ago);
+        p.tick();
+        assert!(p.runs["slow"].stopping && p.crashes["slow"].len() == 1, "it had its time");
+
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        p.up("slow".into(), 1, ours, Vec::new(), crate::bell::new().0);
+        let mut said = String::new();
+        let _ = std::io::Read::read_to_string(&mut theirs, &mut said);
+        assert!(said.contains("is being stopped") && !said.contains("already connected"), "{said}");
     }
 
     #[test]

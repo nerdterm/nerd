@@ -253,6 +253,7 @@ pub(crate) fn agent_pane(app: &App, id: PaneId, state: AgentState, subs: usize) 
         activity,
         activity_key: [None, None],
         mouse_left_on: false,
+        stopping: None,
         isolation: Default::default(),
         unanswered: None,
         behind: false,

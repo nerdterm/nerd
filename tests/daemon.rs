@@ -840,6 +840,18 @@ fn own_wait(env: &Env, client: &mut UnixStream, what: &str) {
     assert!(wait_reading(client, Duration::from_secs(10), || own_log(env).contains(what)), "no {what:?}: {}", own_log(env));
 }
 
+/// The server keeps itself when the process table takes over 2 s, as on a loaded Mac: a test of what it finds there waits for a quick one.
+fn quick_ps() {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let t = Instant::now();
+        assert!(Command::new("ps").args(["-axww", "-o", "pid=,ppid=,pgid=,args="]).output().unwrap().status.success());
+        if t.elapsed() < Duration::from_millis(500) || t > until {
+            return;
+        }
+    }
+}
+
 fn assert_discarded(env: &Env, daemon: &mut DaemonGuard) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
@@ -874,7 +886,8 @@ fn a_server_nothing_was_done_in_goes_when_its_session_detaches() {
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", own_log(&env));
     // A pane still starting keeps the server: what it would run is not known yet.
     type_line(&mut client, "echo up-$((40+2))");
-    assert!(wait_for(&mut client, "up-42", Duration::from_secs(5)), "{}", own_log(&env));
+    assert!(wait_for(&mut client, "up-42", Duration::from_secs(20)), "{}", own_log(&env));
+    quick_ps();
     ClientMsg::Detach.write_to(&mut client).unwrap();
     assert_discarded(&env, &mut daemon);
 }
@@ -884,6 +897,7 @@ fn exit_in_the_only_pane_of_a_server_nothing_was_done_in_discards_it() {
     let (env, mut daemon) = own_server("ut-exit", true, &[]);
     let mut client = connect(&env, 80, 24);
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", own_log(&env));
+    quick_ps();
     type_line(&mut client, "exit");
     assert_discarded(&env, &mut daemon);
 }
@@ -897,7 +911,8 @@ fn a_cd_a_title_and_a_resize_do_not_keep_a_server() {
     ClientMsg::Event(Event::Resize(120, 40)).write_to(&mut client).unwrap();
     let saved = || std::fs::read_to_string(own_folder(&env).join("session.json")).unwrap_or_default();
     // In the snapshot, so the change went through the server's check before the detach.
-    assert!(wait_reading(&mut client, Duration::from_secs(10), || saved().contains("\"title\": \"a-title\"")), "{}", saved());
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || saved().contains("\"title\": \"a-title\"")), "{}", saved());
+    quick_ps();
     ClientMsg::Detach.write_to(&mut client).unwrap();
     assert_discarded(&env, &mut daemon);
 }
@@ -935,7 +950,7 @@ fn a_server_something_was_done_in_is_kept_even_back_at_one_shell() {
             _ => {}
         }
         let mark = own_folder(&env).join("untouched");
-        assert!(wait_reading(&mut client, Duration::from_secs(10), || !mark.exists()), "{case}: still marked: {}", own_log(&env));
+        assert!(wait_reading(&mut client, Duration::from_secs(45), || !mark.exists()), "{case}: still marked: {}", own_log(&env));
         match case {
             "split" | "tab" => back_to_one(&env, &mut client),
             "agent" => {
@@ -959,7 +974,8 @@ fn a_program_left_running_in_the_shell_keeps_the_server() {
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", own_log(&env));
     let pidfile = env.dir.join("job.pid");
     type_line(&mut client, &format!("sleep 600 & echo $! > {}", pidfile.display()));
-    assert!(wait_reading(&mut client, Duration::from_secs(5), || std::fs::read_to_string(&pidfile).is_ok_and(|s| s.ends_with('\n'))), "{}", own_log(&env));
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || std::fs::read_to_string(&pidfile).is_ok_and(|s| s.ends_with('\n'))), "{}", own_log(&env));
+    quick_ps();
     detach_and_assert_kept(&env, &mut client, &mut daemon);
     assert!(own_log(&env).contains("server 1 not discarded: a program runs in a pane"), "{}", own_log(&env));
     assert!(own_folder(&env).join("untouched").exists(), "a job is not a touch: the next leave may still discard it");
@@ -2101,7 +2117,7 @@ fn a_program_inside_a_pane_cannot_stop_update_disconnect_or_attach() {
         let rc = env.dir.join(format!("rc{i}"));
         let t = Instant::now();
         while !std::fs::read_to_string(&rc).is_ok_and(|s| s.ends_with('\n')) {
-            assert!(t.elapsed() < Duration::from_secs(10), "{line} did not finish: {}", daemon_log(&env));
+            assert!(t.elapsed() < Duration::from_secs(30), "{line} did not finish: {}", daemon_log(&env));
             std::thread::sleep(Duration::from_millis(50));
         }
         (std::fs::read_to_string(&rc).unwrap().trim().to_string(), std::fs::read_to_string(env.dir.join(format!("out{i}"))).unwrap_or_default())
@@ -2115,6 +2131,13 @@ fn a_program_inside_a_pane_cannot_stop_update_disconnect_or_attach() {
     let (code, err) = run(&mut client, 5, &format!("env -u NERD_SOCKET -u NERD_STATE_DIR '{nerd}' --stop"), "2");
     assert!(err.starts_with("nerd: refused: nerd --stop with no name from inside a pane acts on every server; name one: nerd --stop <server>"), "{err}");
     assert_eq!(code, "1");
+    // Nor when the process table comes too late to tell: the pane's marker does.
+    let slow = env.dir.join("slow");
+    std::fs::create_dir_all(&slow).unwrap();
+    std::fs::write(slow.join("ps"), "#!/bin/sh\nexec sleep 8\n").unwrap();
+    std::fs::set_permissions(slow.join("ps"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (code, err) = run(&mut client, 7, &format!("env -u NERD_SOCKET -u NERD_STATE_DIR PATH='{}':\"$PATH\" '{nerd}' --stop", slow.display()), "2");
+    assert!(err.starts_with("nerd: refused: nerd --stop with no name from inside a pane"), "exit {code}: {err:?}");
     let (code, err) = run(&mut client, 6, &format!("'{nerd}' --resume 1"), "2");
     assert_eq!(err, "nerd: refused: attach from inside a pane\n", "a pane took the screen");
     assert_eq!(code, "1");
@@ -2626,7 +2649,7 @@ while (time < $end) {
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     let connected = format!("plugin {name}: connected");
     assert!(wait_reading(&mut client, Duration::from_secs(25), || daemon_log(&env).contains(&connected)), "locked out: {}", daemon_log(&env));
-    assert!(!daemon_log(&env).contains(&format!("plugin {name}: off after")), "{}", daemon_log(&env));
+    assert!(!daemon_log(&env).lines().any(|l| l.contains(&format!("plugin {name}: ")) && l.contains("disabled until")), "{}", daemon_log(&env));
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
@@ -2945,7 +2968,7 @@ fn a_plugin_whose_connection_dies_before_it_exits_is_counted() {
 }
 
 #[test]
-fn a_plugin_that_never_connects_is_stopped_after_five_seconds_and_counted() {
+fn a_plugin_that_never_connects_is_stopped_after_twenty_seconds_and_counted() {
     let env = setup_env("pl-mute");
     let mut m = test_plugin("mute", &["command"], &[], "go");
     m["exec"]["args"] = serde_json::json!(["plugin.sh", "never-connect"]);
@@ -2955,9 +2978,10 @@ fn a_plugin_that_never_connects_is_stopped_after_five_seconds_and_counted() {
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     run_last_menu_item(&mut client);
     let t = Instant::now();
-    wait_crash(&env, &mut client, "mute", 1);
-    assert!(t.elapsed() >= Duration::from_secs(4), "stopped before its 5 s");
-    assert!(daemon_log(&env).contains("plugin mute: no Connect within 5 s, stopped"), "{}", daemon_log(&env));
+    assert!(!wait_reading(&mut client, Duration::from_secs(15), || daemon_log(&env).contains("plugin mute: crash")), "stopped before its 20 s");
+    assert!(wait_reading(&mut client, Duration::from_secs(30), || daemon_log(&env).contains("plugin mute: crash 1 of 5 within 180 s")), "not stopped: {}", daemon_log(&env));
+    assert!(t.elapsed() >= Duration::from_secs(19), "stopped before its 20 s");
+    assert!(daemon_log(&env).contains("plugin mute: no Connect within 20 s, stopped"), "{}", daemon_log(&env));
     let pid = plugin_pid(&data).unwrap();
     assert!(wait_reading(&mut client, Duration::from_secs(3), || group_gone(pid)), "still running");
     let _ = std::fs::remove_dir_all(&env.dir);
@@ -3078,7 +3102,7 @@ fn a_plugin_reports_the_state_of_a_pane_running_its_own_agent() {
     type_line(&mut client, "fakeagent");
     let state = || read(&env.dir.join("agents/1")).trim().to_string();
     let heard = || read(&data.join("events.log"));
-    assert!(wait_reading(&mut client, Duration::from_secs(15), || state() == "working"), "state {:?}; heard {:?}\n{}", state(), heard(), daemon_log(&env));
+    assert!(wait_reading(&mut client, Duration::from_secs(45), || state() == "working"), "state {:?}; heard {:?}\n{}", state(), heard(), daemon_log(&env));
     // events.log and stale.out are written by the plugin's own processes, which can run behind the server's log.
     assert!(wait_reading(&mut client, Duration::from_secs(5), || heard().contains("\"event\":\"agent_state\",\"pane\":1,\"agent\":\"fakeagent\"")), "heard {:?}\n{}", heard(), daemon_log(&env));
     assert!(!daemon_log(&env).contains("report for pane 1 refused"), "{}", daemon_log(&env));
@@ -3112,6 +3136,45 @@ fn slow_broker(env: &Env, ms: u64, extra: &[(&str, std::ffi::OsString)]) -> Daem
     let mut vars = vec![("NERD_BROKER_DELAY_MS", std::ffi::OsString::from(ms.to_string())), ("NERD_BROKER_WAIT_MS", "5000".into())];
     vars.extend(extra.iter().cloned());
     spawn_daemon_in(env, env!("CARGO_BIN_EXE_nerd").as_ref(), "xterm-256color", true, &[], &vars)
+}
+
+/// Right after a login `ps` hung, and the broker started a plugin 54 s after it was asked to.
+#[test]
+fn a_hanging_ps_holds_back_neither_a_pane_nor_a_plugin() {
+    let env = setup_env("ps-hangs");
+    let data = install_plugin(&env, "quick", test_plugin("quick", &["command"], &["command"], "go"));
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let asked = env.dir.join("ps-asked");
+    std::fs::write(bin.join("ps"), format!("#!/bin/sh\necho >> {asked:?}\nexec sleep 60\n")).unwrap();
+    std::fs::set_permissions(bin.join("ps"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let daemon = spawn_daemon_in(&env, env!("CARGO_BIN_EXE_nerd").as_ref(), "xterm-256color", true, &[], &[("PATH", path.into())]);
+    let mut client = connect(&env, 100, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || asked.exists()), "ps was not asked for: {}", daemon_log(&env));
+    let children = |of: &str, what: &str| {
+        let found = Command::new("pgrep").args(["-P", of, "-f", what]).output().unwrap();
+        String::from_utf8_lossy(&found.stdout).split_whitespace().map(str::to_string).collect::<Vec<_>>()
+    };
+    let broker = children(&daemon.0.id().to_string(), "[-]-broker$").pop().expect("no broker");
+    let shells = children(&broker, "/sh -l$").len();
+    key(&mut client, KeyCode::Char('c'), KeyModifiers::ALT);
+    assert!(wait_reading(&mut client, Duration::from_secs(15), || children(&broker, "/sh -l$").len() > shells), "no new pane: {}", daemon_log(&env));
+    run_last_menu_item(&mut client);
+    assert!(wait_reading(&mut client, Duration::from_secs(15), || daemon_log(&env).contains("plugin quick: connected")), "no plugin: {}", daemon_log(&env));
+    // The server gives up on an answer after 5 s and asks again: still one `ps`, not a pile of them.
+    wait_reading(&mut client, Duration::from_secs(7), || false);
+    assert_eq!(read(&asked).lines().count(), 1, "asked again while one hangs");
+    let hung = children(&broker, "^sleep 60$");
+    drop(daemon);
+    for ps in hung {
+        let _ = Command::new("kill").arg(ps).status();
+    }
+    if let Some(pid) = plugin_pid(&data) {
+        assert!(wait_reading(&mut client, Duration::from_secs(3), || group_gone(pid)), "still running");
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
 }
 
 #[test]
@@ -3288,7 +3351,7 @@ impl Agent {
     fn new(name: &str, shell_ends: Option<f32>) -> Agent {
         let env = setup_env(name);
         std::fs::write(env.dir.join(".zshrc"), format!("PATH={}:$PATH\n{}", env.dir.display(), shell_ends.map(|s| format!("trap 'sleep {s}; exit 0' TERM\n")).unwrap_or_default())).unwrap();
-        let id = format!("{:08x}-1d2f-4e6a-9b8c-{:012x}", std::process::id(), name.bytes().fold(0u64, |a, b| a * 31 + u64::from(b)) & 0xffff_ffff_ffff);
+        let id = format!("{:08x}-1d2f-4e6a-9b8c-{:012x}", std::process::id(), name.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b))) & 0xffff_ffff_ffff);
         std::fs::write(env.dir.join("hook-confirmed.json"), r#"{"claude": "claude --resume=<id>"}"#).unwrap();
         let (bin, runs) = (env.dir.join("claude"), env.dir.join("runs"));
         std::fs::write(&bin, format!("#!/bin/sh\ntrap 'exit 143' TERM\nmkdir -p \"$NERD_STATE\"\necho {id} > \"$NERD_STATE/$NERD_PANE.session\"\necho idle > \"$NERD_STATE/$NERD_PANE\"\necho \"$$ $*\" >> {runs:?}\nwhile :; do sleep 0.1; done\n")).unwrap();
@@ -3326,7 +3389,7 @@ impl Agent {
 
     /// Started for the nth time, and its session known.
     fn runs(&mut self, n: usize) {
-        self.until("not started", Duration::from_secs(15), |a| a.started().len() == n && a.known());
+        self.until("not started", Duration::from_secs(45), |a| a.started().len() == n && a.known());
     }
 
     fn wait(&mut self, ms: u64) {
@@ -4100,7 +4163,13 @@ fn the_install_prompt_fails_loudly_and_a_confirmation_says_confirm() {
     let home = std::env::temp_dir().join(format!("nerd-prompt-fail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     let state = home.join("state");
-    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(state.join("plugins/aide")).unwrap();
+    let manifest = serde_json::json!({
+        "name": "aide",
+        "title": "Aide",
+        "agent": { "names": ["aide"], "config": { "path": "~/.aide/hooks.json", "shape": "nested" }, "arg": "aide", "events": [{ "on": "Stop", "do": "idle" }], "session": { "field": "sid", "kind": "word" }, "resume": ["aide", "--resume", "{id}"] }
+    });
+    std::fs::write(state.join("plugins/aide/plugin.json"), manifest.to_string()).unwrap();
     let run = |answer: &[u8]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nerd"))
             .arg("--install-hook")
@@ -4135,6 +4204,11 @@ fn the_install_prompt_fails_loudly_and_a_confirmation_says_confirm() {
 
     let confirmed = state.join("hook-confirmed.json");
     std::fs::write(&confirmed, r#"{"gemini": "gemini --resume <old>"}"#).unwrap();
+    let (code, said) = run(b"");
+    assert!(!said.contains("[y/N]") && code == Some(0), "a built-in agent's new line is not asked about: {said}");
+    std::fs::create_dir_all(home.join(".aide")).unwrap();
+    assert_eq!(run(b"y\n").0, Some(0));
+    std::fs::write(&confirmed, r#"{"aide": "aide --resume <old>"}"#).unwrap();
     let (code, said) = run(b"n\n");
     assert!(said.contains("Confirm? [y/N]") && !said.contains("Install?") && said.contains("Nothing confirmed"), "{said}");
     assert_eq!(code, Some(0));

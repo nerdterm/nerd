@@ -557,11 +557,13 @@ fn outlive_sigterm(out: Arc<Mutex<UnixStream>>) -> std::io::Result<()> {
 }
 
 fn serve(sock: UnixStream) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering::SeqCst;
     let out = Arc::new(Mutex::new(sock.try_clone()?));
     outlive_sigterm(out.clone())?;
     let kids: Arc<Mutex<HashMap<usize, Child>>> = Arc::new(Mutex::new(HashMap::new()));
     // Plugin process groups by id; a group leader's pid is also its group id.
     let groups: Arc<Mutex<HashMap<usize, i32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let listing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Test aid, like NERD_PANIC_TEST: a broker slow to answer spawns.
     let delay = std::env::var("NERD_BROKER_DELAY_MS").ok().and_then(|s| s.parse().ok()).map(Duration::from_millis);
 
@@ -593,9 +595,21 @@ fn serve(sock: UnixStream) -> std::io::Result<()> {
                     reap(c);
                 }
             }
+            // On a thread of its own: right after a login `ps` can hang for a minute, and panes and plugins must not wait
+            // behind it. One at a time: whoever asks meanwhile takes the answer of the one that runs.
             Req::Ps => {
-                let text = ps_local().unwrap_or_default();
-                reply(&out, &Rep::Ps { text }, None);
+                if !listing.swap(true, SeqCst) {
+                    let (out, running) = (out.clone(), listing.clone());
+                    let started = std::thread::Builder::new().spawn(move || {
+                        let text = ps_local().unwrap_or_default();
+                        // Before the answer: who hears it may ask again at once.
+                        running.store(false, SeqCst);
+                        reply(&out, &Rep::Ps { text }, None);
+                    });
+                    if started.is_err() {
+                        listing.store(false, SeqCst);
+                    }
+                }
             }
             Req::Exec { id, argv, env, cwd } => match exec(&argv, &env, &cwd) {
                 Ok(mut child) => {

@@ -1180,8 +1180,42 @@ impl Manifest {
 
     /// IMPORTANT: check before resuming, or two copies write into one session at once.
     pub fn session_is_live(&self, id: &str) -> bool {
+        // ceiling: no process table in time reads as not live; the other way round, a slow login would start every agent without its session; asking again once a table comes is the way past
         crate::detect::ps_snapshot().map(|t| t.lines().any(|l| l.contains(id) && self.agent.names.iter().any(|n| l.contains(n.as_str())))).unwrap_or(false)
     }
+}
+
+/// A plugin's agent, Aide, hooked and its resume line confirmed, in a home and a state folder of the test's own; gone after `f`.
+#[cfg(test)]
+pub(crate) fn with_aide<R>(test: &str, f: impl FnOnce(&Path) -> R) -> R {
+    crate::config::tests::with_temp_home(|| {
+        crate::session::tests::with_temp_state_dir(test, || {
+            let (home, dir) = (crate::paths::home().unwrap(), crate::paths::state_root().join("plugins/aide"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(home.join(".aide")).unwrap();
+            let m = serde_json::json!({
+                "name": "aide", "title": "Aide",
+                "agent": {
+                    "names": ["aide"], "config": { "path": "~/.aide/hooks.json", "shape": "nested" }, "arg": "aide",
+                    "events": [{ "on": "Stop", "do": "idle" }], "session": { "field": "session_id", "kind": "word" },
+                    "resume": ["aide", "--resume", "{id}"]
+                }
+            });
+            std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+            reload();
+            crate::hook::install_all().unwrap();
+            let r = f(&home);
+            let _ = std::fs::remove_dir_all(&dir);
+            reload();
+            r
+        })
+    })
+}
+
+/// Aide's line confirmed as an older version of its plugin had it.
+#[cfg(test)]
+pub(crate) fn aide_line_changed() {
+    std::fs::write(crate::paths::state_root().join("hook-confirmed.json"), r#"{"aide": "aide resume <id>"}"#).unwrap();
 }
 
 #[cfg(test)]

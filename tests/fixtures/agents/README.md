@@ -20,4 +20,8 @@ model that called write, read and a `sudo` bash command, behind a test extension
 `expect.json`: the state word, the session id and the subagent rows `[type, task, running]` the replay must leave,
 and `after`, the state word after each event in turn.
 
+`claude-compaction` is a second Claude Code recording (2.1.358, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=5` so that it compacts
+early): a background subagent runs while the conversation is compacted twice in the middle of the turn and once by
+`/compact` after it. Left out: six more runs of the subagent's one command, and all but the first line of the files read.
+
 Cursor's folder is still written from its documented schema (https://cursor.com/docs/agent/hooks), not recorded.

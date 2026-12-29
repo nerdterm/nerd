@@ -340,7 +340,7 @@ pub fn write_state(pane: usize, word: &str) -> std::io::Result<()> {
 }
 
 pub fn clear_state(pane: usize) {
-    for suffix in ["", ".session", ".subagents", ".tasks", ".events", ".inbox"] {
+    for suffix in ["", ".session", ".subagents", ".tasks", ".events", ".inbox", ".self"] {
         let _ = std::fs::remove_file(state_dir().join(format!("{pane}{suffix}")));
     }
     let _ = std::fs::remove_dir_all(crate::mail::mailbox(pane));
@@ -473,6 +473,8 @@ session() {
   [ ${#sid} -le 128 ] || return 0
   printf '%s\n' "$sid" > "$base.session.tmp" && mv -f "$base.session.tmp" "$base.session"; }
 agent=$(safe agent_id)
+# The type the session itself runs as (claude --agent). Not from a Stop, which may name a running subagent's.
+case "$1" in sub-reset|working) [ -n "$agent" ] || first agent_type > "$base.self" ;; esac
 # A session's own inbox socket, from a built-in agent that names one; never its token.
 case "$1" in idle|sub-reset)
   if [ "$(field hook_event_name)" = SessionStart ]; then
@@ -488,7 +490,7 @@ case "$1" in idle|sub-reset)
 esac
 # A subagent resumed after its stop starts no SubagentStart: its next call brings its row back. Not a
 # result: one landing just after its stop would bring back a subagent that is gone. A subagent's call names
-# its type; Claude Code's own helper calls with an id and no type, and never stops, so it gets no row.
+# its type; Claude Code's own helper calls with an id and no type, so it gets no row.
 adopt() {
   [ -n "$agent" ] || return 0
   k=$(first agent_type); [ -n "$k" ] || return 0
@@ -496,7 +498,7 @@ adopt() {
   grep -q "^$agent	" "$base.subagents" 2>/dev/null || printf '%s\t%s\t\t%s\n' "$agent" "$k" "$now" >> "$base.subagents"
   unlock; }
 substop() {
-  id=$(safe agent_id subagent_id)
+  id=${1:-$(safe agent_id subagent_id)}
   kind=$(first agent_type subagent_type agentName); task=$(field task)
   lock || return 0
   line=""
@@ -518,14 +520,29 @@ substop() {
   [ -n "$id" ] || return 0
   # its type, task and start go along: the row outlives the list's line
   event "$(printf '%s\t%s\tstop\t%s' "$now" "$id" "$(printf '%s' "$line" | cut -f 2-4)")"; }
-# A call from an agent nerd has never seen, after the turn ended, is the agent's own housekeeping (Claude
-# Code runs one after Stop): no subagent row for it. One seen before is a subagent resumed in the background.
-# So is one that names no type at any time: Claude Code's own helper calls with an id and no type and never
-# stops, while a subagent's calls name theirs; only its report may come untyped.
+# Claude Code sends no stop for a subagent stopped from outside, but its Stop names every task still running. The
+# agents of a workflow or a team stand there under one entry of another type: with one, nobody is taken off.
+ended() {
+  [ "$from" = claude ] && [ "$(field hook_event_name)" = Stop ] && grep -q '"background_tasks" *: *\[' "$in" || return 0
+  grep -o '"type" *: *"[^"]*"' "$in" | grep -qvE '"(subagent|shell|monitor|MCP task)"$' && return 0
+  for one in $(cut -f 1 "$base.subagents" 2>/dev/null); do
+    grep -q "\"id\" *: *\"$one\"" "$in" || substop "$one"
+  done; }
+# Claude Code reports a compacted conversation as a session's start too, also in the middle of a turn: neither the
+# turn nor a subagent ended, and a manual /compact reports no prompt, so the word stays what it was.
+case "$1" in idle|sub-reset)
+  case "$(field hook_event_name)-$(field source)" in [Ss]ession[Ss]tart-compact) exit 0 ;; esac ;;
+esac
+# A call from an agent nerd has never seen that names no type, or the session's own, is the agent's housekeeping
+# (Claude Code runs one after Stop): no subagent row for it. Any other type is a subagent's, also after the turn
+# ended; only its report may come untyped.
 case "$1" in tool-*)
   if [ -n "$agent" ] && ! grep -q "^$agent	" "$base.subagents" 2>/dev/null && ! grep -q "	$agent	" "$base.events" 2>/dev/null; then
-    case "$(cat "$base" 2>/dev/null)" in idle|failed) exit 0 ;; esac
-    [ -n "$(first agent_type)" ] || [ "$(word tool_name toolName)" = SubagentHandback ] || exit 0
+    k=$(first agent_type)
+    if [ -z "$k" ] || [ "$k" = "$(cat "$base.self" 2>/dev/null)" ]; then
+      case "$(cat "$base" 2>/dev/null)" in idle|failed) exit 0 ;; esac
+      [ "$(word tool_name toolName)" = SubagentHandback ] || exit 0
+    fi
   fi ;;
 esac
 # The oldest message nerd left for this pane, printed as the hook's whole answer; false when there was none.
@@ -603,6 +620,7 @@ case "$1" in
       stop) if [ "$(field status)" = error ]; then w=failed; else w=idle; fi ;;
       notify) case "$(field notification_type)" in permission_prompt|elicitation_dialog|ToolPermission) w=blocked ;; *) exit 0 ;; esac ;;
     esac
+    ended
     # a failed turn stays failed through a Stop that may follow it, until the next prompt
     [ "$w" = idle ] && [ "$(cat "$base" 2>/dev/null)" = failed ] && w=failed
     # The turn's end hands over a waiting message in the same call, so no idle can land after its working.
@@ -871,7 +889,7 @@ pub fn run_for(pane: crate::layout::PaneId, word: &str, from: &str, payload: &[u
 /// What installing into one agent came to: the file it got, or why not.
 pub type Installed = (String, Result<PathBuf, String>);
 
-/// Agents to ask about before installing: found here and not hooked yet, or hooked with a resume line
+/// Agents to ask about before installing: found here and not hooked yet, or a plugin's, hooked with a resume line
 /// that changed since it was confirmed. Each row: the agent, the file it gets, the line that resumes it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ask {
@@ -1044,7 +1062,7 @@ fn seen_path() -> PathBuf {
     crate::paths::state_root().join("hook-confirmed.json")
 }
 
-/// None when the file is there but cannot be read or parsed: then nothing counts as confirmed.
+/// None when the file is there but cannot be read or parsed: then no plugin's line counts as confirmed.
 fn read_seen(path: &Path) -> Option<serde_json::Map<String, Value>> {
     match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(serde_json::Map::new()),
@@ -1065,12 +1083,13 @@ fn record_seen(home: &Path, path: &Path) {
     write_seen(path, &seen).unwrap();
 }
 
-/// Whether the human confirmed this agent's resume line as it is now. A hook an older nerd installed,
+/// Whether nerd may type this agent's resume line as it is now. A built-in agent's comes with nerd itself, so the yes to
+/// its hook covers every later one while the hook is there; a plugin's is typed as the human last confirmed it. A hook an older nerd installed,
 /// before lines were recorded, counts as confirmed and is recorded.
 fn resume_seen(a: &Manifest, home: &Path, path: &Path) -> bool {
-    let Some(mut seen) = read_seen(path) else { return false };
+    let Some(mut seen) = read_seen(path) else { return a.builtin && installed(a, home) };
     match seen.get(&a.name) {
-        Some(line) => line.as_str() == Some(a.resume_line().as_str()),
+        Some(line) => line.as_str() == Some(a.resume_line().as_str()) || a.builtin && installed(a, home),
         None if installed(a, home) => {
             seen.insert(a.name.clone(), json!(a.resume_line()));
             // unrecorded, it would count as confirmed on every read while a confirmation says "not written"
@@ -1078,13 +1097,13 @@ fn resume_seen(a: &Manifest, home: &Path, path: &Path) -> bool {
             if let Err(e) = &written {
                 crate::log::warn(&format!("confirmed resume lines not written to {}: {e}", path.display()));
             }
-            written.is_ok()
+            a.builtin || written.is_ok()
         }
         None => false,
     }
 }
 
-/// A restored pane types an agent's resume line only when the human has confirmed it.
+/// A restored pane types an agent's resume line only when this says so.
 pub fn resume_confirmed(a: &Manifest) -> bool {
     resume_seen(a, &home(), &seen_path())
 }
@@ -1453,6 +1472,101 @@ pub(crate) mod tests {
         h.run("sub-reset", "{}");
         assert!(h.activity().subs.is_empty(), "a new session starts with none");
         assert!(!h.0.join("7.lock").exists(), "no lock left behind");
+    }
+
+    /// Claude Code reports a compacted conversation as a session's start, while the subagents work on.
+    #[test]
+    fn a_compaction_forgets_no_running_subagent() {
+        let h = Hook::new("compact");
+        h.run("task", r#"{"tool_name":"Agent","tool_input":{"description":"Find the callers"}}"#);
+        h.run("sub-start", r#"{"agent_id":"a1","agent_type":"Explore"}"#);
+        h.run("idle", r#"{"hook_event_name":"Stop"}"#);
+        for word in ["sub-reset", "idle"] {
+            h.run(word, r#"{"hook_event_name":"SessionStart","source":"compact"}"#);
+        }
+        assert_eq!(kinds(&h.activity()), vec![("Explore".into(), "Find the callers".into(), true)]);
+        h.run("sub-reset", r#"{"hook_event_name":"SessionStart","source":"compact","agent_id":"a1","agent_type":"Explore"}"#);
+        assert_eq!(h.activity().subs.len(), 1, "a subagent's own conversation was compacted");
+        for source in ["startup", "resume", "clear"] {
+            h.run("sub-start", r#"{"agent_id":"a1","agent_type":"Explore"}"#);
+            h.run("sub-reset", &format!(r#"{{"hook_event_name":"SessionStart","source":"{source}"}}"#));
+            assert!(h.activity().subs.is_empty(), "{source}: a new session starts with none");
+        }
+    }
+
+    /// A long turn is compacted while it runs: the start that reports it is not the turn's end.
+    #[test]
+    fn a_compaction_in_the_middle_of_a_turn_leaves_the_agent_working() {
+        let h = Hook::new("compact-mid-turn");
+        let compacted = |h: &Hook| {
+            for word in ["idle", "sub-reset"] {
+                h.run(word, r#"{"hook_event_name":"SessionStart","source":"compact"}"#);
+            }
+        };
+        h.run("working", r#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#);
+        h.run("tool-ok", r#"{"tool_name":"Read","tool_use_id":"t1"}"#);
+        compacted(&h);
+        assert_eq!(h.word(), "working");
+        h.run("idle", r#"{"hook_event_name":"Stop"}"#);
+        compacted(&h);
+        assert_eq!(h.word(), "idle", "compacted by hand between turns");
+        h.run("working", r#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#);
+        h.run("idle", r#"{"hook_event_name":"SessionStart","source":"clear"}"#);
+        assert_eq!(h.word(), "idle", "any other start ends the turn before it");
+    }
+
+    /// Whatever cleared the list, a subagent at work after its agent's turn ended is seen again at its next call.
+    #[test]
+    fn a_lost_subagent_comes_back_with_its_next_call_after_the_turn_ended() {
+        let h = Hook::new("lost");
+        h.run("idle", r#"{"hook_event_name":"Stop"}"#);
+        assert_eq!(h.word(), "idle");
+        h.run("tool-start", r#"{"agent_id":"a1","tool_name":"Read","tool_use_id":"t0"}"#);
+        assert!(h.activity().subs.is_empty(), "Claude Code's own helper names no type and gets no row");
+        h.run("tool-start", r#"{"agent_id":"a2","agent_type":"critic","tool_name":"Bash","tool_use_id":"t1"}"#);
+        let a = h.activity();
+        assert_eq!(kinds(&a), vec![("critic".into(), String::new(), true)]);
+        assert!(a.live(0));
+    }
+
+    /// Run as an agent of its own (`claude --agent`), Claude Code's helper calls under the session's type.
+    #[test]
+    fn a_helper_named_as_the_session_itself_gets_no_row() {
+        let h = Hook::new("own-type");
+        h.run("sub-reset", r#"{"hook_event_name":"SessionStart","source":"startup","agent_type":"tester"}"#);
+        h.run("idle", r#"{"hook_event_name":"Stop","agent_type":"tester"}"#);
+        for word in ["tool-start", "tool-ok"] {
+            h.run(word, r#"{"agent_id":"h1","agent_type":"tester","tool_name":"Read","tool_use_id":"t0"}"#);
+        }
+        assert!(h.activity().subs.is_empty());
+        assert_eq!(h.word(), "idle");
+        h.run("tool-start", r#"{"agent_id":"a1","agent_type":"critic","tool_name":"Bash","tool_use_id":"t1"}"#);
+        assert_eq!(kinds(&h.activity()), vec![("critic".into(), String::new(), true)]);
+    }
+
+    /// A subagent stopped with TaskStop sends no stop (Claude Code 2.1.358); the turn's end names who still works.
+    #[test]
+    fn a_subagent_stopped_from_outside_leaves_when_the_turn_ends() {
+        let running = |h: &Hook| {
+            let mut v: Vec<String> = h.activity().subs.iter().filter(|s| s.stopped.is_none()).map(|s| s.id.clone()).collect();
+            v.sort();
+            v
+        };
+        let h = Hook::new("ended-outside");
+        for id in ["a1", "a2"] {
+            h.run("sub-start", &format!(r#"{{"agent_id":"{id}","agent_type":"critic"}}"#));
+            h.run("tool-start", &format!(r#"{{"agent_id":"{id}","agent_type":"critic","tool_name":"Bash","tool_use_id":"t{id}"}}"#));
+        }
+        let stop = |tasks: &str| format!(r#"{{"hook_event_name":"Stop","last_assistant_message":"\"id\":\"a1\""{tasks}}}"#);
+        h.run("idle", &stop(""));
+        assert_eq!(running(&h), ["a1", "a2"], "an older Claude Code names nobody");
+        h.run("idle", &stop(r#","background_tasks":[{"id":"w1","type":"workflow","status":"running","name":"review"}]"#));
+        assert_eq!(running(&h), ["a1", "a2"], "a workflow's agents stand under its own entry");
+        h.run("idle", &stop(r#","background_tasks":[{"id":"b1","type":"shell","status":"running"},{"id":"a2","type":"subagent","status":"running","agent_type":"critic"}]"#));
+        assert_eq!(running(&h), ["a2"]);
+        h.run("idle", &stop(r#","background_tasks":[]"#));
+        assert!(running(&h).is_empty());
+        assert!(!h.activity().live(crate::hook::now()), "the circle goes out");
     }
 
     #[test]
@@ -2785,9 +2899,11 @@ console.log(JSON.stringify({ before, main: await sys("m"), child: await sys("ses
     #[test]
     fn recorded_payloads_replay_through_the_real_script() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents");
-        for m in crate::agents::builtins().iter().filter(|m| m.shape() != Some(Shape::Plugin)) {
-            let dir = root.join(&m.name);
-            let h = Hook::new(&format!("replay-{}", m.name));
+        let builtins = crate::agents::builtins();
+        let own = builtins.iter().filter(|m| m.shape() != Some(Shape::Plugin)).map(|m| (m, m.name.as_str()));
+        for (m, folder) in own.chain([(&builtin("claude"), "claude-compaction")]) {
+            let dir = root.join(folder);
+            let h = Hook::new(&format!("replay-{folder}"));
             let mut after = Vec::new();
             for json in events_of(&payloads(&dir)) {
                 for word in words_for(m, &json) {
@@ -2796,9 +2912,9 @@ console.log(JSON.stringify({ before, main: await sys("m"), child: await sys("ses
                 after.push(h.word());
             }
             let (want, want_after) = expected(&dir);
-            assert_eq!(replayed(&h), want, "{}", m.name);
+            assert_eq!(replayed(&h), want, "{folder}");
             if let Some(w) = want_after {
-                assert_eq!(after, w, "{}: the state after each payload", m.name);
+                assert_eq!(after, w, "{folder}: the state after each payload");
             }
         }
     }
@@ -3380,8 +3496,10 @@ console.log("{}")
         crate::session::tests::with_temp_state_dir("clearmail", || {
             write_state(9, "idle").unwrap();
             std::fs::write(state_dir().join("9.inbox"), "/tmp/x.sock\n").unwrap();
+            std::fs::write(state_dir().join("9.self"), "tester").unwrap();
             crate::mail::mailbox_put(9, "01A", "out", b"x").unwrap();
             clear_state(9);
+            assert!(!state_dir().join("9.self").exists());
             assert!(!state_dir().join("9").exists() && !state_dir().join("9.inbox").exists() && !crate::mail::mailbox(9).exists());
         });
     }
@@ -3458,24 +3576,48 @@ console.log("{}")
     }
 
     #[test]
-    fn a_changed_resume_line_is_asked_about_again() {
-        let home = scratch_home("seen");
+    fn a_plugins_changed_resume_line_is_asked_about_again() {
+        crate::agents::with_aide("seen", |home| {
+            let seen = seen_path();
+            std::fs::remove_file(&seen).unwrap();
+            assert!(first_installs_in(home, &seen).is_empty(), "hooks an older nerd installed count as confirmed");
+            assert_eq!(read_seen(&seen).unwrap()["aide"], "aide --resume <id>", "and their lines are recorded");
+            crate::agents::aide_line_changed();
+            let ask = first_installs_in(home, &seen);
+            assert_eq!(ask.rows, vec![["Aide", "~/.aide/hooks.json", "aide --resume <id>"].map(String::from)]);
+            assert!(ask.changed() && ask.intro().starts_with("The resume line of this agent changed"), "the re-ask says why");
+            assert_eq!(ask.notice().as_deref(), Some("Aide's resume line changed; confirm it in Settings to keep resuming its sessions"));
+            let aide = crate::agents::get("aide").unwrap();
+            assert!(!resume_seen(&aide, home, &seen), "not typed until confirmed");
+            record_seen(home, &seen);
+            assert!(first_installs_in(home, &seen).is_empty() && resume_seen(&aide, home, &seen), "confirming records it");
+        });
+    }
+
+    #[test]
+    fn a_built_in_agent_is_asked_about_once_and_never_for_its_resume_line() {
+        let home = scratch_home("seen-builtin");
         let seen = home.join("confirmed.json");
-        assert_eq!(first_installs_in(&home, &seen).rows.len(), crate::agents::builtins().len(), "every agent found is asked about");
-        assert!(!first_installs_in(&home, &seen).changed());
+        let codex = builtin("codex");
+        assert_eq!(first_installs_in(&home, &seen).rows.len(), crate::agents::builtins().len(), "every agent found is asked about before its first hook");
+        assert!(!first_installs_in(&home, &seen).changed() && !resume_seen(&codex, &home, &seen));
         install_in(&home, true).unwrap();
-        assert!(first_installs_in(&home, &seen).is_empty(), "hooks an older nerd installed count as confirmed");
-        assert_eq!(read_seen(&seen).unwrap()["codex"], "codex --no-daemon resume <id>", "and their lines are recorded");
-        let mut changed = read_seen(&seen).unwrap();
-        changed.insert("codex".into(), json!("codex resume --yolo <id>"));
-        write_seen(&seen, &changed).unwrap();
-        let ask = first_installs_in(&home, &seen);
-        assert_eq!(ask.rows, vec![["Codex", "~/.codex/hooks.json", "codex --no-daemon resume <id>"].map(String::from)]);
-        assert!(ask.changed() && ask.intro().starts_with("The resume line of this agent changed"), "the re-ask says why");
-        assert_eq!(ask.notice().as_deref(), Some("Codex's resume line changed; confirm it in Settings to keep resuming its sessions"));
-        assert!(!resume_seen(&builtin("codex"), &home, &seen), "not typed until confirmed");
-        record_seen(&home, &seen);
-        assert!(first_installs_in(&home, &seen).is_empty() && resume_seen(&builtin("codex"), &home, &seen), "confirming records it");
+        for (record, why) in [
+            (r#"{"codex": "codex resume <id>"}"#, "a line an older nerd recorded"),
+            ("{}", "a hook older than the record"),
+            ("{not json", "a record that does not parse"),
+        ] {
+            std::fs::write(&seen, record).unwrap();
+            let ask = first_installs_in(&home, &seen);
+            assert!(ask.is_empty() && ask.notice().is_none(), "{why}: {ask:?}");
+            assert!(resume_seen(&codex, &home, &seen), "{why}: its sessions resume");
+        }
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "{not json", "a broken record is left as it is");
+        uninstall_in(&home).unwrap();
+        for (record, resumes) in [("codex resume <id>", false), ("codex --no-daemon resume <id>", true)] {
+            std::fs::write(&seen, json!({ "codex": record }).to_string()).unwrap();
+            assert_eq!(resume_seen(&codex, &home, &seen), resumes, "the hook taken out: only the line said yes to, {record}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -3496,81 +3638,77 @@ console.log("{}")
     }
 
     #[test]
-    fn a_confirmations_file_that_does_not_parse_confirms_nothing() {
-        let home = scratch_home("broken-seen");
-        let seen = home.join("confirmed.json");
-        install_in(&home, true).unwrap();
-        std::fs::write(&seen, "{not json").unwrap();
-        let ask = first_installs_in(&home, &seen);
-        assert_eq!(ask.rows.len(), crate::agents::builtins().len(), "every hooked agent is asked about again");
-        assert!(!resume_seen(&builtin("codex"), &home, &seen), "no line is typed");
-        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "{not json", "and the file is left as it is");
-        let _ = std::fs::remove_dir_all(&home);
+    fn a_confirmations_file_that_does_not_parse_confirms_no_plugins_line() {
+        crate::agents::with_aide("broken-seen", |home| {
+            let seen = seen_path();
+            std::fs::write(&seen, "{not json").unwrap();
+            assert_eq!(first_installs_in(home, &seen).names, ["aide"], "asked about again");
+            assert!(!resume_seen(&crate::agents::get("aide").unwrap(), home, &seen), "no line is typed");
+            assert_eq!(std::fs::read_to_string(&seen).unwrap(), "{not json", "and the file is left as it is");
+        });
     }
 
     #[test]
     fn an_unreadable_record_with_a_row_that_moved_is_not_replaced() {
-        let home = scratch_home("broken-moved");
-        let seen = home.join("confirmed.json");
-        install_in(&home, true).unwrap();
-        std::fs::write(&seen, "{not json").unwrap();
-        let mut ask = first_installs_in(&home, &seen);
-        let at = ask.names.iter().position(|n| n == "gemini").unwrap();
-        ask.rows[at][2] = "gemini --resume <old>".into();
-        let (_, moved, failed) = apply_in(&ask, &home, &seen);
-        assert_eq!(moved, ["gemini"]);
-        assert!(failed.as_deref().is_some_and(|f| f.contains(&seen.display().to_string())), "{failed:?}");
-        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "{not json", "a record that lists every line but the moved one would confirm it unseen");
-        assert!(!resume_seen(&builtin("gemini"), &home, &seen));
-        let _ = std::fs::remove_dir_all(&home);
+        crate::agents::with_aide("broken-moved", |home| {
+            let seen = seen_path();
+            std::fs::create_dir_all(home.join(".gemini")).unwrap();
+            std::fs::write(&seen, "{not json").unwrap();
+            let mut ask = first_installs_in(home, &seen);
+            assert_eq!(ask.names, ["gemini", "aide"]);
+            ask.rows[1][2] = "aide --resume <old>".into();
+            let (_, moved, failed) = apply_in(&ask, home, &seen);
+            assert_eq!(moved, ["aide"]);
+            assert!(failed.as_deref().is_some_and(|f| f.contains(&seen.display().to_string())), "{failed:?}");
+            assert_eq!(std::fs::read_to_string(&seen).unwrap(), "{not json", "a record that lists every line but the moved one would confirm it unseen");
+            assert!(!resume_seen(&crate::agents::get("aide").unwrap(), home, &seen));
+        });
     }
 
     #[test]
-    fn an_older_hook_whose_confirmation_cannot_be_written_is_not_confirmed() {
+    fn an_older_hook_whose_confirmation_cannot_be_written_is_not_confirmed_for_a_plugin() {
         use std::os::unix::fs::PermissionsExt;
-        let home = scratch_home("readonly-migrate");
-        let state = home.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        install_in(&home, true).unwrap();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let confirmed = resume_seen(&builtin("codex"), &home, &state.join("hook-confirmed.json"));
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!confirmed);
-        let _ = std::fs::remove_dir_all(&home);
+        crate::agents::with_aide("readonly-migrate", |home| {
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            install_all().unwrap();
+            let state = home.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let confirmed = ["aide", "codex"].map(|n| resume_seen(&crate::agents::get(n).unwrap(), home, &state.join("hook-confirmed.json")));
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(confirmed, [false, true]);
+        });
     }
 
     #[test]
     fn an_unreadable_record_is_called_that_at_start() {
-        let home = scratch_home("broken-notice");
-        let seen = home.join("confirmed.json");
-        install_in(&home, true).unwrap();
-        std::fs::write(&seen, "{not json").unwrap();
-        assert_eq!(first_installs_in(&home, &seen).notice().as_deref(), Some("The record of confirmed resume lines could not be read; confirm them in Settings to keep resuming those sessions"));
-        assert_eq!(first_installs_in(&home, &seen).intro(), "The record of confirmed resume lines could not be read. Confirm the lines below to keep resuming those sessions.", "the window and the prompt say the same");
-        let row = |r: [&str; 3]| r.map(String::from);
-        let mixed = Ask { rows: vec![row(["A", "a", "a <id>"]), row(["B", "b", "b <id>"])], hooked: vec![true, false], unread: true, ..Default::default() };
-        assert_eq!(mixed.intro(), "nerd adds its hook to B, so it sees when it works and when it waits for you, and confirms the resume line of A; nerd types a resume line into a restored pane only once you confirm it.", "not called changed");
-        std::fs::write(&seen, "{}").unwrap();
-        assert_eq!(first_installs_in(&home, &seen).notice(), None, "a readable record with no entries is an older install, confirmed");
-        let _ = std::fs::remove_dir_all(&home);
+        crate::agents::with_aide("broken-notice", |home| {
+            let seen = seen_path();
+            std::fs::write(&seen, "{not json").unwrap();
+            let ask = first_installs_in(home, &seen);
+            assert_eq!(ask.notice().as_deref(), Some("The record of confirmed resume lines could not be read; confirm them in Settings to keep resuming those sessions"));
+            assert_eq!(ask.intro(), "The record of confirmed resume lines could not be read. Confirm the lines below to keep resuming those sessions.", "the window and the prompt say the same");
+            let row = |r: [&str; 3]| r.map(String::from);
+            let mixed = Ask { rows: vec![row(["A", "a", "a <id>"]), row(["B", "b", "b <id>"])], hooked: vec![true, false], unread: true, ..Default::default() };
+            assert_eq!(mixed.intro(), "nerd adds its hook to B, so it sees when it works and when it waits for you, and confirms the resume line of A; nerd types a resume line into a restored pane only once you confirm it.");
+            std::fs::write(&seen, "{}").unwrap();
+            assert_eq!(first_installs_in(home, &seen).notice(), None, "a readable record with no entries is an older install, confirmed");
+        });
     }
 
     #[test]
     fn a_confirmation_that_cannot_be_written_says_so() {
         use std::os::unix::fs::PermissionsExt;
-        let home = scratch_home("readonly-seen");
-        let state = home.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        install_in(&home, true).unwrap();
-        let seen = state.join("hook-confirmed.json");
-        std::fs::write(&seen, r#"{"codex": "codex resume <id>"}"#).unwrap();
-        let ask = first_installs_in(&home, &seen);
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let (_, moved, failed) = apply_in(&ask, &home, &seen);
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(moved.is_empty());
-        assert!(failed.as_deref().is_some_and(|f| f.contains(&seen.display().to_string())), "{failed:?}");
-        let _ = std::fs::remove_dir_all(&home);
+        crate::agents::with_aide("readonly-seen", |home| {
+            crate::agents::aide_line_changed();
+            let (seen, state) = (seen_path(), crate::paths::state_root());
+            let ask = first_installs_in(home, &seen);
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let (_, moved, failed) = apply_in(&ask, home, &seen);
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(moved.is_empty());
+            assert!(failed.as_deref().is_some_and(|f| f.contains(&seen.display().to_string())), "{failed:?}");
+        });
     }
 
     #[test]

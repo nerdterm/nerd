@@ -8,6 +8,7 @@ const LEAVING: Duration = Duration::from_secs(20);
 /// An agent the process table saw leave this long before the word came ended of the same signal.
 const JUST_LEFT: Duration = Duration::from_secs(3);
 /// The process table an agent was last seen in can be this old when it is read.
+// ceiling: one from a `ps` that hung is older; the broker saying when its `ps` began would tell.
 const TABLE_AGE: Duration = Duration::from_secs(2);
 /// A shell that ends this soon after the word ended of the signal (fish does): its pane stays, with a shell again.
 const SHELLS_LEAVE: Duration = Duration::from_secs(5);

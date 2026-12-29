@@ -239,6 +239,10 @@ from (turning a plugin on, removing, installing, updating).
   (it also writes nerd's file) and **[Esc] close**. The files are on the server's Mac, so a window from another Mac is
   told to run `nerd --preset` there.
 - Every change these windows make is refused from a window attached from inside a pane; reading them is not.
+- A message's card in the corner. One with **… more** ("Updated to nerd X", "Update available", "nerd X is out", a changed
+  resume line of an agent from a plugin) stays until a click opens it or × closes it: no key and no time takes it away, and it stands at
+  the foot of a pane while you type in that pane's upper half. A second one shows first and the one before it after. A short one that only
+  confirms ("copied") leaves by itself after 4 seconds, a longer one after a second for every ten characters.
 - Main menu, after **Update…**: **Check for a new release…** asks GitHub, then opens "Check for a new release". For a newer
   release it shows the changelog, then **install** (**upgrade with Homebrew** for a Homebrew nerd; a click only), **[Esc] later**
   and **[s] skip this release**; with nothing newer, or the newest already installed, it says so with **[Esc] close**. While

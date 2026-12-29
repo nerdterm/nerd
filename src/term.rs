@@ -795,6 +795,26 @@ impl Term {
         (empty && !self.busy(p, row, row, cursor)).then_some(row)
     }
 
+    /// The agent's prompt is on the live screen, a draft in it or not, with no question: Some(true) while its status line says it works.
+    pub fn prompt_busy(&self, p: &Prompt) -> Option<bool> {
+        let (cursor, _) = self.screen().cursor_position();
+        // a draft of several paragraphs has blank rows; the rule over an input that has one ends the walk
+        let ruled = matches!(p.busy_at, BusyAt::Below | BusyAt::AboveRule);
+        let (row, _) = self.prompt_mark(p, cursor, cursor + 1, ruled)?;
+        (!self.shows_question()).then(|| self.busy(p, row, row, cursor))
+    }
+
+    /// Whether a key that stops a turn has one to stop: the agent has a hook, and the screen shows it at work or asking.
+    /// Not by the hook's word: Claude Code reports a question seconds after it drew it, and none once it is answered.
+    pub fn stoppable(&self, p: &Prompt) -> bool {
+        self.hook.is_some() && (self.prompt_busy(p) == Some(true) || self.asks(&self.screen().live_contents()))
+    }
+
+    /// Whether the agent is back at its prompt with nothing at work.
+    pub fn at_rest(&self, p: &Prompt) -> bool {
+        self.prompt_busy(p) == Some(false)
+    }
+
     /// Whether `typed`, blanks left out, is the placeholder `x`: whole, wrapped onto the rows below the cursor, or cut at
     /// the pane's edge (a `…` after it) once it is long enough not to pass for a short draft.
     fn placeholder(&self, x: &str, mut typed: String, cursor: u16) -> bool {
@@ -1904,6 +1924,9 @@ mod tests {
         assert!(!term(boxed).kept_prompt(&p, 6, 10), "a box ends the walk: the prompt above it is history");
         // busy words in the conversation are not the agent's status line, wherever the agent draws that
         let at = |busy_at| Prompt { busy_at, ..p };
+        let draft = "Working (esc to interrupt)\r\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n\u{203a} one\r\n\r\n  two";
+        assert_eq!(term(draft).prompt_busy(&at(BusyAt::AboveRule)), Some(true), "a draft of two paragraphs under a rule");
+        assert_eq!(term(draft).prompt_busy(&at(BusyAt::Above)), None, "with no rule of its own the walk stops at a blank row");
         let said = "\u{203a} you said esc to interrupt\r\n\u{2022} done\r\n\r\n";
         assert_eq!(term(&format!("{said}\u{2500}\u{2500}\r\n\u{203a} \r\n\u{2500}\u{2500}\r\n  footer\x1b[5;3H")).idle_prompt(&at(BusyAt::Below)), Some(4), "below: the conversation above");
         assert_eq!(term(&format!("{said}\u{2500}\u{2500}\r\n\u{203a} \r\n\u{2500}\u{2500}\r\n  mode \u{b7} esc to interrupt\x1b[5;3H")).idle_prompt(&at(BusyAt::Below)), None, "below: the footer");

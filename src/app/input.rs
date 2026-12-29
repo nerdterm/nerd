@@ -183,6 +183,7 @@ impl App {
         }
         if let Some(bytes) = crate::keys::encode_key(k).or_else(|| crate::keys::encode_key_fallback(k))
             && let Some(p) = self.key_pane_mut() {
+                p.typed(&bytes);
                 p.pty.write(&crate::keys::cursor_keys(bytes, p.term.screen().app_cursor()));
                 let id = p.id;
                 self.owner_typed(id);
@@ -606,6 +607,7 @@ impl App {
     /// Type text into the active pane, as if the human had typed it.
     pub(super) fn pane_type(&mut self, text: &str) {
         if let Some(p) = self.tab_mut().and_then(Tab::focused_mut) {
+            p.typed(text.as_bytes());
             p.pty.write(text.as_bytes());
             let id = p.id;
             self.owner_typed(id);
@@ -925,9 +927,12 @@ impl App {
                 self.dirty = true;
             }
             Action::ToggleSidebar => self.toggle_sidebar(),
+            // a double click's second, or one meant for a card that has just gone by itself, lands on the × of the card that came up in its place
+            Action::NoticeClose if self.card_closed.is_some_and(|t| t.elapsed() < DOUBLE) => {}
             Action::NoticeClose => {
+                self.card_closed = Some(Instant::now());
                 if self.notice.take().is_none() & self.toast.take().is_none() {
-                    self.standing = None;
+                    self.standing.pop();
                 }
                 self.dirty = true;
             }
@@ -1367,6 +1372,7 @@ impl App {
         // clipboard could act as a command, or close the paste bracket early via "\x1b[201~".
         let clean: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
         let Some(p) = self.pane_mut(id) else { return false };
+        p.typed(clean.as_bytes());
         if p.term.screen().bracketed_paste() {
             p.pty.write(b"\x1b[200~");
             p.pty.write(clean.as_bytes());
@@ -1382,6 +1388,9 @@ impl App {
         self.mail.owner_typed.insert(id, Instant::now());
     }
 }
+
+/// Two clicks on a card's × closer than this are one double click.
+const DOUBLE: Duration = Duration::from_millis(500);
 
 /// The Messages window a topology was set up from, taken out of the answer so the window comes back.
 fn topology_back(what: &mut Pending) -> Option<Overlay> {

@@ -76,6 +76,8 @@ pub enum More {
     Updated,
     /// The daily check found a newer release: its window.
     Release,
+    /// A confirmed resume line changed: the window that confirms it.
+    Resume,
 }
 
 pub struct App {
@@ -146,10 +148,13 @@ pub struct App {
     pub repos: HashMap<PathBuf, Repo>,
     /// Message at the bottom of the screen: what went wrong.
     pub notice: Option<String>,
-    /// Neutral message ("copied"): not an error, no need to color it. It goes by itself after `TOAST`.
+    /// Neutral message ("copied"): not an error, no need to color it. It goes by itself, a long one later (`toast_time`).
     pub toast: Option<String>,
-    /// What a run in the background does, until it ends: shown while no notice or toast is; only × puts it away early.
-    pub standing: Option<&'static str>,
+    /// Cards that no key and no time takes away, one per matter, the last one shown while no notice or toast is: what a run
+    /// in the background does (None), until it ends, and messages with "… more", until each is opened or closed with ×.
+    standing: Vec<(String, Option<More>)>,
+    /// When a card last went, by its × or by itself.
+    card_closed: Option<Instant>,
     /// The toast on screen and since when.
     toast_since: Option<(String, Instant)>,
     /// Bytes for the client terminal, bypassing the frame (OSC 52). The daemon picks them up.
@@ -225,12 +230,8 @@ pub struct App {
     release_ask: bool,
     /// After an update: what this build brought over the one before; None when that build did not say which it was.
     pub updated_changes: Option<Vec<Vec<String>>>,
-    /// What the card's "… more" opens, while the card still shows this text.
-    pub toast_more: Option<(String, More)>,
     /// Said once per server start, when no other message shows: a confirmed resume line changed.
     resume_told: Option<String>,
-    /// The resume message was put up by the frame being drawn.
-    resume_fresh: bool,
     /// Clients attached since the server started, newest first.
     pub clients: Vec<crate::clients::ClientRecord>,
     /// The attached client's id: a takeover reads the caps of the one it replaces.
@@ -317,6 +318,8 @@ pub struct ViewState {
     pub content_rect: Option<Rect>,
     /// nerd's own editor in the preview's place: its text rows and its status line.
     pub edit_rect: Option<Rect>,
+    /// The screen row of its caret, or of its search field's, while it has the keys.
+    pub edit_caret: Option<u16>,
     /// The buttons of the bar over its text, while its file changed or went on disk.
     pub edit_bar: Vec<(Rect, Action)>,
     pub tree: crate::tree::TreeView,
@@ -391,7 +394,8 @@ impl App {
             cfg_save_pending: None,
             cfg_mtime: crate::config::mtime(),
             cfg_poll_at: Instant::now(),
-            standing: None,
+            standing: Vec::new(),
+            card_closed: None,
             toast_since: None,
             plugins_seen: crate::install::seen(),
             plugins_commits: crate::install::commits(),
@@ -462,9 +466,7 @@ impl App {
             release_at: Instant::now() - RELEASE_EVERY,
             release_ask: false,
             updated_changes: None,
-            toast_more: None,
             resume_told: None,
-            resume_fresh: false,
             clients: Vec::new(),
             client: 0,
             caps: Default::default(),
@@ -848,319 +850,318 @@ mod tests {
     #[test]
     fn a_changed_resume_line_is_confirmed_from_the_hook_item_and_nothing_else_changes() {
         use crossterm::event::{MouseButton, MouseEventKind};
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("confirm-resume", || {
-                let home = crate::paths::home().unwrap();
-                std::fs::create_dir_all(home.join(".codex")).unwrap();
-                crate::hook::install_all().unwrap();
-                let hooks = std::fs::read(home.join(".codex/hooks.json")).unwrap();
-                let seen = crate::paths::state_root().join("hook-confirmed.json");
-                std::fs::write(&seen, r#"{"codex": "codex resume <id>"}"#).unwrap();
-                let codex = crate::agents::get("codex").unwrap();
-                let mut app = with_one_space();
-                app.screen = Rect::new(0, 0, 100, 40);
-                let open = |app: &mut App| {
-                    let mut s = crate::settings::Settings::new(&app.cfg);
-                    s.choose("Agent hooks");
-                    app.overlay = Overlay::Settings(s);
-                    let shown = screen(app);
-                    let y = shown.lines().position(|l| l.contains("Agent hooks")).expect("the row drawn") as u16;
-                    (shown.lines().nth(y as usize).unwrap_or_default().to_string(), app.view.dialog.rows.iter().find(|(r, _)| r.y == y).expect("a row there").0)
-                };
-                let (line, r) = open(&mut app);
-                assert!(line.contains("a resume line changed, confirm"), "{line}");
-                assert_eq!(app.pointer_at(app.screen, r.x + 2, r.y), crate::pointer::POINTER, "the item shows the hand");
+        crate::agents::with_aide("confirm-resume", |home| {
+            let hooks = std::fs::read(home.join(".aide/hooks.json")).unwrap();
+            crate::agents::aide_line_changed();
+            let aide = crate::agents::get("aide").unwrap();
+            let mut app = with_one_space();
+            app.screen = Rect::new(0, 0, 100, 40);
+            let open = |app: &mut App| {
+                let mut s = crate::settings::Settings::new(&app.cfg);
+                s.choose("Agent hooks");
+                app.overlay = Overlay::Settings(s);
+                let shown = screen(app);
+                let y = shown.lines().position(|l| l.contains("Agent hooks")).expect("the row drawn") as u16;
+                (shown.lines().nth(y as usize).unwrap_or_default().to_string(), app.view.dialog.rows.iter().find(|(r, _)| r.y == y).expect("a row there").0)
+            };
+            let (line, r) = open(&mut app);
+            assert!(line.contains("a resume line changed, confirm"), "{line}");
+            assert_eq!(app.pointer_at(app.screen, r.x + 2, r.y), crate::pointer::POINTER, "the item shows the hand");
 
-                app.client_inside = true;
-                mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
-                assert!(matches!(app.overlay, Overlay::Settings(_)) && screen(&mut app).contains("Not from a window inside a pane"), "not from a window inside a pane");
-                app.client_inside = false;
+            app.client_inside = true;
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
+            assert!(matches!(app.overlay, Overlay::Settings(_)) && screen(&mut app).contains("Not from a window inside a pane"), "not from a window inside a pane");
+            app.client_inside = false;
 
-                let (_, r) = open(&mut app);
-                mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
-                let Overlay::Confirm(c, _) = &app.overlay else { panic!("a click opens the confirmation") };
-                assert!(c.body_lines(80).iter().any(|l| l.contains("Codex") && l.contains("codex --no-daemon resume <id>")), "{:?}", c.body_lines(80));
-                assert_eq!(c.title, "Confirm the resume line", "nothing is installed: the title says what it is");
-                let shown = screen(&mut app);
-                assert!(shown.contains("The resume line of this agent changed since you confirmed it") && shown.contains("[Enter] confirm") && !shown.contains("install hooks"), "{shown}");
-                app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-                assert!(!crate::hook::resume_confirmed(&codex), "a no records nothing");
+            let (_, r) = open(&mut app);
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
+            let Overlay::Confirm(c, _) = &app.overlay else { panic!("a click opens the confirmation") };
+            assert!(c.body_lines(80).iter().any(|l| l.contains("Aide") && l.contains("aide --resume <id>")), "{:?}", c.body_lines(80));
+            assert_eq!(c.title, "Confirm the resume line", "nothing is installed: the title says what it is");
+            let shown = screen(&mut app);
+            assert!(shown.contains("The resume line of this agent changed since you confirmed it") && shown.contains("[Enter] confirm") && !shown.contains("install hooks"), "{shown}");
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!crate::hook::resume_confirmed(&aide), "a no records nothing");
 
-                let (_, r) = open(&mut app);
-                mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
-                click_yes(&mut app);
-                assert!(crate::hook::resume_confirmed(&codex), "a yes records the line as it is now");
-                assert_eq!(std::fs::read(home.join(".codex/hooks.json")).unwrap(), hooks, "and does nothing else");
-                assert!(app.notice.is_none() && app.toast.is_none(), "{:?} {:?}", app.notice, app.toast);
-                assert!(open(&mut app).0.contains("installed") && !open(&mut app).0.contains("confirm"), "the ordinary item again");
-            });
+            let (_, r) = open(&mut app);
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
+            click_yes(&mut app);
+            assert!(crate::hook::resume_confirmed(&aide), "a yes records the line as it is now");
+            assert_eq!(std::fs::read(home.join(".aide/hooks.json")).unwrap(), hooks, "and does nothing else");
+            assert!(app.notice.is_none() && app.toast.is_none(), "{:?} {:?}", app.notice, app.toast);
+            assert!(open(&mut app).0.contains("installed") && !open(&mut app).0.contains("confirm"), "the ordinary item again");
         });
     }
 
     #[test]
     fn a_changed_resume_line_beside_a_new_agent_is_confirmed_and_the_new_agent_hooked_in_one_window() {
         use crossterm::event::{MouseButton, MouseEventKind};
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("mixed-resume", || {
-                let home = crate::paths::home().unwrap();
-                std::fs::create_dir_all(home.join(".codex")).unwrap();
-                crate::hook::install_all().unwrap();
-                std::fs::write(crate::paths::state_root().join("hook-confirmed.json"), r#"{"codex": "codex resume <id>"}"#).unwrap();
-                std::fs::create_dir_all(home.join(".gemini")).unwrap();
-                let _ = std::fs::remove_file(home.join(".codex/hooks.json.bak-nerd"));
-                let codex_hooks = std::fs::read(home.join(".codex/hooks.json")).unwrap();
-                let mut app = with_one_space();
-                app.screen = Rect::new(0, 0, 120, 40);
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.take().as_deref(), Some("Codex's resume line changed; confirm it in Settings to keep resuming its sessions"), "a new agent beside it does not hide the change");
-                let mut s = crate::settings::Settings::new(&app.cfg);
-                s.choose("Agent hooks");
-                assert_eq!(s.hook_row_value(), "a resume line changed, confirm");
-                app.overlay = Overlay::Settings(s);
-                let y = screen(&mut app).lines().position(|l| l.contains("Agent hooks")).expect("the row drawn") as u16;
-                let r = app.view.dialog.rows.iter().find(|(r, _)| r.y == y).expect("a row there").0;
-                mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
-                let Overlay::Confirm(c, Pending::InstallHook(_)) = &app.overlay else { panic!("a click opens the window that installs and confirms") };
-                assert_eq!(c.title, "Install the hook", "it installs, so it says so");
-                let body = c.body_lines(110);
-                assert!(body.iter().any(|l| l.contains("Codex") && l.contains("codex --no-daemon resume <id>")) && body.iter().any(|l| l.contains("Gemini CLI") && l.contains("gemini --resume <id>")), "{body:?}");
-                assert_eq!(body.iter().filter(|l| l.contains("<id>")).count(), 2, "exactly the two agents: {body:?}");
-                assert_eq!(c.body, "nerd adds its hook to Gemini CLI, so it sees when it works and when it waits for you, and confirms the changed resume line of Codex; nerd types a resume line into a restored pane only once you confirm it.");
-                let shown = screen(&mut app);
-                assert!(shown.contains("[Enter] install hooks and confirm"), "{shown}");
-                std::fs::create_dir_all(home.join(".qwen")).unwrap();
-                click_yes(&mut app);
-                let codex = crate::agents::get("codex").unwrap();
-                let gemini = crate::agents::get("gemini").unwrap();
-                assert!(std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap().contains("nerd-agent-state.sh' idle gemini"), "the new agent is hooked");
-                assert!(crate::hook::resume_confirmed(&codex) && crate::hook::resume_confirmed(&gemini), "both lines it showed are recorded");
-                assert_eq!(app.toast.as_deref(), Some("hook installed: Gemini CLI"));
-                let qwen = crate::agents::get("qwen").unwrap();
-                assert!(!home.join(".qwen/settings.json").exists() && !crate::hook::resume_confirmed(&qwen), "an agent that appeared after the window opened is neither hooked nor recorded");
-                assert_eq!(crate::hook::first_installs().rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["Qwen Code"], "it is asked about next time");
-                assert_eq!(std::fs::read(home.join(".codex/hooks.json")).unwrap(), codex_hooks, "Codex's settings file is left as it was");
-                assert!(!home.join(".codex/hooks.json.bak-nerd").exists(), "and gains no backup");
-                assert_eq!(crate::settings::Settings::new(&app.cfg).hook_row_value(), "installed");
-            });
+        crate::agents::with_aide("mixed-resume", |home| {
+            crate::agents::aide_line_changed();
+            std::fs::create_dir_all(home.join(".gemini")).unwrap();
+            let _ = std::fs::remove_file(home.join(".aide/hooks.json.bak-nerd"));
+            let aide_hooks = std::fs::read(home.join(".aide/hooks.json")).unwrap();
+            let mut app = with_one_space();
+            app.screen = Rect::new(0, 0, 120, 40);
+            app.tell_changed_resume();
+            let _ = screen(&mut app);
+            assert_eq!(app.standing(), Some("Aide's resume line changed; confirm it in Settings to keep resuming its sessions"), "a new agent beside it does not hide the change");
+            app.unstand(Some(More::Resume));
+            let mut s = crate::settings::Settings::new(&app.cfg);
+            s.choose("Agent hooks");
+            assert_eq!(s.hook_row_value(), "a resume line changed, confirm");
+            app.overlay = Overlay::Settings(s);
+            let y = screen(&mut app).lines().position(|l| l.contains("Agent hooks")).expect("the row drawn") as u16;
+            let r = app.view.dialog.rows.iter().find(|(r, _)| r.y == y).expect("a row there").0;
+            mouse_at(&mut app, MouseEventKind::Down(MouseButton::Left), (r.x + 2, r.y));
+            let Overlay::Confirm(c, Pending::InstallHook(_)) = &app.overlay else { panic!("a click opens the window that installs and confirms") };
+            assert_eq!(c.title, "Install the hook", "it installs, so it says so");
+            let body = c.body_lines(110);
+            assert!(body.iter().any(|l| l.contains("Aide") && l.contains("aide --resume <id>")) && body.iter().any(|l| l.contains("Gemini CLI") && l.contains("gemini --resume <id>")), "{body:?}");
+            assert_eq!(body.iter().filter(|l| l.contains("<id>")).count(), 2, "exactly the two agents: {body:?}");
+            assert_eq!(c.body, "nerd adds its hook to Gemini CLI, so it sees when it works and when it waits for you, and confirms the changed resume line of Aide; nerd types a resume line into a restored pane only once you confirm it.");
+            let shown = screen(&mut app);
+            assert!(shown.contains("[Enter] install hooks and confirm"), "{shown}");
+            std::fs::create_dir_all(home.join(".qwen")).unwrap();
+            click_yes(&mut app);
+            let aide = crate::agents::get("aide").unwrap();
+            let gemini = crate::agents::get("gemini").unwrap();
+            assert!(std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap().contains("nerd-agent-state.sh' idle gemini"), "the new agent is hooked");
+            assert!(crate::hook::resume_confirmed(&aide) && crate::hook::resume_confirmed(&gemini), "both lines it showed are recorded");
+            assert_eq!(app.toast.as_deref(), Some("hook installed: Gemini CLI"));
+            let qwen = crate::agents::get("qwen").unwrap();
+            assert!(!home.join(".qwen/settings.json").exists() && !crate::hook::resume_confirmed(&qwen), "an agent that appeared after the window opened is neither hooked nor recorded");
+            assert_eq!(crate::hook::first_installs().rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["Qwen Code"], "it is asked about next time");
+            assert_eq!(std::fs::read(home.join(".aide/hooks.json")).unwrap(), aide_hooks, "Aide's settings file is left as it was");
+            assert!(!home.join(".aide/hooks.json.bak-nerd").exists(), "and gains no backup");
+            assert_eq!(crate::settings::Settings::new(&app.cfg).hook_row_value(), "installed");
         });
     }
 
-    /// Codex hooked with this build, its resume line confirmed as an older build wrote it.
-    fn codex_line_changed() -> std::path::PathBuf {
-        let home = crate::paths::home().unwrap();
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
-        crate::hook::install_all().unwrap();
-        std::fs::write(crate::paths::state_root().join("hook-confirmed.json"), r#"{"codex": "codex resume <id>"}"#).unwrap();
-        home
+    const TOLD: &str = "Aide's resume line changed; confirm it in Settings to keep resuming its sessions";
+
+    /// A click on the card's ×, some time after any other.
+    fn close_card(app: &mut App) {
+        app.card_closed = None;
+        click_close(app);
     }
 
-    const TOLD: &str = "Codex's resume line changed; confirm it in Settings to keep resuming its sessions";
+    fn click_close(app: &mut App) {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let _ = screen(app);
+        let x = app.view.hits.notice_close.expect("a ×");
+        app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x.x + 1, row: x.y, modifiers: KeyModifiers::NONE }, app.screen);
+    }
 
     #[test]
-    fn the_resume_notice_waits_for_an_error_is_told_neutral_and_once() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("tell-resume", || {
-                let home = crate::paths::home().unwrap();
-                std::fs::create_dir_all(home.join(".codex")).unwrap();
-                crate::hook::install_all().unwrap();
-                let mut app = with_one_space();
-                app.tell_changed_resume();
+    fn the_resume_notice_waits_for_an_error_opens_its_window_and_is_told_once() {
+        crate::agents::with_aide("tell-resume", |_| {
+            let mut app = with_one_space();
+            app.tell_changed_resume();
+            let _ = screen(&mut app);
+            assert_eq!((app.notice.as_deref(), app.standing()), (None, None), "nothing changed: nothing said");
+            crate::agents::aide_line_changed();
+            app.notice = Some("1 pane not restored: x".into());
+            app.tell_changed_resume();
+            let _ = screen(&mut app);
+            assert_eq!(app.notice.as_deref(), Some("1 pane not restored: x"), "an error already there is not replaced");
+            assert_eq!(app.standing(), None, "nor hidden");
+            app.notice = None;
+            let _ = screen(&mut app);
+            assert_eq!((app.notice.as_deref(), app.standing(), app.card_more()), (None, Some(TOLD), Some(More::Resume)), "then it is told, as a neutral message");
+            let Overlay::Confirm(c, Pending::ConfirmResume(_)) = app.notice_window() else { panic!("its card opens the window that confirms the line") };
+            assert_eq!(c.title, "Confirm the resume line");
+            for _ in 0..2 {
                 let _ = screen(&mut app);
-                assert_eq!((app.notice.as_deref(), app.toast.as_deref()), (None, None), "nothing changed: nothing said");
-                codex_line_changed();
-                app.notice = Some("1 pane not restored: x".into());
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.notice.as_deref(), Some("1 pane not restored: x"), "an error already there is not replaced");
-                assert_eq!(app.toast, None, "nor hidden");
-                app.notice = None;
-                let _ = screen(&mut app);
-                assert_eq!((app.notice.as_deref(), app.toast.as_deref()), (None, Some(TOLD)), "then it is told, as a neutral message");
-                let Overlay::Confirm(c, _) = app.notice_window() else { panic!("its card opens a window") };
-                assert_eq!(c.title, "Message", "not under What went wrong");
-                for _ in 0..2 {
-                    app.toast = None;
-                    let _ = screen(&mut app);
-                    assert_eq!(app.toast, None, "a second window of the same server start is not told again");
-                }
-            });
+                assert_eq!(app.standing(), None, "opened: a second window of the same server start is not told again");
+            }
         });
     }
 
     #[test]
-    fn a_copy_in_the_frame_that_tells_the_resume_line_does_not_lose_it() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("copy-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD));
-                // what the server does with a frame's copy: its toast replaces the one the frame drew
-                app.toast_after_frame("copied".into());
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some("copied"), "the copy is said");
-                app.toast = None;
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD), "then the resume line, again");
-                app.toast = None;
-                let _ = screen(&mut app);
-                let _ = screen(&mut app);
-                assert_eq!(app.toast, None, "once it was drawn and left, it is not said again");
-            });
+    fn a_message_with_more_to_read_stays_through_keys_time_and_other_messages_until_it_is_closed() {
+        crate::agents::with_aide("card-stays", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            app.screen = Rect::new(0, 0, 160, 40);
+            app.tell_changed_resume();
+            app.card_with_more("Updated to 9.9.9".into(), More::Updated);
+            assert!(screen(&mut app).contains("Updated to 9.9.9 … more"));
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+            app.paste("text");
+            app.tick_cfg();
+            app.toast = Some("copied".into());
+            let s = screen(&mut app);
+            assert!(s.contains("copied") && !s.contains("9.9.9"), "a message said meanwhile goes over it: {s}");
+            app.tick_cfg();
+            app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - Duration::from_secs(60)));
+            app.tick_cfg();
+            assert!(screen(&mut app).contains("Updated to 9.9.9 … more"), "neither a key nor time takes it away");
+            click_close(&mut app);
+            assert_eq!(app.standing(), Some("Updated to 9.9.9"), "nor a click meant for the message that has just gone");
+            close_card(&mut app);
+            let _ = screen(&mut app);
+            assert_eq!(app.standing(), Some(TOLD), "closed with ×: the next one follows");
+            app.card_with_more("Update available".into(), More::Update);
+            app.unstand(Some(More::Update));
+            let _ = screen(&mut app);
+            assert_eq!(app.standing(), Some(TOLD), "one put aside unread by another card comes back after it");
+            close_card(&mut app);
+            let _ = screen(&mut app);
+            assert_eq!((app.standing(), app.card_more()), (None, None), "closed: not said again");
         });
     }
 
     #[test]
-    fn a_resume_notice_whose_frame_did_not_go_out_is_said_again() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("lost-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD));
-                // what the server does when that frame fails and the window is dropped
-                app.resume_unseen();
-                assert_eq!(app.toast, None);
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD), "the next window is told");
-            });
+    fn a_card_that_stays_leaves_what_is_typed_and_its_output_in_sight() {
+        let mut app = with_one_space();
+        app.focus = Focus::Panes;
+        let mut pane = agent_pane(&app, 1, Default::default());
+        pane.term = crate::term::Term::new(80, 30, 100);
+        pane.term.feed(b"$ ");
+        app.spaces[0].tabs[0].panes.insert(1, pane);
+        app.card_with_more("Updated to 9.9.9".into(), More::Updated);
+        let at = |app: &mut App| {
+            let s = screen(app);
+            assert!(s.contains("Updated to 9.9.9 … more"), "{s}");
+            app.view.hits.notice.expect("a card")
+        };
+        let low = at(&mut app);
+        let text = app.view.hits.panes[0].inner;
+        let half = text.height as usize / 2;
+        assert!(low.y > text.y + text.height / 2 && low.bottom() <= text.bottom(), "typing starts at the top: {low:?} over {text:?}");
+        app.pane_mut(1).unwrap().term.feed("\r\n".repeat(half - 1).as_bytes());
+        assert_eq!(at(&mut app), low, "output just above the cursor stays in sight too");
+        app.pane_mut(1).unwrap().term.feed(b"\r\n");
+        let high = at(&mut app);
+        assert!(high.y <= text.y + 1, "typing in the lower half: {high:?}");
+        app.pane_mut(1).unwrap().term.feed(b"\x1b[H");
+        app.search = Some((1, crate::search::Search::new()));
+        assert_eq!(at(&mut app), high, "a search is typed on the pane's last row, whatever its cursor");
+        app.search = None;
+        app.toast = Some("copied".into());
+        let _ = screen(&mut app);
+        assert_eq!(app.view.hits.notice.expect("a card").y, high.y, "one that leaves by itself, or at a key, keeps its place");
+        app.toast = None;
+        app.focus = Focus::Sidebar;
+        assert_eq!(at(&mut app), high, "nothing is typed into a pane");
+    }
+
+    #[test]
+    fn a_card_over_another_leaves_the_other_to_be_read() {
+        use crate::release::Said;
+        with_release_home("cards-stack", || {
+            let mut app = with_one_space();
+            app.release_brew = true;
+            app.release_job = Some((3, ReleaseAsk::Install));
+            app.stand("upgrading with Homebrew…".into(), None);
+            app.card_with_more("Updated to 9.9.9".into(), More::Updated);
+            app.release_found = Some(found("v10.0.0"));
+            app.card_with_more("nerd 10.0.0 is out".into(), More::Release);
+            assert_eq!(app.standing(), Some("nerd 10.0.0 is out"));
+            app.card_with_more("nerd 10.0.1 is out".into(), More::Release);
+            close_card(&mut app);
+            assert_eq!(app.standing(), Some("Updated to 9.9.9"), "one card per matter");
+            click_close(&mut app);
+            assert_eq!(app.standing(), Some("Updated to 9.9.9"), "a double click on × closes one card, not the next one unread");
+            close_card(&mut app);
+            assert_eq!(app.standing(), Some("upgrading with Homebrew…"), "the run goes on and says so");
+            app.card_with_more("Updated to 9.9.9".into(), More::Updated);
+            release_ends(&mut app, Said::Failed("Homebrew: no".into()));
+            app.notice = None;
+            assert_eq!(app.standing(), Some("Updated to 9.9.9"), "the run's end takes only its own card");
         });
     }
 
     #[test]
-    fn the_resume_notice_dismissed_by_a_key_or_by_time_is_not_said_again() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("gone-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD));
-                app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-                assert_eq!(app.toast, None, "a key clears it");
-                for _ in 0..2 {
-                    let _ = screen(&mut app);
-                    assert_eq!(app.toast, None, "and it does not come back");
-                }
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD));
-                app.toast_since = Some((TOLD.into(), std::time::Instant::now() - std::time::Duration::from_secs(5)));
-                app.tick_cfg();
-                assert_eq!(app.toast, None, "its time ran out with no frame in between");
-                for _ in 0..2 {
-                    let _ = screen(&mut app);
-                    assert_eq!(app.toast, None, "and it does not come back");
-                }
-            });
-        });
+    fn a_long_message_that_leaves_by_itself_stays_long_enough_to_read() {
+        use crate::app::lifecycle::toast_time;
+        assert_eq!(toast_time("copied"), Duration::from_secs(4));
+        assert_eq!(toast_time(&"x".repeat(90)), Duration::from_secs(9));
     }
 
     #[test]
     fn a_resume_line_confirmed_before_its_notice_showed_is_not_announced() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("confirmed-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.notice = Some("1 pane not restored: x".into());
-                app.tell_changed_resume();
-                let _ = screen(&mut app);
-                let Overlay::Confirm(_, what) = app.install_hook_overlay() else { panic!("the confirmation") };
-                app.perform(what);
-                app.notice = None;
-                let _ = screen(&mut app);
-                assert_eq!(app.toast, None, "the line is confirmed: nothing to announce");
-            });
+        crate::agents::with_aide("confirmed-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            app.notice = Some("1 pane not restored: x".into());
+            app.tell_changed_resume();
+            let _ = screen(&mut app);
+            let Overlay::Confirm(_, what) = app.install_hook_overlay() else { panic!("the confirmation") };
+            app.perform(what);
+            app.notice = None;
+            let _ = screen(&mut app);
+            assert_eq!(app.standing(), None, "the line is confirmed: nothing to announce");
+            crate::agents::aide_line_changed();
+            app.tell_changed_resume();
+            let _ = screen(&mut app);
+            assert_eq!(app.standing(), Some(TOLD));
+            let Overlay::Confirm(_, what) = app.install_hook_overlay() else { panic!("the confirmation") };
+            app.perform(what);
+            assert_eq!(app.standing(), None, "confirmed in Settings while its card stands: the card goes");
         });
     }
 
     #[test]
     fn a_confirmation_that_could_not_be_recorded_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("readonly-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                let Overlay::Confirm(_, what) = app.install_hook_overlay() else { panic!("the confirmation") };
-                let state = crate::paths::state_root();
-                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
-                app.perform(what);
-                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
-                let file = state.join("hook-confirmed.json").display().to_string();
-                assert!(app.notice.as_deref().is_some_and(|n| n.contains(&file)), "{:?}", app.notice);
-                assert!(!crate::hook::resume_confirmed(&crate::agents::get("codex").unwrap()), "nothing recorded");
-            });
-        });
-    }
-
-    #[test]
-    fn after_an_update_the_updated_card_shows_first_and_the_resume_notice_follows() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("tell-updated", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.tell_changed_resume();
-                app.toast_with_more("Updated to 9.9.9".into(), More::Updated);
-                let _ = screen(&mut app);
-                assert_eq!((app.card_more(), app.toast.as_deref(), app.notice.as_deref()), (Some(More::Updated), Some("Updated to 9.9.9"), None), "the card shows and still opens what is new");
-                app.toast = None;
-                let _ = screen(&mut app);
-                assert_eq!(app.toast.as_deref(), Some(TOLD), "the resume notice follows it");
-            });
+        crate::agents::with_aide("readonly-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            let Overlay::Confirm(_, what) = app.install_hook_overlay() else { panic!("the confirmation") };
+            let state = crate::paths::state_root();
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+            app.perform(what);
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let file = state.join("hook-confirmed.json").display().to_string();
+            assert!(app.notice.as_deref().is_some_and(|n| n.contains(&file)), "{:?}", app.notice);
+            assert!(!crate::hook::resume_confirmed(&crate::agents::get("aide").unwrap()), "nothing recorded");
         });
     }
 
     #[test]
     fn a_confirmation_from_a_window_inside_a_pane_records_nothing() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("inside-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                app.overlay = app.install_hook_overlay();
-                let Overlay::Confirm(_, what) = std::mem::replace(&mut app.overlay, Overlay::None) else { panic!("the window") };
-                app.client_inside = true;
-                app.perform(what);
-                assert_eq!(app.notice.as_deref(), Some(INSIDE_REFUSED));
-                assert!(!crate::hook::resume_confirmed(&crate::agents::get("codex").unwrap()), "nothing recorded");
-            });
+        crate::agents::with_aide("inside-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            app.overlay = app.install_hook_overlay();
+            let Overlay::Confirm(_, what) = std::mem::replace(&mut app.overlay, Overlay::None) else { panic!("the window") };
+            app.client_inside = true;
+            app.perform(what);
+            assert_eq!(app.notice.as_deref(), Some(INSIDE_REFUSED));
+            assert!(!crate::hook::resume_confirmed(&crate::agents::get("aide").unwrap()), "nothing recorded");
         });
     }
 
     #[test]
     fn a_line_confirmed_elsewhere_while_settings_was_open_makes_the_item_the_ordinary_one() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("stale-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                let mut s = crate::settings::Settings::new(&app.cfg);
-                s.choose("Agent hooks");
-                assert_eq!(s.hook_row_value(), "a resume line changed, confirm");
-                crate::hook::install_all().unwrap();
-                app.overlay = Overlay::Settings(s);
-                app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                assert!(matches!(app.overlay, Overlay::Confirm(_, Pending::RemoveHook)), "what the ordinary item does, not an empty install");
-            });
+        crate::agents::with_aide("stale-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            let mut s = crate::settings::Settings::new(&app.cfg);
+            s.choose("Agent hooks");
+            assert_eq!(s.hook_row_value(), "a resume line changed, confirm");
+            crate::hook::install_all().unwrap();
+            app.overlay = Overlay::Settings(s);
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(app.overlay, Overlay::Confirm(_, Pending::RemoveHook)), "what the ordinary item does, not an empty install");
         });
     }
 
     #[test]
     fn a_resume_line_that_changed_after_the_window_opened_is_refused_and_not_recorded() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("moved-resume", || {
-                codex_line_changed();
-                let mut app = with_one_space();
-                let Overlay::Confirm(c, Pending::ConfirmResume(mut ask)) = app.install_hook_overlay() else { panic!("the confirmation") };
-                assert_eq!(c.title, "Confirm the resume line");
-                let Overlay::Confirm(routed, _) = app.confirm_overlay(Pending::ConfirmResume(ask.clone())) else { panic!("a dialog") };
-                assert_eq!(routed.title, "Confirm the resume line", "the routed title says the same");
-                ask.rows[0][2] = "codex resume <id>".into();
-                app.perform(Pending::ConfirmResume(ask));
-                assert_eq!(app.notice.as_deref(), Some("Codex: changed while the window was open; nothing was done for it"));
-                assert!(!crate::hook::resume_confirmed(&crate::agents::get("codex").unwrap()), "nothing recorded");
-            });
+        crate::agents::with_aide("moved-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = with_one_space();
+            let Overlay::Confirm(c, Pending::ConfirmResume(mut ask)) = app.install_hook_overlay() else { panic!("the confirmation") };
+            assert_eq!(c.title, "Confirm the resume line");
+            let Overlay::Confirm(routed, _) = app.confirm_overlay(Pending::ConfirmResume(ask.clone())) else { panic!("a dialog") };
+            assert_eq!(routed.title, "Confirm the resume line", "the routed title says the same");
+            ask.rows[0][2] = "aide resume <id>".into();
+            app.perform(Pending::ConfirmResume(ask));
+            assert_eq!(app.notice.as_deref(), Some("Aide: changed while the window was open; nothing was done for it"));
+            assert!(!crate::hook::resume_confirmed(&crate::agents::get("aide").unwrap()), "nothing recorded");
         });
     }
 
@@ -1377,33 +1378,40 @@ mod tests {
     }
 
     #[test]
-    fn a_resume_line_changed_since_it_was_confirmed_is_not_typed() {
-        crate::session::tests::with_temp_state_dir("unconfirmed", || {
+    fn only_a_plugins_resume_line_changed_since_it_was_confirmed_is_not_typed() {
+        crate::agents::with_aide("unconfirmed", |home| {
             // an id of its own: one in any process's command line would read as held
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
             let id = &format!("{:08x}-1d2f-4e6a-9b8c-{:012x}", std::process::id(), nanos & 0xffff_ffff_ffff);
             let seen = crate::paths::state_root().join("hook-confirmed.json");
-            let ps = |argv: &[&str]| crate::session::PaneSnapshot {
+            let ps = |agent: &str, argv: &[&str]| crate::session::PaneSnapshot {
                 id: 4,
                 cwd: "/".into(),
                 argv: argv.iter().map(|a| a.to_string()).collect(),
                 agent_session: Some(id.into()),
-                agent: "codex".into(),
+                agent: agent.into(),
                 label: None,
                 title: None,
                 cols: 80,
                 rows: 24,
                 isolation: Default::default(),
             };
-            std::fs::write(&seen, r#"{"codex": "codex resume --yolo <id>"}"#).unwrap();
-            assert_eq!(super::restore_launch(&ps(&["/bin/zsh"])), Some(vec!["codex".to_string(), "--no-daemon".into()]), "started fresh the way its manifest starts it");
-            assert_eq!(super::restore_launch(&ps(&["codex", "resume", "old", "-m", "o3"])), Some(vec!["codex".into(), "-m".into(), "o3".into()]), "or its own command, stripped");
+            let words = |w: &[&str]| Some(w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+            crate::agents::aide_line_changed();
+            assert_eq!(super::restore_launch(&ps("aide", &["/bin/zsh"])), words(&["aide"]), "started fresh");
             let log = std::fs::read_to_string(crate::session::state_dir().join("daemon.log")).unwrap();
-            assert!(log.lines().any(|l| l.contains(" WARN ") && l.ends_with(&format!("pane 4: codex session {id} not resumed: its resume line changed since it was confirmed; typed: codex with 1 argument"))), "{log}");
+            assert!(log.lines().any(|l| l.contains(" WARN ") && l.ends_with(&format!("pane 4: aide session {id} not resumed: its resume line changed since it was confirmed; typed: aide"))), "{log}");
+            crate::hook::install_all().unwrap();
+            assert_eq!(super::restore_launch(&ps("aide", &["/bin/zsh"])), words(&["aide", "--resume", id]), "confirmed as it is: resumed");
+
+            assert_eq!(super::restore_launch(&ps("codex", &["/bin/zsh"])), words(&["codex", "--no-daemon"]), "never hooked: started fresh the way its manifest starts it");
+            assert_eq!(super::restore_launch(&ps("codex", &["codex", "resume", "old", "-m", "o3"])), words(&["codex", "-m", "o3"]), "or its own command, stripped");
+            std::fs::create_dir_all(home.join(".codex")).unwrap();
+            crate::hook::install_all().unwrap();
+            std::fs::write(&seen, r#"{"codex": "codex resume <id>"}"#).unwrap();
+            assert_eq!(super::restore_launch(&ps("codex", &["/bin/zsh"])), words(&["codex", "--no-daemon", "resume", id]), "a line an older nerd recorded: resumed with this one's, unasked");
             assert_eq!(super::program_only(&["codex".into(), "--api-key=sk-secret".into()]), "codex with 1 argument", "a key in the arguments stays out of the log");
             assert_eq!(super::program_only(&["codex".into(), "-m".into(), "o3".into()]), "codex with 2 arguments");
-            std::fs::write(&seen, r#"{"codex": "codex --no-daemon resume <id>"}"#).unwrap();
-            assert_eq!(super::restore_launch(&ps(&["/bin/zsh"])), Some(vec!["codex".into(), "--no-daemon".into(), "resume".into(), id.to_string()]), "confirmed as it is: resumed");
         });
     }
 
@@ -1896,6 +1904,7 @@ mod tests {
             activity,
             activity_key: [None, None],
             mouse_left_on: false,
+            stopping: None,
             isolation: Default::default(),
             unanswered: None,
             behind: false,
@@ -1984,10 +1993,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&frame(&mut app).1).contains("a=T,f=100,i=1"), "and is sent again once it closes");
         let rows = std::mem::replace(&mut app.sidebar, false);
         let _ = frame(&mut app);
-        app.standing = Some("upgrading with Homebrew…");
+        app.stand("upgrading with Homebrew…".into(), None);
         let (shown, out) = frame(&mut app);
         assert!(shown.contains("upgrading with Homebrew…") && !String::from_utf8_lossy(&out).contains("a=d,d=i,i=1"), "a run's card stands beside the picture: {shown}");
-        app.standing = None;
+        app.unstand(None);
         app.sidebar = rows;
         let _ = frame(&mut app);
         // Another space, with no tree of its own: the picture goes, and comes back with its space.
@@ -2062,9 +2071,9 @@ mod tests {
             let drawn: String = buf.content().iter().map(|c| c.symbol()).collect();
             assert!(!body.contains("~/.local/bin") && drawn.contains(" upgrade with Homebrew "), "click_yes drops [Enter] from the shown label");
             app.perform(Pending::ReleaseInstall("v9.2.0".into()));
-            assert_eq!(app.standing, Some("upgrading with Homebrew…"));
+            assert_eq!(app.standing(), Some("upgrading with Homebrew…"));
             release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
-            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
+            assert_eq!((app.standing(), app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
 
             app.overlay = app.check_release();
             release_ends(&mut app, Said::Failed("could not reach GitHub: (6) no host".into()));
@@ -2095,6 +2104,7 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         const LINE: &str = "upgrading with Homebrew…";
         let close = |app: &mut App| {
+            app.card_closed = None;
             let _ = screen(app);
             let x = app.view.hits.notice_close.expect("a ×");
             app.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x.x + 1, row: x.y, modifiers: KeyModifiers::NONE }, app.screen);
@@ -2124,7 +2134,7 @@ mod tests {
             app.toast = Some("copied".into());
             assert!(!screen(&mut app).contains(LINE), "a message said meanwhile goes over it");
             app.tick_cfg();
-            app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - super::lifecycle::TOAST));
+            app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - super::lifecycle::toast_time("copied")));
             app.tick_cfg();
             assert!(screen(&mut app).contains(LINE), "neither a key nor time takes it away");
 
@@ -2136,7 +2146,8 @@ mod tests {
             assert!(!screen(&mut app).contains(LINE) && app.release_job.is_some(), "put away, the upgrade goes on");
 
             release_ends(&mut app, Said::Failed("Homebrew: no".into()));
-            assert_eq!((app.standing, app.notice.take().as_deref()), (None, Some("Homebrew: no")));
+            assert_eq!((app.standing(), app.notice.as_deref()), (None, Some("Homebrew: no")));
+            app.notice = None;
             app.perform(Pending::ReleaseInstall("v9.2.0".into()));
             release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
             assert_eq!(app.toast.take().as_deref(), Some("nerd 9.2.0 installed with Homebrew"));
@@ -2148,7 +2159,7 @@ mod tests {
             app.perform(Pending::ReleaseInstall("v9.3.0".into()));
             assert_eq!(app.notice.take().as_deref(), Some("nerd is downloading the release; the answer comes here"));
             release_ends(&mut app, Said::Installed("nerd 9.3.0".into()));
-            assert!(app.standing.is_none());
+            assert!(app.standing().is_none());
 
             app.overlay = app.check_release();
             app.overlay = app.check_release();
@@ -2168,24 +2179,24 @@ mod tests {
             let adopted = || {
                 let mut app = with_one_space();
                 app.adopt(&h);
-                assert_eq!((app.standing, app.release_job), (Some("upgrading with Homebrew…"), Some((handed.0, ReleaseAsk::Install))));
+                assert_eq!((app.standing(), app.release_job), (Some("upgrading with Homebrew…"), Some((handed.0, ReleaseAsk::Install))));
                 app
             };
             let mut app = adopted();
             release_ends(&mut app, Said::Installed("nerd 9.2.0".into()));
-            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
+            assert_eq!((app.standing(), app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
 
             // Its end went to the build before.
             let mut app = adopted();
             app.settle_release(false);
-            assert!(app.standing.is_some(), "still running");
+            assert!(app.standing().is_some(), "still running");
             crate::release::leave(&Said::Installed("nerd 9.2.0".into())).unwrap();
             app.tick_release();
-            assert_eq!((app.standing, app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
+            assert_eq!((app.standing(), app.toast.as_deref()), (None, Some("nerd 9.2.0 installed with Homebrew")));
 
             let mut app = adopted();
             app.settle_release(true);
-            assert!(app.standing.is_none() && app.release_job.is_none() && app.notice.as_deref().is_some_and(|n| n.contains("helper ended")));
+            assert!(app.standing().is_none() && app.release_job.is_none() && app.notice.as_deref().is_some_and(|n| n.contains("helper ended")));
 
             app.release_unheard = true;
             crate::release::leave(&Said::Failed("an older run".into())).unwrap();
@@ -2227,12 +2238,12 @@ mod tests {
             app.toast = None;
             app.release_job = Some((7, ReleaseAsk::Daily));
             release_ends(&mut app, Said::Found(found("v9.0.0")));
-            assert!(app.toast.is_none(), "a skipped release is not said again");
+            assert!(app.toast.is_none() && app.standing().is_none(), "a skipped release is not said again");
             app.release_job = Some((8, ReleaseAsk::Daily));
             release_ends(&mut app, Said::Found(found("v9.1.0")));
-            assert_eq!(app.toast.as_deref(), Some("nerd 9.1.0 is out"));
+            assert_eq!(app.standing(), Some("nerd 9.1.0 is out"));
             let marked = |app: &App| matches!(app.global_menu((0, 0)), Overlay::Menu(m, _) if m.items.iter().any(|i| i.mark && i.label == "Check for a new release…"));
-            assert!(marked(&app), "the card leaves; the menu keeps the news");
+            assert!(marked(&app), "the menu is marked too");
             app.overlay = app.notice_window();
             assert!(matches!(&app.overlay, Overlay::Confirm(_, Pending::ReleaseInstall(t)) if t == "v9.1.0"), "the card opens the window");
             app.perform_other(Pending::ReleaseInstall("v9.1.0".into()));
@@ -2327,7 +2338,7 @@ mod tests {
             app.update_available = true;
             app.update_info = "nerd 0.6.0 (d987588, 2026-09-30 23:55)".into();
             app.update_changes = vec![vec!["Added".into(), "a clock setting".into()], vec!["Fixed".into(), "tabs keep their place".into()]];
-            app.toast_with_more("Update available".into(), More::Update);
+            app.card_with_more("Update available".into(), More::Update);
             let s = screen(&mut app);
             assert!(s.contains("Update available … more") && !s.contains("0.6.0"), "short, no version: {s}");
             let card = app.view.hits.notice.expect("a card");
@@ -2354,7 +2365,7 @@ mod tests {
 
             // After the update: the version, and what it brought.
             app.updated_changes = Some(vec![vec!["Added".into(), "a clock setting".into()]]);
-            app.toast_with_more(format!("Updated to {}", crate::changes::short_version()), More::Updated);
+            app.card_with_more(format!("Updated to {}", crate::changes::short_version()), More::Updated);
             let s = screen(&mut app);
             assert!(s.contains("Updated to nerd ") && s.contains("… more"), "{s}");
             let card = app.view.hits.notice.expect("a card");
@@ -2438,7 +2449,7 @@ mod tests {
         app.toast = Some("copied".into());
         app.tick_cfg();
         assert!(app.toast.is_some());
-        app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - super::lifecycle::TOAST));
+        app.toast_since = app.toast_since.take().map(|(t, at)| (t, at - super::lifecycle::toast_time("copied")));
         app.tick_cfg();
         assert!(app.toast.is_none());
     }

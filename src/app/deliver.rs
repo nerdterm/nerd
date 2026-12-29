@@ -431,7 +431,7 @@ impl App {
 }
 
 /// How the agent draws its prompt, from its manifest.
-fn looks(a: &crate::agents::Agent) -> crate::term::Prompt<'_> {
+pub(super) fn looks(a: &crate::agents::Agent) -> crate::term::Prompt<'_> {
     crate::term::Prompt { idle: &a.idle_text, busy: &a.busy_text, placeholder: &a.placeholder_text, hides_cursor: a.hides_cursor, busy_at: a.busy_at }
 }
 
@@ -1187,6 +1187,188 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// Claude Code 2.1.358's input and footer as it draws them, `said` above, the cursor after `input`.
+    fn claude_shows(app: &mut App, said: &str, input: &str, footer: &str) {
+        let rule = "\u{2500}".repeat(60);
+        let col = 3 + input.chars().count();
+        app.pane_mut(2).unwrap().term.feed(format!("\x1b[2J\x1b[H{said}\r\n{rule}\r\n\u{276f} {input}\r\n{rule}\r\n  {footer}\x1b[3;{col}H").as_bytes());
+    }
+
+    /// One look of the probe at pane 2, the hook's file read as it does.
+    fn look(app: &mut App) -> AgentState {
+        let found = crate::app::lifecycle::Probed { id: 2, fg: None, hook: crate::hook::read_state(2), session: None, key: [None, None], activity: None, free: false, cwd: None, mtimes: Vec::new() };
+        let p = app.pane_mut(2).unwrap();
+        p.apply_probe(found);
+        p.term.tick_state();
+        p.term.shown()
+    }
+
+    const AT_WORK: &str = "\u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt";
+    const AT_REST: &str = "\u{23f5}\u{23f5} auto mode on (shift+tab to cycle)";
+
+    /// Pane 2 with a claude its hook calls `word`, the keys on it.
+    fn with_claude(tag: &str, word: &str, f: impl FnOnce(&mut App, &Path)) {
+        with_app(tag, "claude", AgentState::Working, |app, _, typed| {
+            app.spaces[0].tabs[0].layout.focus(2);
+            app.focus = crate::app::Focus::Panes;
+            app.pane_mut(2).unwrap().term.set_blocked_text(crate::agents::blocked_text(Some("claude")));
+            crate::hook::write_state(2, word).unwrap();
+            f(app, typed);
+        });
+    }
+
+    #[test]
+    fn an_agent_stopped_with_escape_is_idle_though_no_hook_says_so() {
+        let esc = |app: &mut App| app.key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE));
+        with_claude("escape", "working", |app, typed| {
+            claude_shows(app, "\u{b7} Gallivanting\u{2026}", "", AT_WORK);
+            assert_eq!(look(app), AgentState::Working);
+            esc(app);
+            assert_eq!(read_until(typed, |s| s.contains('\x1b')), "\x1b", "the key goes to the agent as before");
+            assert_eq!(look(app), AgentState::Working, "its status line still says it works");
+            // what it was asked comes back into the input
+            claude_shows(app, "Interrupted", "Write 60 numbered lines", AT_REST);
+            assert_eq!(look(app), AgentState::Working, "one look can fall between two redraws");
+            assert_ne!(look(app), AgentState::Working, "back at its prompt");
+            assert_eq!(crate::hook::read_state(2), Some(AgentState::Idle), "written where the hook writes, so its next word replaces it");
+            crate::hook::write_state(2, "working").unwrap();
+            assert_eq!((look(app), look(app), look(app)), (AgentState::Working, AgentState::Working, AgentState::Working), "the next prompt's word stands");
+        });
+        with_claude("escape-asks", "blocked", |app, _| {
+            app.pane_mut(2).unwrap().term.feed("\x1b[2J\x1b[H Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n".as_bytes());
+            assert_eq!(look(app), AgentState::Blocked);
+            esc(app);
+            claude_shows(app, "Interrupted", "", AT_REST);
+            let _ = (look(app), look(app));
+            assert_eq!(crate::hook::read_state(2), Some(AgentState::Idle), "a refused question ends the turn");
+        });
+        with_claude("escape-subagents", "working", |app, _| {
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            esc(app);
+            claude_shows(app, "Interrupted", "", AT_REST);
+            app.pane_mut(2).unwrap().activity = crate::hook::parse_activity("", &format!("a1\tgeneral-purpose\tdig\t{}\n", crate::hook::now()));
+            assert_eq!((look(app), look(app), look(app)), (AgentState::Working, AgentState::Working, AgentState::Working), "its subagent works on");
+            app.pane_mut(2).unwrap().activity = Default::default();
+            assert_ne!(look(app), AgentState::Working, "and with the last one gone nothing does");
+        });
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) {
+        app.key(crossterm::event::KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn a_stop_is_seen_whatever_the_hook_said_last_and_however_the_key_is_typed() {
+        use crossterm::event::{KeyCode::{Char, Esc}, KeyModifiers as M};
+        const ASKS: &[u8] = "\x1b[2J\x1b[H Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n\x1b[?25l".as_bytes();
+        let stopped = |app: &mut App, why: &str| {
+            app.pane_mut(2).unwrap().term.feed(b"\x1b[?25h");
+            claude_shows(app, "Interrupted", "", AT_REST);
+            let _ = (look(app), look(app), look(app));
+            assert_eq!(crate::hook::read_state(2), Some(AgentState::Idle), "{why}");
+        };
+        for (n, (code, mods)) in [(Char('c'), M::CONTROL), (Char('\u{441}'), M::CONTROL), (Char('['), M::CONTROL)].into_iter().enumerate() {
+            with_claude(&format!("stop-key-{n}"), "working", |app, _| {
+                claude_shows(app, "", "", AT_WORK);
+                let _ = look(app);
+                press(app, code, mods);
+                stopped(app, &format!("{code:?} with Control"));
+            });
+        }
+        with_claude("asks-unreported", "working", |app, _| {
+            app.pane_mut(2).unwrap().term.feed(ASKS);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            stopped(app, "Claude Code reports a question seconds after it drew it");
+        });
+        with_claude("asks-answered", "blocked", |app, _| {
+            app.pane_mut(2).unwrap().term.feed(ASKS);
+            let _ = look(app);
+            app.pane_mut(2).unwrap().term.feed(b"\x1b[?25h");
+            claude_shows(app, "Running\u{2026}", "", AT_WORK);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            stopped(app, "allowed, and stopped while the tool ran: the word is still the question's");
+        });
+        with_claude("just-sent", "idle", |app, _| {
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            // a look that read the file before the hook wrote the turn's start
+            let _ = look(app);
+            crate::hook::write_state(2, "working").unwrap();
+            stopped(app, "stopped before nerd saw the turn begin");
+        });
+        with_claude("paragraphs", "working", |app, _| {
+            let rule = "\u{2500}".repeat(60);
+            let shows = |app: &mut App, foot: &str| app.pane_mut(2).unwrap().term.feed(format!("\x1b[2J\x1b[H{rule}\r\n\u{276f} first\r\n\r\n  second\r\n{rule}\r\n  {foot}\x1b[4;9H").as_bytes());
+            shows(app, AT_WORK);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            shows(app, AT_REST);
+            let _ = (look(app), look(app));
+            assert_eq!(crate::hook::read_state(2), Some(AgentState::Idle), "a draft of two paragraphs in the input");
+        });
+        with_claude("typed-after", "working", |app, _| {
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            claude_shows(app, "Interrupted", "", AT_REST);
+            press(app, Char('n'), M::NONE);
+            stopped(app, "a draft begun once it stopped changes nothing");
+        });
+        with_claude("rewind", "working", |app, _| {
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            press(app, Esc, M::NONE);
+            app.pane_mut(2).unwrap().term.feed(b"\x1b[2J\x1b[H Rewind\r\n  (current)\r\n\x1b[?25l");
+            press(app, crossterm::event::KeyCode::Down, M::NONE);
+            press(app, crossterm::event::KeyCode::Enter, M::NONE);
+            stopped(app, "a menu of its own opened after it stopped");
+        });
+    }
+
+    #[test]
+    fn an_agent_nobody_stopped_keeps_the_word_of_its_hook() {
+        let key = |app: &mut App, code| app.key(crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE));
+        use crossterm::event::KeyCode::{Enter, Esc};
+        let working = |app: &mut App, why: &str| assert_eq!([look(app), look(app), look(app)], [AgentState::Working; 3], "{why}");
+        with_claude("no-escape", "working", |app, _| {
+            claude_shows(app, "", "", AT_REST);
+            working(app, "a screen without its status line alone ends no turn");
+            key(app, Esc);
+            working(app, "nor does Escape at a prompt that showed no work");
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            key(app, Esc);
+            working(app, "Escape closed a menu: it works on");
+            app.pane_mut(2).unwrap().stopping.as_mut().unwrap().0 -= Duration::from_secs(60);
+            claude_shows(app, "", "", AT_REST);
+            working(app, "a key pressed long ago says nothing");
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            key(app, Esc);
+            claude_shows(app, "", "go on", AT_REST);
+            let _ = look(app);
+            key(app, Enter);
+            working(app, "the next prompt went in at once: its own hook speaks");
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            key(app, Esc);
+            // what was queued goes in at once, and the person opens a menu that hides the status line
+            key(app, crossterm::event::KeyCode::Char('/'));
+            claude_shows(app, "", "/", "/clear  Clear conversation history");
+            working(app, "typed while it worked on: Escape stopped nothing");
+            claude_shows(app, "", "", AT_WORK);
+            let _ = look(app);
+            key(app, Esc);
+            app.pane_type("/tmp/a.txt ");
+            claude_shows(app, "", "/tmp/a.txt", "/tmp  no such command");
+            working(app, "a path from the tree typed while it worked on");
+        });
     }
 
     #[test]

@@ -189,7 +189,7 @@ A manifest with an `agent` teaches nerd a coding agent: how to recognise it, whe
 | `arg` | The word nerd's hook is called with for this agent. | Lowercase letters, digits and dashes; needed with `config`, and then no other manifest's. |
 | `events` | `[{"on", "matcher"?, "do"}]`: for the agent's hook event `on`, and its tool or notice `matcher` when given, the word nerd's hook runs. | `do` is one of `working`, `idle`, `blocked`, `fail`, `stop`, `notify`, `task`, `sub-start`, `sub-stop`, `sub-reset`, `tool-start`, `tool-ok`, `tool-fail`, `mail`; `note` is for built-ins. `on` and `matcher` are one line each. |
 | `session` | `{"field", "kind"}`: the field of the hook's payload that holds the session id (`session_id` when left out), and whether the id is a `uuid` (when left out) or a `word`. | `field` is letters, digits and underscores, at most 64. |
-| `resume` | The command a restored pane types, as words with `{id}` once, alone or after `=`: `["qwen", "--resume", "{id}"]`. | Needs `session`; its first word is one of `names`; every other word is fixed. A pane types it only after you confirmed it. |
+| `resume` | The command a restored pane types, as words with `{id}` once, alone or after `=`: `["qwen", "--resume", "{id}"]`. | Needs `session`; its first word is one of `names`; every other word is fixed. A pane types it only after you confirmed it, and after an update that changed it only once you confirm it again. |
 | `strip` | `{"value": […], "flag": […]}`: flags dropped from a stored command line so it does not take a session another copy holds; a `value` flag goes with the word after it or its `=value`. | One line each. |
 | `blocked_text` | Screen text that means the agent asks you something, for a pane whose hook says nothing. | One line each. |
 | `idle_text`, `busy_text`, `busy_at`, `placeholder_text`, `hides_cursor` | What the agent's screen shows at its prompt and while it works; described below. | One line each, at most 128 bytes, not blank. |
@@ -472,7 +472,8 @@ server's plugin under an older binary has no network at all.
 - **Slot plugins start with the server.** A plugin that declares `badges`, `segments`, `previews` or `panels` starts when the server does,
   and again after an update in place or Reload plugins and agents, and after it exits, until its crashes turn it off. What it showed goes the moment its connection ends, it
   stops or it is turned off; after an update it shows again once it has reconnected and sent it.
-- **Handshake.** It must send `Connect` within 5 s, or it is stopped.
+- **Handshake.** It must send `Connect` within 20 s of its start, or it is stopped, and within 5 s of opening the
+  connection, or that is closed.
 - **Its socket closes, it exits.** When the connection ends nerd ends it anyway, and that exit is a crash.
 - **Stop.** nerd sends SIGTERM to its whole process group, SIGKILL 250 ms later. A plugin runs in a session of its
   own, so the group is everything it started.

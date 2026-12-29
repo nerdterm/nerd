@@ -1714,13 +1714,18 @@ fn every_instance(flag: &str) -> std::io::Result<()> {
 }
 
 /// Run below a nerd broker without **Programs in panes may stop or update nerd**, and with no test server named
-/// by `NERD_SOCKET` or `NERD_STATE_DIR`; `None` when the process table cannot be read.
+/// by `NERD_SOCKET` or `NERD_STATE_DIR`; `None` when the process table cannot be read and there is no pane's marker.
 fn in_pane() -> Option<bool> {
     if std::env::var_os("NERD_SOCKET").is_some() || std::env::var_os("NERD_STATE_DIR").is_some() {
         return Some(false);
     }
-    let procs = crate::detect::procs()?;
-    Some(crate::detect::under_broker(&procs, std::process::id() as i32) && !crate::msock::pane_rights())
+    let below = match crate::detect::procs() {
+        Some(procs) => crate::detect::under_broker(&procs, std::process::id() as i32),
+        // On a loaded Mac the table can come too late; the marker a pane's programs inherit tells then.
+        None if std::env::var_os("NERD_PANE").is_some() => true,
+        None => return None,
+    };
+    Some(below && !crate::msock::pane_rights())
 }
 
 /// `--remove N`, or `--remove --stopped` after asking: a stopped server's folder, never one a server runs from.

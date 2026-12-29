@@ -90,8 +90,9 @@ WARN:
 - `client N: unrecognized message: ...` - a client from another build, or not a nerd client.
 - `pane N: not reading its input, replies dropped`, `terminal reply swallowed: N chars`.
 - `pane N: <agent> session <id> held by another process, so not resumed; typed: <line>` - a restored pane started its agent fresh.
-- `pane N: <agent> session <id> not resumed: its resume line changed since it was confirmed; typed: <line>` - the manifest's
-  resume line differs from the one confirmed at install (`hook-confirmed.json` in the state root); the agent hooks setting asks again.
+- `pane N: <agent> session <id> not resumed: its resume line changed since it was confirmed; typed: <line>` - the resume line
+  of an agent from a plugin differs from the one confirmed at install (`hook-confirmed.json` in the state root), and the agent hooks setting
+  asks again; or the agent's hook is not there. A built-in agent's new line is typed unasked while its hook is there.
 - `agent sessions not written to <path>` / `confirmed resume lines not written to <path>` - a user's agent keeps no session, or the confirmation is asked again.
 - `agent manifest skipped: <path>: <why>` - a manifest in the plugins folder broke a rule (`... is a built-in agent and cannot be replaced`,
   `... is not a hook word`, `config path ...`, `does not parse`); the agent is recognised by name only. Read at start and on Reload plugins and agents.
@@ -99,10 +100,11 @@ WARN:
 - `plugin <name>: exited on its own (<how>)` - it left without nerd asking (before or after `Connect`); `<how>` is `code N`,
   `signal N (SIGNAME)` or `an older broker does not say how`; `plugin <name>: ended with the broker for plugins` when its broker went; its own output is in
   `<state root>/plugin-data/<name>/output.log`. `plugin <name>: did not start: ...` - the broker could not launch it (counted too).
-- `plugin <name>: no Connect within 5 s, stopped` - it started but never said `Connect` (counted too).
+- `plugin <name>: no Connect within 20 s, stopped` (5 s, counted from the request, up to 1.1.0) - it started but never said `Connect` (counted too).
 - `plugin <name>: crash N of 5 within 180 s` - follows each of the three lines above; at 5 the ERROR line follows.
+- `plugin <name> started: runs ...` with no `plugin <name>: started, pid P` after it - the broker has not come to it yet; that wait is not counted.
 - `refused a plugin claim from pid P: <why>` - a `Connect` with role `plugin` that the broker did not launch
-  (`plugin "x" was not started by this server`), a second one for a connected plugin (`plugin "x" is already connected`),
+  (`plugin "x" was not started by this server`), a second one for a connected plugin (`plugin "x" is already connected`), one that came too late (`plugin "x" is being stopped`),
   anything but `Connect` on the plugin socket (`the plugin socket serves only Connect`), `Connect` on the main socket
   (`a plugin connects on the plugin socket`), another role, or an old protocol; the process was told `refused: <why>`.
 - `refused a connection to the plugin socket from uid ...` - another user tried it.

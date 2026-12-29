@@ -78,7 +78,7 @@ nerd
 
 ### Supported agents
 
-For exact states, install nerd's hook from **Settings… → Agent hooks**, or run `nerd --install-hook`. It goes into every supported agent whose config folder exists when it asks. Before it writes into an agent for the first time, it shows the agent, its settings file and the command it resumes with, and asks. When an agent's resume command changes, a restored pane stops typing it until you confirm it again: **Settings… → Agent hooks** then reads "a resume line changed, confirm", or run `nerd --install-hook`. When nerd starts, it brings a hook an older nerd installed up to date; it never adds one to an agent you did not hook.
+For exact states, install nerd's hook from **Settings… → Agent hooks**, or run `nerd --install-hook`. It goes into every supported agent whose config folder exists when it asks. Before it writes into an agent for the first time, it shows the agent, its settings file and the command it resumes with, and asks. A new nerd may resume a built-in agent with a new command, and does so without asking. When the resume command of an agent from a plugin changes, a restored pane stops typing it until you confirm it again: **Settings… → Agent hooks** then reads "a resume line changed, confirm", or run `nerd --install-hook`. When nerd starts, it brings a hook an older nerd installed up to date; it never adds one to an agent you did not hook.
 
 | Agent | Config | States and needs you | Subagents | Resumes after a restart with |
 |---|---|---|---|---|
@@ -91,7 +91,7 @@ For exact states, install nerd's hook from **Settings… → Agent hooks**, or r
 | Gemini CLI | `~/.gemini/settings.json` | Yes, with the tool it asks for | None: it reports no subagents | `gemini --resume <id>` |
 | Cursor | `~/.cursor/hooks.json` | Yes; it asks no permission nerd can see | Rows only: their tools count as the agent's | Does not resume: starts fresh |
 
-A click on a subagent in the sidebar opens its tool calls beside the agent. A restored pane types only a resume command you confirmed.
+A click on a subagent in the sidebar opens its tool calls beside the agent. A restored pane types only the resume command of an agent whose hook you said yes to.
 
 Other agents are recognised by name, and their state is read from what they print. It can lag, be wrong, or miss "waiting for you".
 

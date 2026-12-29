@@ -43,6 +43,7 @@ impl App {
                     ReleaseAsk::Menu => self.toast = Some(ASKING.into()),
                     ReleaseAsk::Install => {
                         self.toast = None;
+                        self.unstand(Some(More::Release));
                         self.stand_release();
                     }
                     ReleaseAsk::Daily => {}
@@ -54,7 +55,7 @@ impl App {
     }
 
     fn stand_release(&mut self) {
-        self.standing = Some(if self.release_brew { UPGRADING } else { DOWNLOADING });
+        self.stand(if self.release_brew { UPGRADING } else { DOWNLOADING }.into(), None);
     }
 
     /// The install the broker runs, for the build an update hands over to; a check asked for is not carried.
@@ -139,7 +140,7 @@ impl App {
         if self.toast.as_deref() == Some(ASKING) {
             self.toast = None;
         }
-        self.standing = None;
+        self.unstand(None);
         match said {
             // The run logged it; a check nobody asked for just now does not interrupt.
             Said::Failed(_) if ask == ReleaseAsk::Daily => {}
@@ -155,9 +156,9 @@ impl App {
                 self.release_found = news.then(|| f.clone());
                 let version = f.tag.trim_start_matches('v');
                 match ask {
-                    ReleaseAsk::Daily if news => self.toast_with_more(format!("nerd {version} is out"), More::Release),
+                    ReleaseAsk::Daily if news => self.card_with_more(format!("nerd {version} is out"), More::Release),
                     ReleaseAsk::Daily => {}
-                    _ if self.overlay.is_open() => self.toast_with_more(format!("newest release: nerd {version}"), More::Release),
+                    _ if self.overlay.is_open() => self.card_with_more(format!("newest release: nerd {version}"), More::Release),
                     _ => self.overlay = self.release_window(f),
                 }
             }
@@ -171,6 +172,7 @@ impl App {
         self.update_changes = changes;
         if self.release_found.as_ref().is_some_and(|f| self.release_on_disk(&f.tag)) {
             self.release_found = None;
+            self.unstand(Some(More::Release));
         }
         let skipped = std::fs::read_to_string(crate::paths::state_root().join("update-skipped")).unwrap_or_default();
         self.update_skipped = skipped.trim() == self.update_info;
@@ -179,7 +181,7 @@ impl App {
         }
         // A standing notice would otherwise hide this card until a key.
         self.notice = None;
-        self.toast_with_more("Update available".into(), More::Update);
+        self.card_with_more("Update available".into(), More::Update);
         true
     }
 
@@ -243,6 +245,7 @@ impl App {
 
     pub(super) fn skip_release(&mut self, tag: &str) {
         self.release_found = None;
+        self.unstand(Some(More::Release));
         match crate::release::skip(tag) {
             Ok(()) => self.toast = Some(format!("nerd {} skipped: the daily check says nothing more about it", tag.trim_start_matches('v'))),
             Err(e) => self.notice = Some(format!("not skipped: {e}")),
