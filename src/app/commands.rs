@@ -509,20 +509,39 @@ impl App {
     /// The notice in full, for one too long for its card; it closes with the window.
     /// A card that opens a window of its own, while it still shows.
     pub fn card_more(&self) -> Option<More> {
-        self.toast_more.as_ref().filter(|(t, _)| self.notice.is_none() && self.toast.as_ref() == Some(t)).map(|(_, m)| *m)
+        self.standing.last().filter(|_| self.notice.is_none() && self.toast.is_none()).and_then(|c| c.1)
     }
 
-    /// A card with "… more" that opens `more`.
-    pub fn toast_with_more(&mut self, text: String, more: More) {
-        self.toast_more = Some((text.clone(), more));
-        self.toast = Some(text);
+    /// A card with "… more" that opens `more`; it stays until it is opened or closed.
+    pub fn card_with_more(&mut self, text: String, more: More) {
+        self.stand(text, Some(more));
+    }
+
+    /// A standing card over the ones that stand already: they come back as it goes. A matter's new card replaces its old one.
+    pub(super) fn stand(&mut self, text: String, more: Option<More>) {
+        self.unstand(more);
+        self.standing.push((text, more));
+        self.dirty = true;
+    }
+
+    /// Takes a matter's card away once it is settled.
+    pub fn unstand(&mut self, about: Option<More>) {
+        self.standing.retain(|c| c.1 != about);
+    }
+
+    /// The text of the standing card on top.
+    pub fn standing(&self) -> Option<&str> {
+        self.standing.last().map(|c| c.0.as_str())
     }
 
     pub(super) fn notice_window(&mut self) -> Overlay {
         self.dirty = true;
         if let Some(more) = self.card_more() {
-            self.toast = None;
+            self.unstand(Some(more));
             return match more {
+                // confirmed meanwhile: nothing is left to ask
+                More::Resume if crate::hook::first_installs().notice().is_none() => Overlay::None,
+                More::Resume => self.install_hook_overlay(),
                 More::Update => self.update_overlay(),
                 More::Updated => self.updated_overlay(),
                 More::Release => match self.release_found.clone() {
@@ -534,7 +553,7 @@ impl App {
         let (title, text) = match (self.notice.take(), self.toast.take()) {
             (Some(n), _) => ("What went wrong", n),
             (None, Some(t)) => ("Message", t),
-            (None, None) => match self.standing {
+            (None, None) => match self.standing() {
                 Some(t) => ("Message", t.to_string()),
                 None => return Overlay::None,
             },
@@ -598,6 +617,7 @@ impl App {
         if matches!(what, Pending::Update) {
             // Only this build: the next one is said again.
             let _ = std::fs::write(crate::paths::state_root().join("update-skipped"), &self.update_info);
+            self.unstand(Some(More::Update));
             self.update_skipped = true;
         }
         if matches!(what, Pending::LeaveTmux | Pending::CopyResumeCommand) {
@@ -703,7 +723,8 @@ impl App {
                     .chain(unrecorded)
                     .collect();
                 // a line confirmed here is not announced as changed later
-                if self.resume_told.is_some() {
+                if self.resume_told.is_some() || self.standing.iter().any(|c| c.1 == Some(More::Resume)) {
+                    self.unstand(Some(More::Resume));
                     self.tell_changed_resume();
                 }
                 if !failed.is_empty() {

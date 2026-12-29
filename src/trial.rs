@@ -123,7 +123,7 @@ fn trial(m: &mut crate::agents::Manifest, tmp: &Path, time: Duration) -> (bool, 
     let stream = loop {
         match listener.accept() {
             Ok((s, _)) => break Some(s),
-            Err(_) if start.elapsed() < HANDSHAKE && child.try_wait().ok().flatten().is_none() => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) if start.elapsed() < crate::plugins::START && child.try_wait().ok().flatten().is_none() => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => break None,
         }
     };

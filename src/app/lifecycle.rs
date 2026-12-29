@@ -569,9 +569,10 @@ impl App {
     fn expire_toast(&mut self) {
         match (&self.toast, &self.toast_since) {
             (Some(t), Some((seen, at))) if t == seen => {
-                if at.elapsed() >= TOAST {
+                if at.elapsed() >= toast_time(t) {
                     self.toast = None;
                     self.toast_since = None;
+                    self.card_closed = Some(Instant::now());
                     self.dirty = true;
                 }
             }
@@ -718,25 +719,11 @@ impl App {
         self.resume_told = crate::hook::first_installs().notice();
     }
 
-    /// Each frame: the resume line's message waits until no error, toast or card shows, then shows as a toast, said once drawn.
+    /// Each frame: the resume line's message waits until no error, toast or card shows, then stands as a card.
     pub fn tell_when_free(&mut self) {
-        self.resume_fresh = self.notice.is_none() && self.toast.is_none() && self.resume_told.is_some();
-        if self.resume_fresh {
-            self.toast = self.resume_told.take();
+        if self.notice.is_none() && self.toast.is_none() && self.standing.is_empty() && let Some(t) = self.resume_told.take() {
+            self.card_with_more(t, More::Resume);
         }
-    }
-
-    /// The frame that put the resume message up did not reach the window: it waits for the next free frame.
-    pub fn resume_unseen(&mut self) {
-        if std::mem::take(&mut self.resume_fresh) {
-            self.resume_told = self.toast.take();
-        }
-    }
-
-    /// A toast the frame's copy sets; a resume message that frame drew was not read yet.
-    pub fn toast_after_frame(&mut self, t: String) {
-        self.resume_unseen();
-        self.toast = Some(t);
     }
 
     /// The one writer of config.json; a file that does not parse is never overwritten with defaults.
@@ -1504,8 +1491,10 @@ pub(super) fn shell_argv() -> Vec<String> {
     vec![user_shell(), "-l".into()]
 }
 
-/// How long a neutral message stays.
-pub(super) const TOAST: Duration = Duration::from_secs(4);
+/// How long a neutral message stays: four seconds, or a second for every ten characters of a longer one.
+pub(super) fn toast_time(text: &str) -> Duration {
+    Duration::from_secs(4).max(Duration::from_millis(100 * text.chars().count() as u64))
+}
 
 /// Commits shown in the window; the terminal shows up to fifty.
 const PLUGIN_LOG: usize = 10;

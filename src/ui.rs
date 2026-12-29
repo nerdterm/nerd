@@ -344,14 +344,18 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
     let msg = match (&app.notice, &app.toast) {
         (Some(m), _) => Some((m.as_str(), true)),
         (None, Some(m)) => Some((m.as_str(), false)),
-        (None, None) => app.standing.map(|m| (m, false)),
+        (None, None) => app.standing().map(|m| (m, false)),
     };
     let card_area = Rect { x: a.panes.x, width: full.right().saturating_sub(a.panes.x), ..body };
     let card = msg.and_then(|(m, _)| {
         let r = notice_rect(card_area, m, app.card_more().is_some())?;
-        // A run's card can stand for minutes, and a picture under it goes: beside the file block where it fits whole.
-        let beside = notice_rect(a.panes, m, false).filter(|b| app.notice.is_none() && app.toast.is_none() && b.width == r.width);
-        Some(beside.unwrap_or(r))
+        // A standing card can stay for long, and a picture under it goes: beside the file block where it fits whole.
+        let stands = app.notice.is_none() && app.toast.is_none();
+        let beside = notice_rect(a.panes, m, app.card_more().is_some()).filter(|b| stands && b.width == r.width);
+        let r = beside.unwrap_or(r);
+        // Nor may it hide what is being typed and the output beside it: over a pane typed in its upper half it stands at that pane's foot.
+        let foot = typed_at(app, geometry, block, view).filter(|(area, y)| stands && r.intersects(*area) && *y < area.y + area.height / 2).map(|(area, _)| area.bottom().saturating_sub(r.height));
+        Some(foot.filter(|y| *y > r.bottom()).map_or(r, |y| Rect { y, ..r }))
     });
 
     let tw = a.tree_w;
@@ -391,6 +395,7 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
                 let over = crate::edit::Over { focused, hits: &app.edit_hits.at, len: app.find_len() };
                 let at = crate::edit::draw(f.buffer_mut(), r, b, &caret, &over, &app.edit_foot(&key, focused, r.width as usize), &theme);
                 edit_cursor = typing.or(at);
+                view.edit_caret = edit_cursor.map(|(_, y)| y);
                 view.edit_rect = Some(r);
             }
             // The border facing the panes drags the width of the half beside it (the content's while the tree is
@@ -614,6 +619,32 @@ pub fn draw(f: &mut Frame, app: &App, view: &mut ViewState, geometry: &[crate::a
         f.set_cursor_position((x, y));
     }
     fx
+}
+
+/// What the person types into, a pane or nerd's editor, and the row in it they type on.
+// ceiling: nerd's editor places its caret only as it draws, so its row is the last frame's; laying its text out before the card is the way past.
+fn typed_at(app: &App, geometry: &[crate::app::PaneGeometry], block: &[crate::app::PaneGeometry], view: &crate::app::ViewState) -> Option<(Rect, u16)> {
+    let at = |g: &crate::app::PaneGeometry, p: &crate::app::Pane| {
+        let y = match &app.search {
+            Some((id, _)) if *id == g.id => g.text.bottom().saturating_sub(1),
+            _ => crate::render::cursor_at(g.text, p.term.screen())?.1,
+        };
+        Some((g.text, y))
+    };
+    match app.focus {
+        crate::app::Focus::Panes => {
+            let tab = app.tab()?;
+            let id = tab.layout.focused();
+            at(geometry.iter().find(|g| g.id == id)?, tab.panes.get(&id)?)
+        }
+        crate::app::Focus::Content => {
+            let editors = &app.files()?.editors;
+            let id = editors.layout.as_ref()?.focused();
+            at(block.iter().find(|g| g.id == id)?, editors.panes.get(&id)?)
+        }
+        crate::app::Focus::Edit => view.edit_rect.zip(view.edit_caret),
+        _ => None,
+    }
 }
 
 /// A pane's text where `g` places it: its screen, the selection, the scrollbar while scrolled up, the search.

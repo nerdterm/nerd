@@ -398,7 +398,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
         }
         lose_on_error(resize(&mut tui, &mut app, cols, rows), &mut app, &sink, id);
         app.screen = Rect::new(0, 0, cols, rows);
-        app.toast_with_more(format!("Updated to {}", crate::changes::short_version()), crate::app::More::Updated);
+        app.card_with_more(format!("Updated to {}", crate::changes::short_version()), crate::app::More::Updated);
         warn_sandbox(&mut app);
         if keys_changed {
             app.to_client.extend_from_slice(crate::proto::RELOAD_KEYS);
@@ -755,6 +755,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             error(&format!("update failed: {e}"));
             app.notice = Some(format!("update failed: {e}"));
             app.update_available = false;
+            app.unstand(Some(crate::app::More::Update));
             exe_id = file_id(&exe);
             redraw = true;
         }
@@ -803,14 +804,12 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
                         let _ = sink.clone().write_all(&out).and_then(|_| sink.clone().flush());
                     }
                     if let Some(t) = fx.toast {
-                        app.toast_after_frame(t);
+                        app.toast = Some(t);
                         owed = true;
                     }
                 }
                 Err(e) => {
                     warn(&format!("frame did not go out: {e}"));
-                    // ceiling: a frame queued for a client that dies before reading it counts as told; the way past is an acknowledgement from the client.
-                    app.resume_unseen();
                     crate::clients::close(&mut app.clients, current, crate::clients::End::Lost, crate::clients::now());
                     sink.set(None);
                 }
@@ -915,6 +914,8 @@ fn pane_keeps(app: &App, procs: &[crate::detect::Proc]) -> Option<&'static str> 
         match p.pty.shell_pid() {
             None if p.pty.gave_up() => return Some("a pane whose shell did not start is kept for its space's editors"),
             None => return Some("a pane is still starting"),
+            // A slow `ps` can answer with a table from before the pane: what runs there is not known.
+            Some(shell) if crate::detect::foreground_of(procs, shell as i32).is_none() => return Some("the process table does not have a pane's shell"),
             Some(shell) if !crate::detect::descendants(procs, shell as i32).is_empty() => return Some("a program runs in a pane"),
             Some(_) => {}
         }
@@ -1232,6 +1233,7 @@ mod tests {
         app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
         let procs = crate::detect::procs().unwrap();
         assert_eq!(super::pane_keeps(&app, &procs), None, "a shell with nothing below it keeps nothing");
+        assert_eq!(super::pane_keeps(&app, &[]), Some("the process table does not have a pane's shell"), "not known, so kept");
         app.spaces[0].files.editors.panes.insert(5, pane(5, crate::pty::Pty::waiting(5, 80, 24, app.bell.clone())));
         assert_eq!(super::pane_keeps(&app, &procs), Some("a pane is still starting"), "the block's editor counts");
         app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty = crate::pty::Pty::waiting(1, 80, 24, app.bell.clone());
@@ -1247,24 +1249,19 @@ mod tests {
 
     #[test]
     fn a_sandbox_warning_at_attach_does_not_lose_the_resume_notice() {
-        crate::config::tests::with_temp_home(|| {
-            crate::session::tests::with_temp_state_dir("sandbox-resume", || {
-                let home = crate::paths::home().unwrap();
-                std::fs::create_dir_all(home.join(".codex")).unwrap();
-                crate::hook::install_all().unwrap();
-                std::fs::write(crate::paths::state_root().join("hook-confirmed.json"), r#"{"codex": "codex resume <id>"}"#).unwrap();
-                let mut app = crate::app::App::new(crate::config::Config::default());
-                app.tell_changed_resume();
-                std::fs::write(crate::log::sandbox_path(), "did NOT enable (test), running without it").unwrap();
-                super::warn_sandbox(&mut app);
-                let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-                let mut frame = |app: &mut crate::app::App| term.draw(|f| { crate::ui::frame(f, app); }).map(|_| ()).unwrap();
-                frame(&mut app);
-                assert_eq!(app.notice.as_deref(), Some("network sandbox is off: test"));
-                app.notice = None;
-                frame(&mut app);
-                assert_eq!(app.toast.as_deref(), Some("Codex's resume line changed; confirm it in Settings to keep resuming its sessions"), "told once the warning is read");
-            });
+        crate::agents::with_aide("sandbox-resume", |_| {
+            crate::agents::aide_line_changed();
+            let mut app = crate::app::App::new(crate::config::Config::default());
+            app.tell_changed_resume();
+            std::fs::write(crate::log::sandbox_path(), "did NOT enable (test), running without it").unwrap();
+            super::warn_sandbox(&mut app);
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let mut frame = |app: &mut crate::app::App| term.draw(|f| { crate::ui::frame(f, app); }).map(|_| ()).unwrap();
+            frame(&mut app);
+            assert_eq!(app.notice.as_deref(), Some("network sandbox is off: test"));
+            app.notice = None;
+            frame(&mut app);
+            assert_eq!(app.standing(), Some("Aide's resume line changed; confirm it in Settings to keep resuming its sessions"), "told once the warning is read");
         });
     }
 
