@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/nerdterm/nerd/compare/v1.2.0...v1.2.1) (2026-12-29)
+
+
+### Fixed
+
+* updating nerd no longer needs a stop and start, and agents keep working through it ([#258](https://github.com/nerdterm/nerd/issues/258)) ([dc93844](https://github.com/nerdterm/nerd/commit/dc938443547a5f4762affc1a25a358eb87f072be))
+
 ## [1.2.0](https://github.com/nerdterm/nerd/compare/v1.1.0...v1.2.0) (2026-12-29)
 
 
