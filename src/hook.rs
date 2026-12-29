@@ -1927,7 +1927,10 @@ const noted = () => { const o = { sections: {} }; on.before_agent_start?.({ syst
         };
         let (loaded, left, fired) = (file("loaded"), file("left"), file("fired"));
         for (agent, setup) in [("opencode", opencode), ("pi", pi)] {
-            std::fs::write(file(&format!("{agent}-ext.mjs")), plugin_for(&builtin(agent), &test_root())).unwrap();
+            // macOS can hold every ps back for most of a minute, and a walk that gives up after a second counts as outside.
+            let ext = plugin_for(&builtin(agent), &test_root());
+            assert_eq!(ext.matches("timeout: 1000,").count(), 1, "{agent}: the walk's limit");
+            std::fs::write(file(&format!("{agent}-ext.mjs")), ext.replace("timeout: 1000,", "timeout: 120000,")).unwrap();
             // `orphan`: its parent leaves; `rewalk`: its parent stays and nerd's broker above it leaves. Either way it reports
             // once, says it is loaded, waits for that, then queues a message, asks for the note and reports again.
             // `unsure`: as `rewalk`, but the walk due at 5 s cannot tell; it reports, and once more after the retry.

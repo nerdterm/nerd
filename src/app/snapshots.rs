@@ -238,7 +238,7 @@ pub(crate) fn agent_pane(app: &App, id: PaneId, state: AgentState, subs: usize) 
     let mut p = Pane {
         id,
         term: Term::new(80, 24, 100),
-        pty: Pty::adopt(id, fd, None, 80, 24, app.bell.clone()).unwrap(),
+        pty: Pty::adopt(id, fd, None, 80, 24, app.bell.clone(), None).unwrap(),
         cwd: PathBuf::from("/"),
         argv: Vec::new(),
         label: None,

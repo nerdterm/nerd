@@ -218,6 +218,8 @@ pub struct App {
     pub update_skipped: bool,
     /// The release check or install the broker runs for this server: its exec id and who asked.
     pub release_job: Option<(usize, ReleaseAsk)>,
+    /// The broker that runs it.
+    pub release_broker: Option<std::sync::Arc<crate::broker::Broker>>,
     /// The newer release the last check found, neither installed nor skipped: its card's window and the menu's mark.
     pub release_found: Option<crate::release::Found>,
     /// The release window last shown offered Homebrew's upgrade, not install.sh's: a skipped release is not in `release_found`.
@@ -460,6 +462,7 @@ impl App {
             update_changes: Vec::new(),
             update_skipped: false,
             release_job: None,
+            release_broker: None,
             release_found: None,
             release_brew: false,
             release_unheard: false,
@@ -1889,7 +1892,7 @@ mod tests {
         Pane {
             id,
             term: Term::new(80, 24, 100),
-            pty: Pty::adopt(id, fd, None, 80, 24, app.bell.clone()).unwrap(),
+            pty: Pty::adopt(id, fd, None, 80, 24, app.bell.clone(), None).unwrap(),
             cwd: PathBuf::from("/"),
             argv: Vec::new(),
             label: None,
@@ -2178,7 +2181,7 @@ mod tests {
             let h: crate::session::Handover = serde_json::from_value(serde_json::json!({"snapshot": {"version": 2, "spaces": []}, "panes": [], "broker_fd": 3, "listener_fd": 4, "client": null, "installing": handed})).unwrap();
             let adopted = || {
                 let mut app = with_one_space();
-                app.adopt(&h);
+                app.adopt(&h, &[]);
                 assert_eq!((app.standing(), app.release_job), (Some("upgrading with Homebrew…"), Some((handed.0, ReleaseAsk::Install))));
                 app
             };
@@ -4562,7 +4565,7 @@ mod tests {
         use std::os::fd::IntoRawFd;
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut pane = agent_pane(app, 1, Default::default());
-        pane.pty = Pty::adopt(1, theirs.into_raw_fd(), None, 80, 24, app.bell.clone()).unwrap();
+        pane.pty = Pty::adopt(1, theirs.into_raw_fd(), None, 80, 24, app.bell.clone(), None).unwrap();
         app.spaces[0].tabs[0].panes.insert(1, pane);
         ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         ours
@@ -6463,7 +6466,7 @@ mod tests {
                 assert!(app.pane(10).is_some_and(|p| !p.pty.starting()), "silent {silent}: the pane stays, ended");
                 assert!(app.notice.as_deref().is_some_and(|n| n.ends_with("the space stays open for its editors")), "{:?}", app.notice);
                 assert!(!app.tick_spawns() && app.spawn_wait().is_none(), "it is not failed again, and nothing waits on it");
-                assert!(app.handover_panes().is_ok_and(|h| h.iter().any(|p| p.id == 10)), "an Update still carries it");
+                assert!(app.handover_panes(&[]).is_ok_and(|h| h.iter().any(|p| p.id == 10)), "an Update still carries it");
                 app.handover_failed();
             }
         });
@@ -6816,7 +6819,7 @@ mod tests {
     fn ids_continue_past_a_handover_so_a_late_answer_finds_no_new_pane() {
         let mut app = App::new(Config::default());
         let h: crate::session::Handover = serde_json::from_value(serde_json::json!({"snapshot": {"version": 2, "spaces": []}, "panes": [], "broker_fd": 3, "listener_fd": 4, "client": null, "next_id": 10})).unwrap();
-        app.adopt(&h);
+        app.adopt(&h, &[]);
         assert_eq!(app.alloc_id(), 10);
         let old: crate::session::Handover = serde_json::from_value(serde_json::json!({"snapshot": {"version": 2, "spaces": []}, "panes": [], "broker_fd": 3, "listener_fd": 4, "client": null})).unwrap();
         assert_eq!(old.next_id, 0, "an older build's handover reads as before");
@@ -6890,7 +6893,7 @@ mod tests {
             let (pane, tx) = fed_pane(&app, 1, None);
             app.spaces[0].tabs[0].panes.insert(1, pane);
             let producer = std::thread::spawn(move || while tx.send(b"y\r\n".to_vec()).is_ok() {});
-            assert_eq!(app.handover_panes().unwrap().len(), 1);
+            assert_eq!(app.handover_panes(&[]).unwrap().len(), 1);
             app.dump_screens();
             drop(app);
             producer.join().unwrap();
@@ -6902,7 +6905,7 @@ mod tests {
         use std::os::fd::IntoRawFd;
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut pane = agent_pane(app, id, Default::default());
-        pane.pty = Pty::adopt(id, theirs.into_raw_fd(), None, 80, 24, app.bell.clone()).unwrap();
+        pane.pty = Pty::adopt(id, theirs.into_raw_fd(), None, 80, 24, app.bell.clone(), None).unwrap();
         ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         (pane, ours)
     }

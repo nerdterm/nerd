@@ -368,6 +368,8 @@ impl App {
         for c in self.editors.channels.values_mut() {
             c.unexport();
         }
+        // The update stopped the plugins for good; this build goes on, and so do they.
+        self.plugins.autostart = true;
     }
 
     /// Editors connect to `listener` from now on.
@@ -2044,7 +2046,7 @@ mod tests {
             old.listen_editors(crate::esock::bind(&dir.join("e.sock")).unwrap());
             let mut ed = real_pane(&mut old, name, &exe, &dir, "notes.txt", true, &mut leaves);
             open_and_wait(&mut old, &dir.join("before.txt"));
-            let panes = old.handover_panes().unwrap();
+            let panes = old.handover_panes(&[]).unwrap();
             let ph = panes.iter().find(|p| p.id == 2).unwrap().clone();
             assert!(ph.channel.is_some() && ph.channel_next == 3, "{name}: an open and the question after it: {ph:?}");
             let snapshot = old.snapshot();
@@ -2058,6 +2060,7 @@ mod tests {
                 broker_fd: -1,
                 broker_pid: 0,
                 broker_protocol: 0,
+                older: Vec::new(),
                 listener_fd: -1,
                 client: None,
                 caps: Default::default(),
@@ -2065,10 +2068,10 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: 0,
-                installing: None, signalled_ms_ago: None,
+                installing: None, installing_on: None, signalled_ms_ago: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
-            assert!(new.adopt(&h));
+            assert!(new.adopt(&h, &[]));
             assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(3), "{name}: ids go on");
             let after = dir.join("after.txt");
             open_and_wait(&mut new, &after);
@@ -2135,7 +2138,7 @@ mod tests {
             e.shown.insert(3, PathBuf::from("/z"));
             let (ours, _editor) = UnixStream::pair().unwrap();
             old.editors.channels.insert(2, Channel::open(ours, Wire::Json, 5, 2, old.editors.tx.clone(), old.bell.clone()).unwrap());
-            let panes = old.handover_panes().unwrap();
+            let panes = old.handover_panes(&[]).unwrap();
             let ph = panes.iter().find(|p| p.id == 2).expect("the block editor is handed over").clone();
             assert!(ph.channel.is_some() && ph.channel_next == 5, "{ph:?}");
             let snapshot = old.snapshot();
@@ -2154,6 +2157,7 @@ mod tests {
                 broker_fd: -1,
                 broker_pid: 0,
                 broker_protocol: 0,
+                older: Vec::new(),
                 listener_fd: -1,
                 client: None,
                 caps: Default::default(),
@@ -2161,10 +2165,10 @@ mod tests {
                 next_id: 4,
                 from: String::new(),
                 hooks_since: 0,
-                installing: None, signalled_ms_ago: None,
+                installing: None, installing_on: None, signalled_ms_ago: None,
             };
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
-            assert!(new.adopt(&h));
+            assert!(new.adopt(&h, &[]));
             let e = &new.spaces[0].files.editors;
             assert_eq!(e.panes.keys().copied().collect::<Vec<_>>(), [2], "the editor came back, the shell did not");
             assert_eq!(e.layout.as_ref().map(|l| (l.pane_ids(), l.focused())), Some((vec![2], 2)));
@@ -2174,7 +2178,7 @@ mod tests {
             assert_eq!(new.editors.channels.get(&2).map(|c| c.next()), Some(5), "its channel and next id came with it");
             assert!(new.pane(1).is_some() && new.pane(3).is_none());
             assert!(new.all_panes().filter(|p| new.locate(p.id) == Some(Place::Files(0))).all(|p| started_editor(&p.argv)), "no shell in the block");
-            let again = new.handover_panes().unwrap();
+            let again = new.handover_panes(&[]).unwrap();
             assert!(again.iter().any(|p| p.id == 2 && p.channel.is_some()), "and it is handed on at the next Update");
             new.handover_failed();
             assert!(log().contains("block editor carried over: 1"), "{}", log());
@@ -2431,13 +2435,14 @@ mod tests {
 
     /// `old`'s panes handed over to a new build, as an Update does.
     fn updated(mut old: App) -> App {
-        let panes = old.handover_panes().unwrap();
+        let panes = old.handover_panes(&[]).unwrap();
         let h = crate::session::Handover {
             snapshot: serde_json::from_slice(&serde_json::to_vec(&old.snapshot()).unwrap()).unwrap(),
             panes: serde_json::from_slice(&serde_json::to_vec(&panes).unwrap()).unwrap(),
             broker_fd: -1,
             broker_pid: 0,
             broker_protocol: 0,
+            older: Vec::new(),
             listener_fd: -1,
             client: None,
             caps: Default::default(),
@@ -2445,11 +2450,11 @@ mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: old.hooks_since(),
-            installing: None, signalled_ms_ago: None,
+            installing: None, installing_on: None, signalled_ms_ago: None,
         };
         std::mem::forget(old);
         let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
-        assert!(new.adopt(&h));
+        assert!(new.adopt(&h, &[]));
         new
     }
 
@@ -2495,7 +2500,7 @@ mod tests {
             let edit = |n: u32, at: u64| format!("{at}\t-\tstart\tt{n}\tEdit\t{}/src/x.rs\t\n{at}\t-\tok\tt{n}\tdone\n", dir.display());
             let read = edit(1, now - 5);
             assert!(hook_said(&mut old, &read, 1).is_some(), "the build before told the change it read");
-            let panes = old.handover_panes().unwrap();
+            let panes = old.handover_panes(&[]).unwrap();
             assert_eq!(panes.iter().find(|p| p.id == 1).map(|p| p.wrote.len()), Some(1), "and hands over that it read it");
             let h = crate::session::Handover {
                 snapshot: serde_json::from_slice(&serde_json::to_vec(&old.snapshot()).unwrap()).unwrap(),
@@ -2503,6 +2508,7 @@ mod tests {
                 broker_fd: -1,
                 broker_pid: 0,
                 broker_protocol: 0,
+                older: Vec::new(),
                 listener_fd: -1,
                 client: None,
                 caps: Default::default(),
@@ -2510,11 +2516,11 @@ mod tests {
                 next_id: 3,
                 from: String::new(),
                 hooks_since: old.hooks_since(),
-                installing: None, signalled_ms_ago: None,
+                installing: None, installing_on: None, signalled_ms_ago: None,
             };
             std::mem::forget(old);
             let mut new = App::new(Config { editor: "vim".into(), ..Config::default() });
-            assert!(new.adopt(&h));
+            assert!(new.adopt(&h, &[]));
             assert_eq!(hook_said(&mut new, &read, 2), None, "a change the build before read is not told again");
             let unread = read + &edit(2, now - 3);
             assert!(hook_said(&mut new, &unread, 3).is_some(), "one that ended after its last read, seconds before this build started, is told");

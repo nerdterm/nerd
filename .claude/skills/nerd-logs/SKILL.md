@@ -52,7 +52,8 @@ Search by level first: `grep -E ' (ERROR|WARN) ' daemon.log`.
 
 ERROR:
 - `stopped by error: ...` / `stopped by panic: ...` - the loop failed; after a panic the process aborts and a crash report follows.
-- `broker failed to start: ...` / `broker socket did not carry over: ...` - panes cannot launch.
+- `broker failed to start: ...` - panes cannot launch. `broker socket did not carry over: <why>; pid N counts as ended` - nerd can no longer
+  resize or close what ran under that broker.
 - `session snapshot did not restore: ...` - the user sees an empty desktop; the snapshot file is the suspect.
 - `session save did not answer within 5 s` - the last snapshot may be stale.
 - `update failed: ...` - the old build keeps running.
@@ -75,13 +76,16 @@ WARN:
 - `config.json failed to parse, using defaults`.
 - `handover: no pane came over`.
 - `client N lost: ...`, `frame did not go out: ...`, `client gone: ...` - the link to a window broke; routine when an ssh link drops.
-- `broker exited (code N | signal N (SIGNAME))` (`not seen how: ...` if it could not be waited on) and `broker ended; new panes cannot launch`,
-  in either order - the process that starts panes is gone; restart the server. A broker adopted across an update writes only `broker ended`.
+- `broker exited (code N | signal N (SIGNAME))` (`not seen how: ...` if it could not be waited on) and `broker pid N ended: new panes cannot launch`,
+  in either order - the last process that starts panes is gone; restart the server. `broker pid N ended: pid M starts new panes` - if N
+  was the newest, an older one took over until the next Update; if N was an older one, only what it ran is affected. A broker
+  adopted across an update writes only `broker pid N ended`.
 - `a broker had SIGTERM from pid N <name> and stays` - `Dock`: Force Quit of the terminal app the server was started from,
   which macOS sends to the broker, the shells and the agents; `loginwindow` or `launchd`: a logout; else someone's `kill`.
   Then, for each agent that had a session, INFO `pane N: <agent> session <id> resumed after the signal; typed: <line>` or
   `... not resumed after the signal: <why>`; no line when the agent outlived it. `pane N: its process ended of the
-  signal (<how>), the shell is back` - a shell that does not ignore SIGTERM, as fish; its pane stays. An update keeps an older broker, which ends.
+  signal (<how>), the shell is back` - a shell that does not ignore SIGTERM, as fish; its pane stays. An older broker kept after an
+  update may be of a build that does not outlive the signal; it ends with its panes.
 - `client backlog passed N MiB` - a window is not reading; its frames wait.
 - `refused a connection from uid ...` - another user tried the socket.
 - `refused <stop|update|disconnect|attach> from pid P, inside a pane` - a program in one of this server's panes (an agent's
@@ -98,7 +102,7 @@ WARN:
   `... is not a hook word`, `config path ...`, `does not parse`); the agent is recognised by name only. Read at start and on Reload plugins and agents.
 - `connect: dropped an answer about ... nobody waits for`, `tree <what>: ... in <dir>` (a file-tree walk was cut short).
 - `plugin <name>: exited on its own (<how>)` - it left without nerd asking (before or after `Connect`); `<how>` is `code N`,
-  `signal N (SIGNAME)` or `an older broker does not say how`; `plugin <name>: ended with the broker for plugins` when its broker went; its own output is in
+  `signal N (SIGNAME)` or `an older broker does not say how`; `plugin <name>: ended with its broker` when that went; its own output is in
   `<state root>/plugin-data/<name>/output.log`. `plugin <name>: did not start: ...` - the broker could not launch it (counted too).
 - `plugin <name>: no Connect within 20 s, stopped` (5 s, counted from the request, up to 1.1.0) - it started but never said `Connect` (counted too).
 - `plugin <name>: crash N of 5 within 180 s` - follows each of the three lines above; at 5 the ERROR line follows.
@@ -111,15 +115,16 @@ WARN:
 - `plugin <name>: report for pane N dropped: not from its current connection` - from a second or stale connection of that plugin.
 - `plugin <name>: report for pane N refused: <why>` - `report_state` for a pane whose agent is not this plugin's, or not a state word.
 - `plugin <name>: unrecognized message: ...`, `plugin <name>: pane N state not written: ...`.
-- `plugins off: the broker for plugins did not start: ...`, `... did not connect; restart the server to enable plugins`,
-  `... ended; restart the server to enable plugins`, `plugins off: the older broker could not start the broker for plugins: ...` -
-  plugins stay off until the server restarts; the menu says so when a plugin command is chosen. After an update in place from a
-  build whose broker cannot launch plugins, INFO `plugins: the broker is from an older build; starting one of this build beside it` comes first.
+- `the broker of this build did not start: <why>; try K of 5` - after an Update the older broker goes on starting everything; the tries are a minute apart.
+- `plugin <name>: not started: restart the server to enable plugins` - the older broker cannot launch plugins and this build's has not come;
+  a later try, an update or a restart brings them back.
 - `agent manifest skipped: <path>: <why>` also covers a plugin's executable half: `exec command ... was not found`,
   `... may not be a plugin's command` (open, osascript, launchctl), `write path ... would reach nerd's own files`, `needs nerd X`.
 
 INFO:
 - `server started, id <id>` - a server began (fresh or after an update in place).
+- `broker pid N of this build starts new panes and plugins; pid M keeps what it runs`, later `broker pid M left: nothing of it runs` - the normal
+  course after every Update: the older broker stays until the last program it started has ended.
 - `reaped N finished child processes left from before` - after an update in place, the zombies the old build left
   (sounds, opened links) were cleared; the pid stays the same across the update, and so did they.
 - `sandbox: <status>` / `sandbox: inherited from the previous build`.

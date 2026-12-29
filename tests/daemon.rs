@@ -1742,8 +1742,15 @@ fn a_shell_that_exits_during_an_update_closes_its_pane() {
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
-/// Plays an older build before an Update: a real broker, one pane whose own process is `argv`, its handover file, and `client` as the screen client.
-fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> (DaemonGuard, DaemonGuard) {
+/// Plays an older build before an Update: a real broker, one pane whose own process is `argv`, its handover file, and
+/// `client` as the screen client. `protocol`: the broker's, 0 for one that can only open panes; `extra`: variables of
+/// both the broker and the server.
+fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>, protocol: u32, extra: &[(&str, std::ffi::OsString)]) -> (DaemonGuard, DaemonGuard) {
+    adopt_installing(env, argv, client, protocol, extra, None)
+}
+
+/// `install`: a script the broker runs as the older build's release install.
+fn adopt_installing(env: &Env, argv: &[&str], client: Option<&UnixStream>, protocol: u32, extra: &[(&str, std::ffi::OsString)], install: Option<&str>) -> (DaemonGuard, DaemonGuard) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::process::CommandExt as _;
     let (ours, theirs) = UnixStream::pair().unwrap();
@@ -1752,7 +1759,7 @@ fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> 
     unsafe {
         cmd.pre_exec(move || nix::unistd::dup2(theirs_fd, 3).map(|_| ()).map_err(std::io::Error::from));
     }
-    let broker = DaemonGuard(cmd.arg("--broker").env("NERD_BROKER_FD", "3").stdin(std::process::Stdio::null()).spawn().unwrap());
+    let broker = DaemonGuard(cmd.arg("--broker").env("HOME", &env.dir).env("NERD_BROKER_FD", "3").envs(extra.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null()).spawn().unwrap());
     drop(theirs);
 
     let req = serde_json::json!({"Spawn": {"id": 1, "argv": argv, "cwd": env.dir, "cols": 80, "rows": 24, "env": [["TERM", "xterm-256color"]]}});
@@ -1772,6 +1779,10 @@ fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> 
     nix::fcntl::fcntl(master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC)).unwrap();
     let rep: serde_json::Value = serde_json::from_slice(buf[..bytes].split(|b| *b == b'\n').next().unwrap()).unwrap();
     let pid = rep["Spawned"]["pid"].as_u64().expect("spawned");
+    if let Some(script) = install {
+        let req = serde_json::json!({"Exec": {"id": 77, "argv": ["/bin/sh", "-c", script], "env": [], "cwd": env.dir}});
+        (&ours).write_all(format!("{req}\n").as_bytes()).unwrap();
+    }
 
     let listener = std::os::unix::net::UnixListener::bind(&env.socket).unwrap();
     let mut fds = vec![master.as_raw_fd(), ours.as_raw_fd(), listener.as_raw_fd()];
@@ -1781,7 +1792,7 @@ fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> 
     let handover = serde_json::json!({
         "snapshot": {"version": 2, "spaces": [{"name": null, "cwd": env.dir, "tabs": [tab]}]},
         "panes": [{"id": 1, "fd": fds[0], "pid": pid, "cols": 80, "rows": 24, "scroll": 0, "alive": true}],
-        "broker_fd": fds[1], "listener_fd": fds[2], "client": fds.get(3).map(|fd| serde_json::json!([1, fd, 80, 24, false])),
+        "broker_fd": fds[1], "broker_pid": broker.0.id(), "broker_protocol": protocol, "installing": install.map(|_| (77, false)), "listener_fd": fds[2], "client": fds.get(3).map(|fd| serde_json::json!([1, fd, 80, 24, false])),
     });
     std::fs::write(env.dir.join("handover.json"), handover.to_string()).unwrap();
 
@@ -1804,6 +1815,7 @@ fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> 
         .env("NERD_SOCKET", &env.socket)
         .env("NERD_HANDOVER", "1")
         .env("SHELL", "/bin/sh")
+        .envs(extra.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1812,10 +1824,562 @@ fn adopt_command_pane(env: &Env, argv: &[&str], client: Option<&UnixStream>) -> 
     (DaemonGuard(daemon), broker)
 }
 
+/// An older broker leaves within a second of its last child, and one can be its own `ps`, which can hang for a minute.
+const LEAVES: Duration = Duration::from_secs(90);
+
+/// The broker this build started after the server's `n`th update.
+fn renewed(env: &Env, client: &mut UnixStream, n: usize) -> i32 {
+    let pids = || daemon_log(env).lines().filter_map(|l| l.split_once("broker pid ")?.1.split_once(" of this build starts new panes and plugins")?.0.parse().ok()).collect::<Vec<i32>>();
+    assert!(wait_reading(client, Duration::from_secs(30), || pids().len() >= n), "no broker of this build: {}", daemon_log(env));
+    pids()[n - 1]
+}
+
+fn ps(what: &str, pid: i32) -> String {
+    let out = Command::new("ps").args(["-o", &format!("{what}="), "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn parent(pid: i32) -> i32 {
+    ps("ppid", pid).parse().unwrap_or(0)
+}
+
+/// What `cmd` prints in the pane the keys go to. Short: a pane still starting takes 256 keys.
+fn answer(env: &Env, client: &mut UnixStream, cmd: &str) -> String {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = format!("answer{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let f = env.dir.join(&name);
+    type_line(client, &format!("{{ {cmd}; }} >~/{name}.tmp; mv ~/{name}.tmp ~/{name}"));
+    let t = Instant::now();
+    let mut seen = Vec::new();
+    while !f.exists() {
+        assert!(t.elapsed() < Duration::from_secs(20), "{cmd}: the pane does not answer: {}\n{}", String::from_utf8_lossy(&strip_ansi(&seen).0), daemon_log(env));
+        seen.extend(read_until(client, b"\x00", Duration::from_millis(20)));
+    }
+    read(&f).trim().to_string()
+}
+
+/// The broker the pane the keys go to runs under.
+fn broker_here(env: &Env, client: &mut UnixStream) -> i32 {
+    answer(env, client, "echo $PPID").parse().unwrap()
+}
+
+/// A new pane beside this one; the keys go to it.
+fn split(client: &mut UnixStream) {
+    key(client, KeyCode::Char('\\'), KeyModifiers::ALT);
+}
+
+/// The keys to the pane beside this one.
+fn go(client: &mut UnixStream, to: KeyCode) {
+    key(client, to, KeyModifiers::ALT | KeyModifiers::SHIFT);
+}
+
+/// Closes the pane the keys go to, the way its person does.
+fn close(env: &Env, client: &mut UnixStream) {
+    let shell: i32 = answer(env, client, "echo $$").parse().unwrap();
+    type_line(client, "exit");
+    assert!(wait_reading(client, Duration::from_secs(15), || gone(shell)), "the shell stayed: {}", daemon_log(env));
+}
+
+/// Asks for the server's `n`th update and waits until it has taken over.
+fn update(env: &Env, client: &mut UnixStream, n: usize) {
+    ClientMsg::Update.write_to(client).unwrap();
+    assert!(wait_reading(client, Duration::from_secs(20), || daemon_log(env).matches("carried over").count() >= n), "no handover: {}", daemon_log(env));
+}
+
+/// A server just updated from an older build, with one pane, and its client.
+fn updated(name: &str, protocol: u32, extra: &[(&str, std::ffi::OsString)]) -> (Env, DaemonGuard, DaemonGuard, UnixStream) {
+    let env = setup_env(name);
+    let (daemon, old) = adopt_command_pane(&env, &["/bin/sh"], None, protocol, extra);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(15)), "no frame: {}", daemon_log(&env));
+    (env, daemon, old, client)
+}
+
+#[test]
+fn after_an_update_a_new_pane_runs_under_a_new_broker_and_the_old_pane_stays_usable() {
+    let (env, _daemon, old, mut client) = updated("renew-pane", 1, &[]);
+    let was = old.0.id() as i32;
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now, "{}", daemon_log(&env));
+    assert_ne!(now, was);
+    assert!(ps("args", now).ends_with("nerd --broker"), "the hooks know a pane by it: {}", ps("args", now));
+
+    go(&mut client, KeyCode::Left);
+    assert_eq!(broker_here(&env, &mut client), was, "the old pane was moved");
+    let size = answer(&env, &mut client, "stty size");
+    ClientMsg::Event(Event::Resize(160, 40)).write_to(&mut client).unwrap();
+    let t = Instant::now();
+    while answer(&env, &mut client, "stty size") == size {
+        assert!(t.elapsed() < Duration::from_secs(10), "the old pane was not resized: {size}");
+    }
+    close(&env, &mut client);
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || saved_panes(&env) == Some(1)), "{}", daemon_log(&env));
+    assert_eq!(broker_here(&env, &mut client), now);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn an_older_broker_leaves_with_its_last_pane_and_the_new_one_goes_on() {
+    let (env, _daemon, mut old, mut client) = updated("renew-leave", 1, &[]);
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now);
+    assert!(!wait_reading(&mut client, Duration::from_secs(3), || old.0.try_wait().unwrap().is_some()), "it left its pane: {}", daemon_log(&env));
+    go(&mut client, KeyCode::Left);
+    close(&env, &mut client);
+    // This test is its parent, and so the one to reap it.
+    assert!(wait_reading(&mut client, LEAVES, || old.0.try_wait().unwrap().is_some()), "it stays: {}", daemon_log(&env));
+    assert!(daemon_log(&env).contains(&format!("broker pid {} left: nothing of it runs", old.0.id())), "{}", daemon_log(&env));
+
+    assert_eq!(broker_here(&env, &mut client), now, "the new pane");
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now, "a further pane");
+    close(&env, &mut client);
+    let said = "pane 3 closed: its process left (code 0)";
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || daemon_log(&env).contains(said)), "its end was not told: {}", daemon_log(&env));
+    assert!(!daemon_log(&env).contains(" ended: "), "its leaving is no failure: {}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// The hook tells a nerd pane by an ancestor whose arguments end in ` --broker`.
+#[test]
+fn the_hook_still_speaks_for_a_pane_of_the_new_broker() {
+    let home = setup_env("renew-hook");
+    // The hook writes only under nerd's folder for this HOME, so the state root is that folder.
+    let env = Env { dir: home.dir.join("Library/Application Support/nerd"), socket: home.socket.clone() };
+    std::fs::create_dir_all(home.dir.join(".claude")).unwrap();
+    let mut install = Command::new(env!("CARGO_BIN_EXE_nerd"))
+        .arg("--install-hook")
+        .env("HOME", &home.dir)
+        .env("NERD_STATE_DIR", &env.dir)
+        .env_remove("NERD_SOCKET")
+        .env_remove("NERD_INSTANCE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    install.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    assert!(install.wait().unwrap().success());
+    let found = Command::new("find").arg(&home.dir).args(["-name", "nerd-agent-state.sh"]).output().unwrap();
+    let hook = String::from_utf8_lossy(&found.stdout).lines().next().expect("no hook script").to_string();
+
+    let daemon = spawn_daemon_in(&home, env!("CARGO_BIN_EXE_nerd").as_ref(), "xterm-256color", true, &[], &[("NERD_STATE_DIR", env.dir.clone().into_os_string())]);
+    let mut client = connect(&home, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&home, &mut client);
+    assert_eq!(parent(first), daemon.0.id() as i32);
+    update(&env, &mut client, 1);
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    std::fs::write(home.dir.join("say"), format!("rm -f \"$NERD_STATE/$NERD_PANE\"; echo '{{}}' | '{hook}' $1; cat \"$NERD_STATE/$NERD_PANE\"\n")).unwrap();
+    let says = |client: &mut UnixStream, word: &str| answer(&home, client, &format!("sh ~/say {word}; echo $PPID"));
+    assert_eq!(says(&mut client, "working"), format!("working\n{now}"), "{}", daemon_log(&env));
+    go(&mut client, KeyCode::Left);
+    close(&home, &mut client);
+    assert!(wait_reading(&mut client, LEAVES, || gone(first)), "the first broker stays: {}", daemon_log(&env));
+    assert_eq!(parent(now), 1, "nobody nerd runs is its parent now");
+    assert_eq!(says(&mut client, "idle"), format!("idle\n{now}"), "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+#[test]
+fn a_second_update_makes_a_third_broker_and_each_leaves_with_its_own_last_pane() {
+    let env = setup_env("renew-twice");
+    let mut daemon = spawn_daemon(&env);
+    let mut client = connect(&env, 150, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&env, &mut client);
+    update(&env, &mut client, 1);
+    let second = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), second);
+    update(&env, &mut client, 2);
+    let third = renewed(&env, &mut client, 2);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), third);
+    wait_reading(&mut client, Duration::from_secs(3), || false);
+    assert!([first, second, third].iter().all(|b| !gone(*b)), "one left its pane: {}", daemon_log(&env));
+
+    go(&mut client, KeyCode::Left);
+    assert_eq!(broker_here(&env, &mut client), second);
+    close(&env, &mut client);
+    // Not a zombie either: the kernel still finds one.
+    assert!(wait_reading(&mut client, LEAVES, || gone(second)), "the middle one stays: {}", daemon_log(&env));
+    assert!(!gone(first) && !gone(third), "{}", daemon_log(&env));
+    go(&mut client, KeyCode::Right);
+    assert_eq!(broker_here(&env, &mut client), third);
+    go(&mut client, KeyCode::Left);
+    assert_eq!(broker_here(&env, &mut client), first);
+
+    // The server's own child: gone only once the server has reaped it.
+    close(&env, &mut client);
+    assert!(wait_reading(&mut client, LEAVES, || gone(first)), "the first one stays: {} {}", ps("stat", first), daemon_log(&env));
+    assert_eq!(broker_here(&env, &mut client), third);
+    let shell: i32 = answer(&env, &mut client, "echo $$").parse().unwrap();
+    stop_and_wait(&env, &mut daemon);
+    let t = Instant::now();
+    while !(gone(third) && gone(shell)) {
+        assert!(t.elapsed() < Duration::from_secs(10), "the last one outlived the server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+/// Every way a plugin starts, right after an update, before the new broker is there.
+fn plugins_wait_for_the_new_broker(name: &str, protocol: u32) {
+    let env = setup_env(name);
+    let plugin = |name: &str, events: &[&str], more: (&str, serde_json::Value)| {
+        let mut m = test_plugin(name, events, events, "ping");
+        m[more.0] = more.1;
+        install_plugin(&env, name, m)
+    };
+    let badge = plugin("badge", &["pane_opened"], ("badges", serde_json::json!(["tab"])));
+    let viewer = plugin("viewer", &["preview_request"], ("previews", serde_json::json!([{ "extensions": ["xyz"] }])));
+    // The menu's last: the others have no command.
+    let zlazy = plugin("zlazy", &["command"], ("title", "Z".into()));
+    for p in ["badge", "viewer"] {
+        let f = env.dir.join("plugins").join(p).join("plugin.json");
+        let mut m: serde_json::Value = serde_json::from_str(&read(&f)).unwrap();
+        m.as_object_mut().unwrap().remove("commands");
+        std::fs::write(f, m.to_string()).unwrap();
+    }
+    std::fs::write(env.dir.join("a.xyz"), "plain\n").unwrap();
+    let (_daemon, old) = adopt_command_pane(&env, &["/bin/sh"], None, protocol, &[("NERD_BROKER_DELAY_MS", "4000".into())]);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(10)), "no frame: {}", daemon_log(&env));
+    run_last_menu_item(&mut client);
+    wait_reading(&mut client, Duration::from_millis(300), || false);
+    assert!(!daemon_log(&env).contains("of this build starts"), "the command came too late to test the wait: {}", daemon_log(&env));
+    assert!([&badge, &viewer, &zlazy].iter().all(|d| plugin_pid(d).is_none()), "one did not wait: {}", daemon_log(&env));
+
+    let now = renewed(&env, &mut client, 1);
+    let heard = |d: &std::path::Path, what: &str| read(&d.join("events.log")).contains(what);
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || heard(&zlazy, "\"id\":\"ping\"")), "the menu's command was lost: {}", daemon_log(&env));
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || heard(&badge, "\"event\":\"pane_opened\",\"pane\":1")), "{}", daemon_log(&env));
+    split(&mut client);
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || heard(&badge, "\"event\":\"pane_opened\",\"pane\":2")), "{}", daemon_log(&env));
+    key(&mut client, KeyCode::Char('t'), KeyModifiers::ALT);
+    let t = Instant::now();
+    while !heard(&viewer, "a.xyz") {
+        assert!(t.elapsed() < Duration::from_secs(30), "no preview asked for: {}", daemon_log(&env));
+        key(&mut client, KeyCode::Down, KeyModifiers::NONE);
+        wait_reading(&mut client, Duration::from_millis(300), || false);
+    }
+    assert_eq!([&badge, &viewer, &zlazy].map(|d| parent(plugin_pid(d).unwrap())), [now; 3], "not under the new broker, the old one is {}: {}", old.0.id(), daemon_log(&env));
+    assert!(!daemon_log(&env).contains("not started") && !daemon_log(&env).contains("crash"), "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn plugins_asked_for_during_an_update_from_a_build_with_plugins_start_under_the_new_broker() {
+    plugins_wait_for_the_new_broker("renew-plugins-1", 1);
+}
+
+#[test]
+fn plugins_asked_for_during_an_update_from_a_build_before_plugins_start_under_the_new_broker() {
+    plugins_wait_for_the_new_broker("renew-plugins-0", 0);
+}
+
+#[test]
+fn a_pane_of_either_broker_cannot_stop_the_server_not_even_during_a_further_update() {
+    let env = setup_env("renew-inside");
+    let mut daemon = spawn_daemon(&env);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&env, &mut client);
+    update(&env, &mut client, 1);
+    let second = renewed(&env, &mut client, 1);
+    split(&mut client);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nerd"), env.dir.join("n")).unwrap();
+    let stop = "~/n --stop 1 2>&1";
+    let refused = "nerd: refused: stop from inside a pane";
+    assert_eq!((broker_here(&env, &mut client), answer(&env, &mut client, stop).as_str()), (second, refused), "{}", daemon_log(&env));
+    go(&mut client, KeyCode::Left);
+    assert_eq!((broker_here(&env, &mut client), answer(&env, &mut client, stop).as_str()), (first, refused), "{}", daemon_log(&env));
+    close(&env, &mut client);
+    assert!(wait_reading(&mut client, LEAVES, || gone(first)), "{}", daemon_log(&env));
+    assert_eq!((parent(second), answer(&env, &mut client, stop).as_str()), (1, refused), "its broker is launchd's now: {}", daemon_log(&env));
+
+    // A stop every 2 ms: some wait in the socket's queue while the server is replaced, and the new build reads them first.
+    let script = env.dir.join("flood.pl");
+    std::fs::write(&script, "use IO::Socket::UNIX; $SIG{PIPE} = 'IGNORE'; my @open;\nwhile (!-e $ARGV[1]) { my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]); if ($s) { print $s qq(\"Shutdown\"\\n); $s->flush; push @open, $s; shift @open if @open > 60; } select undef, undef, undef, 0.002; }\n").unwrap();
+    let over = env.dir.join("flood-over");
+    type_line(&mut client, "perl ~/flood.pl \"$NERD_SOCKET\" ~/flood-over &");
+    let refusals = |log: &str| log.matches("refused stop from pid").count();
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || refusals(&daemon_log(&env)) > 20), "no flood: {}", daemon_log(&env));
+    update(&env, &mut client, 2);
+    let third = renewed(&env, &mut client, 2);
+    std::fs::write(&over, "").unwrap();
+    let log = daemon_log(&env);
+    let starting = &log[log.rfind(", exec ").unwrap()..log.rfind("server started").unwrap()];
+    assert!(refusals(starting) > 0, "none was judged while the new build started, so nothing was tested: {starting}");
+    assert!(daemon.0.try_wait().unwrap().is_none(), "a pane stopped the server: {log}");
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), third);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_new_broker_that_cannot_start_leaves_everything_to_the_older_one() {
+    let env = setup_env("renew-never");
+    let mut m = test_plugin("slot", &["command"], &["command"], "ping");
+    m["badges"] = serde_json::json!(["tab"]);
+    let data = install_plugin(&env, "slot", m);
+    // A folder that is not empty where the new broker is to connect.
+    std::fs::create_dir_all(env.dir.join("nerd.xsock/held")).unwrap();
+    let (_daemon, old) = adopt_command_pane(&env, &["/bin/sh"], None, 1, &[("NERD_BROKER_RENEW_MS", "300".into())]);
+    let mut client = connect(&env, 120, 30);
+    let mut term = vt100::Parser::new(30, 120, 0);
+    let last = |n: usize| daemon_log(&env).contains(&format!("; try {n} of 5"));
+    let (ok, _) = screen_until(&mut client, &mut term, Duration::from_secs(20), |_| last(5));
+    assert!(ok, "{}", daemon_log(&env));
+    let (_, screen) = screen_until(&mut client, &mut term, Duration::from_secs(2), |_| false);
+    assert!((1..=5).all(last) && daemon_log(&env).matches("the broker of this build did not start: ").count() == 5, "one line a try, and no sixth: {}", daemon_log(&env));
+    assert!(screen.contains("spaces") && !screen.contains("broker") && !screen.contains("did not start"), "the person is told nothing: {screen}");
+
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || daemon_log(&env).contains("plugin slot: connected")), "{}", daemon_log(&env));
+    assert_eq!(parent(plugin_pid(&data).unwrap()), old.0.id() as i32);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), old.0.id() as i32);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_stop_ends_both_brokers_with_all_they_run_and_a_sigterm_ends_neither() {
+    let env = setup_env("renew-stop");
+    let mut m = test_plugin("slot", &["command"], &["command"], "ping");
+    m["badges"] = serde_json::json!(["tab"]);
+    let data = install_plugin(&env, "slot", m);
+    let mut daemon = spawn_daemon(&env);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&env, &mut client);
+    let mut shells = vec![answer(&env, &mut client, "echo $$").parse::<i32>().unwrap()];
+    update(&env, &mut client, 1);
+    let second = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), second);
+    shells.push(answer(&env, &mut client, "echo $$").parse().unwrap());
+
+    for b in [first, second] {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(b), nix::sys::signal::Signal::SIGTERM).unwrap();
+    }
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || daemon_log(&env).contains("a broker had SIGTERM")), "{}", daemon_log(&env));
+    wait_reading(&mut client, Duration::from_secs(1), || false);
+    assert!([first, second].iter().chain(&shells).all(|p| !gone(*p)), "{}", daemon_log(&env));
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), second, "it still opens panes");
+    shells.push(answer(&env, &mut client, "echo $$").parse().unwrap());
+    assert!(wait_reading(&mut client, Duration::from_secs(15), || plugin_pid(&data).is_some_and(|p| parent(p) == second)), "{}", daemon_log(&env));
+    let plugin = plugin_pid(&data).unwrap();
+
+    stop_and_wait(&env, &mut daemon);
+    let t = Instant::now();
+    while ![first, second].iter().chain(&shells).all(|p| gone(*p)) || !group_gone(plugin) {
+        assert!(t.elapsed() < Duration::from_secs(10), "something outlived the server: brokers {first} {second}, shells {shells:?}, plugin {plugin}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_pane_does_not_get_the_new_brokers_token() {
+    let (env, _daemon, _old, mut client) = updated("renew-token", 1, &[]);
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    let told = answer(&env, &mut client, "echo $PPID $NERD_PANE ${NERD_BROKER_TOKEN+token} ${NERD_BROKER_SOCK+socket} ${NERD_BROKER_SERVER+server}");
+    assert_eq!(told, format!("{now} 2"), "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_new_broker_tells_its_token_only_to_the_server_that_asked_for_it() {
+    let env = setup_env("renew-listener");
+    let path = env.dir.join("x.sock");
+    let me = std::process::id();
+    for (server, told) in [(Some(me), "tok\n"), (Some(me + 1), ""), (None, "")] {
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nerd"));
+        cmd.arg("--broker").env("HOME", &env.dir).env("NERD_BROKER_SOCK", &path).env("NERD_BROKER_TOKEN", "tok");
+        cmd.env_remove("NERD_BROKER_SERVER").envs(server.map(|s| ("NERD_BROKER_SERVER", s.to_string())));
+        let mut broker = cmd.stdin(std::process::Stdio::null()).spawn().unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let mut got = [0u8; 4];
+        let n = s.read(&mut got).unwrap();
+        assert_eq!(std::str::from_utf8(&got[..n]).unwrap(), told, "server pid {server:?}, listener {me}");
+        drop(s);
+        let _ = broker.kill();
+        let _ = broker.wait();
+    }
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_second_update_while_the_first_still_starts_its_broker_ends_with_one_new_broker() {
+    let env = setup_env("renew-overtaken");
+    let mut daemon = slow_broker(&env, 1500, &[]);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(15)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&env, &mut client);
+    update(&env, &mut client, 1);
+    assert!(!daemon_log(&env).contains("of this build starts"), "the first renewal was over too soon to overtake: {}", daemon_log(&env));
+    update(&env, &mut client, 2);
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now, "{}", daemon_log(&env));
+    let helpers = || {
+        let out = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,args="]).output().unwrap();
+        let all = String::from_utf8_lossy(&out.stdout).into_owned();
+        all.lines().filter(|l| l.ends_with(" --broker")).filter_map(|l| {
+            let mut w = l.split_whitespace().filter_map(|w| w.parse::<i32>().ok());
+            Some((w.next()?, w.next()?))
+        }).filter(|(_, parent)| *parent == first).map(|(pid, _)| pid).collect::<Vec<_>>()
+    };
+    assert!(wait_reading(&mut client, Duration::from_secs(20), || helpers() == [now]), "left of the first try: {:?}, {}", helpers(), daemon_log(&env));
+    go(&mut client, KeyCode::Left);
+    assert_eq!(broker_here(&env, &mut client), first, "{}", daemon_log(&env));
+    stop_and_wait(&env, &mut daemon);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn when_the_new_broker_dies_the_older_one_serves_until_the_next_update() {
+    let (env, _daemon, old, mut client) = updated("renew-dies", 1, &[("NERD_BROKER_DELAY_MS", "1500".into())]);
+    let was = old.0.id() as i32;
+    let now = renewed(&env, &mut client, 1);
+    // Asked of the new broker, which dies before it answers.
+    split(&mut client);
+    wait_reading(&mut client, Duration::from_millis(300), || false);
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(now), nix::sys::signal::Signal::SIGKILL).unwrap();
+    let failed = "pane 2: failed to launch /bin/sh with 1 argument: the broker did not answer";
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || daemon_log(&env).contains(failed)), "{}", daemon_log(&env));
+    assert!(!daemon_log(&env).contains("can start no more programs"), "{}", daemon_log(&env));
+    assert!(daemon_log(&env).contains(&format!("broker pid {now} ended: pid {was} starts new panes")), "{}", daemon_log(&env));
+
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), was, "{}", daemon_log(&env));
+    close(&env, &mut client);
+    close(&env, &mut client);
+    // With no pane left it is still the only one that can open the next.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    assert_eq!(broker_here(&env, &mut client), was, "{}", daemon_log(&env));
+
+    update(&env, &mut client, 1);
+    let next = renewed(&env, &mut client, 2);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), next, "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_later_try_brings_the_new_broker_and_the_plugins_the_old_one_could_not_run() {
+    let env = setup_env("renew-later");
+    let mut m = test_plugin("slot", &["command"], &["command"], "ping");
+    m["badges"] = serde_json::json!(["tab"]);
+    let data = install_plugin(&env, "slot", m);
+    let blocked = env.dir.join("nerd.xsock");
+    std::fs::create_dir_all(blocked.join("held")).unwrap();
+    let (_daemon, old) = adopt_command_pane(&env, &["/bin/sh"], None, 0, &[("NERD_BROKER_RENEW_MS", "4000".into())]);
+    let mut client = connect(&env, 120, 30);
+    let off = "plugin slot: not started: restart the server to enable plugins";
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || daemon_log(&env).contains("; try 1 of 5") && daemon_log(&env).contains(off)), "{}", daemon_log(&env));
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), old.0.id() as i32, "a pane does not wait for it");
+
+    std::fs::remove_dir_all(&blocked).unwrap();
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now, "{}", daemon_log(&env));
+    assert!(wait_reading(&mut client, Duration::from_secs(15), || daemon_log(&env).contains("plugin slot: connected")), "{}", daemon_log(&env));
+    assert_eq!(parent(plugin_pid(&data).unwrap()), now);
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_release_install_from_before_an_update_still_says_how_it_ended() {
+    let env = setup_env("renew-install");
+    let script = "until [ -e install-go ]; do sleep 0.1; done; printf '{\"Installed\":\"nerd 9.9.9\"}' > release.tmp; mv release.tmp release.json; until [ -e install-end ]; do sleep 0.1; done";
+    let (_daemon, mut old) = adopt_installing(&env, &["/bin/sh"], None, 1, &[], Some(script));
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let now = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), now);
+    go(&mut client, KeyCode::Left);
+    close(&env, &mut client);
+    // A client of its own: only a whole first frame gives the parser the whole screen.
+    let mut client = connect(&env, 120, 30);
+    let mut term = vt100::Parser::new(30, 120, 0);
+    let (_, screen) = screen_until(&mut client, &mut term, Duration::from_secs(4), |_| false);
+    assert!(old.0.try_wait().unwrap().is_none(), "it left with the install under way: {}", daemon_log(&env));
+    assert!(!screen.contains("helper ended"), "{screen}");
+
+    std::fs::write(env.dir.join("install-go"), "").unwrap();
+    let (ok, screen) = screen_until(&mut client, &mut term, Duration::from_secs(10), |s| s.contains("nerd 9.9.9 installed"));
+    assert!(ok, "the answer was lost: {screen}\n{}", daemon_log(&env));
+    assert!(!wait_reading(&mut client, Duration::from_secs(3), || old.0.try_wait().unwrap().is_some()), "it left before the run did: {}", daemon_log(&env));
+    std::fs::write(env.dir.join("install-end"), "").unwrap();
+    assert!(wait_reading(&mut client, LEAVES, || old.0.try_wait().unwrap().is_some()), "it stays: {}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn a_command_pane_from_before_an_update_gets_its_shell_back_from_the_new_broker() {
+    let env = setup_env("renew-reshell");
+    let (_daemon, mut old) = adopt_command_pane(&env, &["/usr/bin/head", "-n", "1"], None, 1, &[]);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let now = renewed(&env, &mut client, 1);
+    type_line(&mut client, "one line and it ends");
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || daemon_log(&env).contains("pane 1: the command left (code 0), the shell is back")), "{}", daemon_log(&env));
+    assert_eq!(answer(&env, &mut client, "echo $NERD_PANE $PPID"), format!("1 {now}"), "{}", daemon_log(&env));
+    assert!(wait_reading(&mut client, LEAVES, || old.0.try_wait().unwrap().is_some()), "the pane kept its old broker: {}", daemon_log(&env));
+    assert_eq!(answer(&env, &mut client, "echo $NERD_PANE $PPID"), format!("1 {now}"), "{}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn after_a_failed_update_both_brokers_and_the_plugins_go_on_and_their_sockets_stay_the_servers() {
+    let env = setup_env("renew-failed");
+    slot_plugin(&env, "slot", serde_json::json!({ "badges": ["tab"] }), "send.jsonl", &[]);
+    let exe = env.dir.join("nerd");
+    std::fs::copy(env!("CARGO_BIN_EXE_nerd"), &exe).unwrap();
+    let daemon = spawn_daemon_without(&env, &exe, "xterm-256color", true, &[]);
+    let mut client = connect(&env, 120, 30);
+    assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
+    let first = broker_here(&env, &mut client);
+    update(&env, &mut client, 1);
+    let second = renewed(&env, &mut client, 1);
+    split(&mut client);
+    assert_eq!(broker_here(&env, &mut client), second);
+    assert!(wait_reading(&mut client, Duration::from_secs(15), || daemon_log(&env).contains("plugin slot: connected")), "{}", daemon_log(&env));
+
+    // The exec finds nothing at the server's own path.
+    std::fs::remove_file(&exe).unwrap();
+    ClientMsg::Update.write_to(&mut client).unwrap();
+    assert!(wait_reading(&mut client, Duration::from_secs(10), || daemon_log(&env).contains("update failed")), "{}", daemon_log(&env));
+    let open = Command::new("/usr/sbin/lsof").args(["+fg", "-a", "-U", "-p", &daemon.0.id().to_string()]).output().unwrap();
+    let open = String::from_utf8_lossy(&open.stdout).into_owned();
+    let sockets: Vec<&str> = open.lines().filter(|l| l.contains(" unix ")).collect();
+    assert!(sockets.len() > 2 && sockets.iter().all(|l| l.contains("CX")), "a later child would get one of these: {open}");
+    assert!(!gone(first) && !gone(second));
+    assert_eq!(broker_here(&env, &mut client), second);
+    go(&mut client, KeyCode::Left);
+    assert_eq!(broker_here(&env, &mut client), first);
+    // Asked for again is enough: `nerd --plugin-exec` is the binary that went.
+    let again = || daemon_log(&env).split_once("update failed").unwrap().1.contains("plugin slot started: runs");
+    assert!(wait_reading(&mut client, Duration::from_secs(5), again), "the plugin stays off: {}", daemon_log(&env));
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
 #[test]
 fn a_command_that_leaves_gives_the_shell_back_and_keeps_the_screen() {
     let env = setup_env("reshell");
-    let _procs = adopt_command_pane(&env, &["/usr/bin/head", "-n", "1"], None);
+    let _procs = adopt_command_pane(&env, &["/usr/bin/head", "-n", "1"], None, 0, &[]);
     let mut client = connect(&env, 80, 24);
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     type_line(&mut client, "AGENT-LINE");
@@ -2094,7 +2658,7 @@ fn a_client_carried_over_with_the_old_timeout_survives_a_long_stop() {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
     // As an update from a build that gave the client socket a 3 s write timeout.
     ours.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
-    let _procs = adopt_command_pane(&env, &["/bin/sh"], Some(&ours));
+    let _procs = adopt_command_pane(&env, &["/bin/sh"], Some(&ours), 0, &[]);
     drop(ours);
     assert!(wait_for(&mut theirs, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     fall_behind(&mut theirs, 5);
@@ -2782,8 +3346,7 @@ fn plugins_start_after_an_update_from_a_broker_too_old_to_launch_them() {
     let mut m = test_plugin("slot", &["command"], &["command"], "ping");
     m["badges"] = serde_json::json!(["tab"]);
     let data = install_plugin(&env, "slot", m);
-    // The older build's handover names no broker protocol: that broker can only open panes.
-    let (_daemon, _broker) = adopt_command_pane(&env, &["/bin/sh"], None);
+    let (_daemon, _broker) = adopt_command_pane(&env, &["/bin/sh"], None, 0, &[]);
     let mut client = connect(&env, 100, 30);
     assert!(wait_for(&mut client, "spaces", Duration::from_secs(5)), "no frame: {}", daemon_log(&env));
     let connected = || daemon_log(&env).matches("plugin slot: connected").count();
@@ -2796,20 +3359,20 @@ fn plugins_start_after_an_update_from_a_broker_too_old_to_launch_them() {
     let heard = || read(&data.join("events.log")).matches("\"id\":\"ping\"").count();
     assert!(wait_reading(&mut client, Duration::from_secs(10), || heard() == 1), "the command did not arrive: {}", daemon_log(&env));
 
-    // The next update drops the helper with its plugins and starts both again.
+    // The next update starts another broker, and the plugin again under it.
     let first = plugin_pid(&data).unwrap();
     update_and_wait(&env, &mut client);
     assert!(wait_reading(&mut client, Duration::from_secs(5), || group_gone(first)), "the plugin outlived the update");
     assert!(wait_reading(&mut client, Duration::from_secs(15), || connected() == 2), "not started again: {}", daemon_log(&env));
 
-    // The helper dying is said, and plugins are off, not waited on, until the next update.
-    let xsock = env.dir.join("nerd.xsock").to_string_lossy().into_owned();
-    let found = Command::new("pgrep").args(["-f", &format!("exec-broker {xsock}")]).output().unwrap();
-    let helper: i32 = String::from_utf8_lossy(&found.stdout).lines().next().expect("the helper runs").trim().parse().unwrap();
+    // Its broker dying is said.
+    let now = renewed(&env, &mut client, 2);
     let orphan = plugin_pid(&data).unwrap();
-    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(helper), nix::sys::signal::Signal::SIGKILL);
-    assert!(wait_reading(&mut client, Duration::from_secs(5), || daemon_log(&env).contains("the broker for plugins ended")), "{}", daemon_log(&env));
-    // A broker killed outright stops nothing, as with the main one: the test cleans up after it.
+    assert_eq!(parent(orphan), now, "{}", daemon_log(&env));
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(now), nix::sys::signal::Signal::SIGKILL);
+    let said = [format!("broker pid {now} ended"), "plugin slot: ended with its broker".into()];
+    assert!(wait_reading(&mut client, Duration::from_secs(5), || said.iter().all(|l| daemon_log(&env).contains(l))), "{}", daemon_log(&env));
+    // A broker killed outright stops nothing: the test cleans up after it.
     let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(orphan), nix::sys::signal::Signal::SIGKILL);
     assert_eq!(saved_panes(&env), Some(1));
     let _ = std::fs::remove_dir_all(&env.dir);
@@ -3332,7 +3895,7 @@ fn a_broker_told_to_terminate_still_opens_panes() {
     let broker = children(&daemon.0.id().to_string(), "[-]-broker$");
     assert!(Command::new("kill").args(["-TERM", &broker]).status().unwrap().success(), "no broker: {broker:?}");
     assert!(wait_reading(&mut client, Duration::from_secs(5), || !children(&broker, "/sh").is_empty()), "no pane: {}", daemon_log(&env));
-    assert!(!daemon_log(&env).contains("broker ended"), "{}", daemon_log(&env));
+    assert!(!daemon_log(&env).contains(&format!("broker pid {broker} ended")), "{}", daemon_log(&env));
     let _ = std::fs::remove_dir_all(&env.dir);
 }
 
@@ -3478,7 +4041,7 @@ fn a_shell_ending_of_a_forced_quit_during_an_update_comes_back_and_its_agent_is_
 fn updates_with_the_broker_gone_and_a_restart_still_resume_the_agent() {
     let mut a = Agent::new("cut-gone", None);
     assert!(Command::new("kill").args(["-KILL", &a.broker]).status().unwrap().success());
-    a.until("broker still there", Duration::from_secs(5), |a| daemon_log(&a.env).contains("broker ended"));
+    a.until("broker still there", Duration::from_secs(5), |a| daemon_log(&a.env).contains(&format!("broker pid {} ended: new panes cannot launch", a.broker)));
     for n in 1..=2 {
         ClientMsg::Update.write_to(&mut a.client).unwrap();
         a.until("no handover", Duration::from_secs(5), |a| daemon_log(&a.env).matches("carried over").count() == n);

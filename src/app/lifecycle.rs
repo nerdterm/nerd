@@ -98,8 +98,8 @@ impl App {
         !self.spaces.is_empty()
     }
 
-    /// Descriptors marked to survive exec, screens dumped for the handover.
-    pub fn handover_panes(&mut self) -> std::io::Result<Vec<crate::session::PaneHandover>> {
+    /// Descriptors marked to survive exec, screens dumped for the handover; `older`: the brokers its file lists so.
+    pub fn handover_panes(&mut self, older: &[std::sync::Arc<crate::broker::Broker>]) -> std::io::Result<Vec<crate::session::PaneHandover>> {
         let dir = crate::session::handover_dump_path(0);
         let dir = dir.parent().expect("dump path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -132,19 +132,21 @@ impl App {
                 cut: p.cut.is_some(),
                 awaited: p.awaited.is_some(),
                 cut_over: p.cut.as_ref().is_some_and(|c| c.over(self.mail.owner_typed.get(&p.id))),
+                broker: crate::broker::place(older, p.pty.broker.as_ref()),
             });
         }
         Ok(out)
     }
 
     /// The counterpart of `restore` after a handover: same processes, same descriptors, screens replayed from the dumps.
-    pub fn adopt(&mut self, h: &crate::session::Handover) -> bool {
+    /// `brokers`: what `broker::adopt` returned.
+    pub fn adopt(&mut self, h: &crate::session::Handover, brokers: &[std::sync::Arc<crate::broker::Broker>]) -> bool {
         self.next_id = self.next_id.max(h.next_id);
         self.signalled(h.signalled_ms_ago);
         self.clients = crate::clients::carry(h.clients.clone(), h.client.map(|c| c.0), crate::clients::now());
         self.rebuild_tabs(&h.snapshot, true, |app, ps| {
             let ph = h.panes.iter().find(|p| p.id == ps.id)?;
-            let mut pty = Pty::adopt(ps.id, ph.fd, ph.pid, ph.cols, ph.rows, app.bell.clone()).ok()?;
+            let mut pty = Pty::adopt(ps.id, ph.fd, ph.pid, ph.cols, ph.rows, app.bell.clone(), crate::broker::placed(brokers, ph.broker)).ok()?;
             pty.wrapped = ph.wrapped;
             // Its exit notice may have gone to the build that handed it over.
             if ph.pid.is_some_and(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) == Err(nix::errno::Errno::ESRCH))
@@ -165,7 +167,7 @@ impl App {
             Some(pane)
         });
         if let Some(run) = h.installing {
-            self.adopt_install(run);
+            self.adopt_install(run, crate::broker::placed(brokers, h.installing_on));
         }
         if h.hooks_since > 0 {
             self.editors.since = self.editors.since.min(h.hooks_since);
@@ -305,9 +307,7 @@ impl App {
             }
         } else if self.pane(id).is_none_or(|p| p.pty.gave_up()) {
             // A pane given up on keeps its id: the shell that came late under it is nobody's.
-            if let Some(b) = crate::broker::handle() {
-                b.kill(id);
-            }
+            crate::broker::drop_late(id);
             return true;
         }
         self.dirty = true;
@@ -316,17 +316,12 @@ impl App {
 
     /// A broker gone, or silent for its whole wait, fails every spawn still waiting on it.
     pub fn tick_spawns(&mut self) -> bool {
-        let (now, gone) = (Instant::now(), crate::broker::gone());
-        let why = if gone { crate::broker::GONE_WHY } else { "the broker did not answer" };
-        let late: Vec<PaneId> = self
-            .all_panes()
-            .filter(|p| p.pty.until().is_some_and(|u| gone || now >= u))
-            .map(|p| p.id)
-            .collect();
+        let (now, why) = (Instant::now(), crate::broker::why_not());
+        let late: Vec<PaneId> = self.all_panes().filter(|p| p.pty.unanswered(now)).map(|p| p.id).collect();
         for id in &late {
             self.spawn_failed(*id, why);
         }
-        let open_late = self.opening.as_ref().and_then(|o| o.pty.as_ref()).and_then(|p| p.until()).is_some_and(|u| gone || now >= u);
+        let open_late = self.opening.as_ref().and_then(|o| o.pty.as_ref()).is_some_and(|p| p.unanswered(now));
         if open_late {
             self.open_failed(why);
         }
@@ -696,6 +691,7 @@ impl App {
     fn fetch_said(&mut self, said: Result<String, String>) {
         let Some(j) = self.plugin_job.as_mut() else { return };
         j.done = Some(said);
+        j.broker = None;
         self.dirty = true;
         if matches!(self.overlay, Overlay::Plugins(_)) {
             return self.plugins_renew();

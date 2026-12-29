@@ -111,6 +111,8 @@ pub struct Job {
     pub exec: usize,
     /// `None` while git runs; then what it said, or why it failed.
     pub done: Option<Result<String, String>>,
+    /// The broker git runs under; None once it is over.
+    pub broker: Option<std::sync::Arc<crate::broker::Broker>>,
 }
 
 impl Job {

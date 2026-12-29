@@ -4,11 +4,13 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::time::Instant;
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 
 use crate::bell::Bell;
+use crate::broker::Broker;
 
 /// Chunks of output a pane may have waiting; a full queue stalls its reader, which throttles the program.
 pub const QUEUE: usize = 64;
@@ -37,6 +39,8 @@ pub struct Pty {
     pub wrapped: bool,
     /// When the last key or paste was written.
     pub typed: Option<std::time::SystemTime>,
+    /// The broker its process runs under; None in tests.
+    pub broker: Option<Arc<Broker>>,
 }
 
 /// A pane the broker has not answered for yet: its threads' channel ends wait for the master.
@@ -101,7 +105,7 @@ fn start(id: usize, master: &std::fs::File, output: SyncSender<Vec<u8>>, input: 
 /// Drop asks the broker to close the master (SIGHUP to the shell) and reap stragglers after a quarter second.
 impl Drop for Pty {
     fn drop(&mut self) {
-        if let Some(b) = crate::broker::handle() {
+        if let Some(b) = &self.broker {
             b.kill(self.id);
         }
     }
@@ -113,7 +117,7 @@ impl Pty {
         let (input, in_rx) = sync_channel(WRITES);
         let until = Instant::now() + crate::broker::spawn_wait();
         let starting = Some(Starting { output: out_tx, input: in_rx, bell, until, exited: false });
-        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false, gave_up: false, typed: None }
+        Self { id, master: None, cols, rows, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting, wrapped: false, gave_up: false, typed: None, broker: None }
     }
 
     /// Asks the broker for the process; the pane takes input at once and gets its master in `attach`.
@@ -147,6 +151,7 @@ impl Pty {
         broker.spawn(id, &argv, cwd, cols, rows, env)?;
         let mut pty = Self::waiting(id, cols, rows, bell);
         pty.wrapped = !iso.is_open();
+        pty.broker = Some(broker);
         Ok(pty)
     }
 
@@ -175,6 +180,11 @@ impl Pty {
             pid = only;
         }
         Some(pid as u32)
+    }
+
+    /// Whether a spawn not yet answered never will be: its broker is gone, or was silent for its whole wait.
+    pub fn unanswered(&self, now: Instant) -> bool {
+        self.until().is_some_and(|u| now >= u || self.broker.as_ref().is_some_and(|b| b.is_gone()))
     }
 
     pub fn starting(&self) -> bool {
@@ -233,6 +243,7 @@ impl Pty {
         cols: u16,
         rows: u16,
         bell: Bell,
+        broker: Option<Arc<Broker>>,
     ) -> std::io::Result<Self> {
         // Restore close-on-exec: only a handover should pass this fd on.
         fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
@@ -240,7 +251,7 @@ impl Pty {
         let (out_tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         start(id, &master, out_tx, in_rx, bell)?;
-        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None })
+        Ok(Self { id, master: Some(master), cols, rows, child_pid, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None, broker })
     }
 
     /// A pane in a test: `master` takes what is written, and the sender plays the reader.
@@ -249,7 +260,7 @@ impl Pty {
         let (tx, output) = sync_channel(QUEUE);
         let (input, in_rx) = sync_channel(WRITES);
         writer(id, master.try_clone().unwrap(), in_rx);
-        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None }, tx)
+        (Self { id, master: Some(master), cols: 80, rows: 24, child_pid: None, output, ended: false, input, stalled: false, replies_dropped: false, starting: None, wrapped: false, gave_up: false, typed: None, broker: None }, tx)
     }
 
     /// The next chunk of output, if one is waiting.
@@ -307,7 +318,7 @@ impl Pty {
         }
         self.cols = cols;
         self.rows = rows;
-        if let Some(b) = crate::broker::handle() {
+        if let Some(b) = &self.broker {
             b.resize(self.id, cols, rows);
         }
     }

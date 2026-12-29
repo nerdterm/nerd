@@ -484,13 +484,16 @@ server's plugin under an older binary has no network at all.
 - **Reload plugins and agents** reads the manifests again and stops running plugins; they start again on next use, slot plugins
   at once.
 - **Update in place.** Plugins are stopped before the new build takes over and start again on first use; those exits
-  are not crashes. When the running broker is from a build before plugins, which only opens panes, the new build asks
-  it for one hidden pane running this build as a second broker, used only for plugins. It connects back once, over a
-  socket in the server's folder (mode 0600) with a one-time token, within 10 s, and only the process whose pid the old
-  broker reported for it is accepted: the token alone is not proof, since a plugin allowed the network could read it
-  and reach the socket. It ends with the server's side at the next update or stop, taking its plugins with it, and a
-  fresh one is started. No pane is closed. Events in the seconds before it connects reach no plugin. If it does not
-  connect, or ends early, plugins stay off until the next update or a restart ("restart the server to enable plugins").
+  are not crashes. The new build asks the running broker for one hidden pane running this build's own broker, which
+  connects back once, over a socket in the server's folder (mode 0600) with a one-time token, within 10 s, and only the
+  process whose pid the older broker reported for it is accepted: the token alone is not proof, since a plugin allowed
+  the network could read it and reach the socket. The new broker in turn answers only the pid of the server that asked
+  for it. From then on it launches every plugin and opens every new pane. The older one keeps the panes it runs, and ends
+  when nothing of it runs; no pane is closed. A plugin asked for before the new broker connects starts after it, and gets
+  the events of that wait. If it does not connect, plugins start under the older broker, and nerd tries again up to four
+  times, a minute apart. An older broker from a build before plugins can only open panes: then plugins are off until a
+  try succeeds, the next update or a restart ("restart the server to enable plugins"). If the new broker ends later, an
+  older one still running takes over until the next update.
 - **Server stop.** Every plugin's process group is killed; nothing is left running.
 
 ## Config

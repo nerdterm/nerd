@@ -90,7 +90,7 @@ fn resume_name(args: &[String]) -> Option<String> {
 /// The daemon, broker and interactive client keep ignoring it: a closed socket must not kill them.
 fn quiet_on_closed_pipe(first: Option<&str>) {
     // --remote writes into ssh's stdin, and a dead ssh must end in a message, not a silent kill.
-    if matches!(first, None | Some("--daemon") | Some("--broker") | Some("--exec-broker") | Some("--resume") | Some("--new") | Some("--remote")) {
+    if matches!(first, None | Some("--daemon") | Some("--broker") | Some("--resume") | Some("--new") | Some("--remote")) {
         return;
     }
     // SAFETY: restoring the default disposition installs no handler.
@@ -114,15 +114,10 @@ fn run() -> std::io::Result<()> {
             log::set_role("server");
             return daemon::run();
         }
-        // Internal: the daemon launches this itself.
+        // Internal: the daemon launches this itself, and after an update has an older broker launch it.
         Some("--broker") => {
             log::set_role("broker");
             return broker::run();
-        }
-        // Internal: after an update, an older broker starts this beside itself for plugins.
-        Some("--exec-broker") => {
-            log::set_role("broker");
-            return broker::run_beside(args.get(1).map(String::as_str).unwrap_or_default());
         }
         Some("--sandbox-selftest") => return sandbox::selftest(),
         // Internal: the broker launches plugins through this.
