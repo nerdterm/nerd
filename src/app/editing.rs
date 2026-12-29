@@ -1102,7 +1102,7 @@ pub(super) mod tests {
         app.screen = Rect::new(0, 0, 160, 40);
         let (ours, theirs) = UnixStream::pair().unwrap();
         ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let pty = Pty::adopt(1, theirs.into_raw_fd(), None, 80, 24, app.bell.clone()).unwrap();
+        let pty = Pty::adopt(1, theirs.into_raw_fd(), None, 80, 24, app.bell.clone(), None).unwrap();
         let pane = Pane::new(1, crate::term::Term::new(80, 24, 100), pty, dir.clone(), shell_argv());
         let tab = Tab { name: None, layout: Layout::new(1), panes: HashMap::from([(1, pane)]), isolation_new: None };
         app.spaces.push(Space { name: None, cwd: dir.clone(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });

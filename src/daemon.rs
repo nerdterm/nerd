@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
@@ -239,6 +240,15 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     let (exit_tx, exits) = channel();
     let (note_tx, notes) = channel();
     let (spawn_tx, spawns) = channel();
+    let wires = crate::broker::Wires { exits: exit_tx, notes: note_tx, spawns: spawn_tx, bell: bell.clone() };
+    // Before any socket accepts: whether a peer is inside a pane is judged by the brokers known.
+    let brokers = match &handover {
+        Some(h) => {
+            let current = crate::session::BrokerRef { fd: h.broker_fd, pid: h.broker_pid, protocol: h.broker_protocol };
+            crate::broker::adopt(&[&h.older[..], &[current]].concat(), &wires)
+        }
+        None => Vec::new(),
+    };
     // Ids continue past the client carried over an in-place update: reusing its id would make
     // the next client's own Detach, sent when it replaces that client, shut the new one down.
     let carried = handover.as_ref().and_then(|h| h.client).map(|c| c.0).unwrap_or(0);
@@ -273,21 +283,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     // Broker before sandbox: Seatbelt is inherited by children, so a helper
     // started after it would leave agents in the panes with no network.
     match &handover {
-        Some(h) => {
-            let beside = note_tx.clone();
-            if let Err(e) = crate::broker::adopt(h.broker_fd, h.broker_pid, h.broker_protocol, exit_tx, note_tx, spawn_tx, bell.clone()) {
-                error(&format!("broker socket did not carry over: {e}, panes will not launch"));
-            } else if h.broker_protocol < 1 {
-                info("plugins: the broker is from an older build; starting one of this build beside it");
-                if let Err(e) = crate::broker::start_beside(beside, bell.clone()) {
-                    warn(&format!("plugins off: the broker for plugins did not start: {e}; {}", crate::plugins::OLD_BROKER));
-                }
-            }
-            // Seatbelt survives exec, no need to sandbox_init again.
-            info("sandbox: inherited from the previous build");
-        }
+        // Seatbelt survives exec, no need to sandbox_init again.
+        Some(_) => info("sandbox: inherited from the previous build"),
         None => {
-            if let Err(e) = crate::broker::start(exit_tx, note_tx, spawn_tx, bell.clone()) {
+            if let Err(e) = crate::broker::start(&wires) {
                 error(&format!("broker failed to start: {e}, panes will not launch"));
             }
             let sandbox = enter_sandbox(cfg.sandbox);
@@ -320,7 +319,7 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
     }
     match &handover {
         Some(h) => {
-            if !app.adopt(h) {
+            if !app.adopt(h, &brokers) {
                 warn("handover: no pane came over");
             }
             app.updated_changes = (!h.from.is_empty()).then(|| crate::changes::since(&h.from));
@@ -334,6 +333,8 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             }
         }
     }
+    // Panes and jobs hold theirs: a broker held here too would never be let go.
+    drop(brokers);
     app.adopt_unsaved();
     app.tell_changed_resume();
     app.mail = crate::app::MailState::open(&crate::mail::path());
@@ -693,6 +694,10 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             redraw |= app.tick_edit();
             redraw |= app.tick_remote();
             app.tick_cfg();
+            // First: plugins that wait for this build's broker are launched the turn it is in.
+            if crate::broker::tick(&wires) {
+                app.plugins.renewed();
+            }
             app.plugins.tick();
             app.tick_release();
             redraw |= app.tick_mail();
@@ -715,14 +720,12 @@ fn serve(started: &mut bool) -> std::io::Result<()> {
             loop {
                 // A pane with no master yet cannot cross over: its answer is waited for, or it fails.
                 while let Some(until) = app.spawn_wait() {
-                    match spawns.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    // In slices: one whose own broker is gone fails at once, whatever the others wait for.
+                    match spawns.recv_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(50))) {
                         Ok(s) => {
                             app.spawned(s);
                         }
                         Err(_) => {
-                            if !crate::broker::gone() {
-                                std::thread::sleep(until.saturating_duration_since(Instant::now()));
-                            }
                             app.tick_spawns();
                         }
                     }
@@ -923,11 +926,9 @@ fn pane_keeps(app: &App, procs: &[crate::detect::Proc]) -> Option<&'static str> 
     None
 }
 
-/// Every pane's process, the file block's editors included, goes to `kill`.
-fn end_panes(app: &App, mut kill: impl FnMut(crate::layout::PaneId)) {
-    for p in app.all_panes() {
-        kill(p.id);
-    }
+/// Every pane, the file block's editors included, goes to `kill`.
+fn end_panes(app: &App, kill: impl FnMut(&crate::app::Pane)) {
+    app.all_panes().for_each(kill);
 }
 
 /// Ends a server nothing was done in and leaves nothing of it: no screen dump, no snapshot, no folder.
@@ -937,9 +938,11 @@ fn discard(app: &mut App, id: &str) -> bool {
         error("discard: the session saver did not stop within 5 s; stopping as usual");
         return false;
     }
-    if let Some(b) = crate::broker::handle() {
-        end_panes(app, |id| b.kill(id));
-    }
+    end_panes(app, |p| {
+        if let Some(b) = &p.pty.broker {
+            b.kill(p.id);
+        }
+    });
     app.plugins.stop_all();
     crate::isolation::remove_shared();
     let dir = crate::session::instances_dir().join(id);
@@ -1111,20 +1114,26 @@ fn file_id(p: &std::path::Path) -> Option<(u64, u64)> {
 fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> std::io::Error {
     let mut inherited = Vec::new();
     let mut go = || -> std::io::Result<std::io::Error> {
-        let Some(broker) = crate::broker::handle() else {
+        // One copy of the list: places in `older` must mean the same throughout.
+        let mut older = crate::broker::all();
+        let Some(broker) = crate::broker::current(&older) else {
             return Err(std::io::Error::other("no broker to hand over"));
         };
-        let panes = app.handover_panes()?;
-        let broker_fd = broker.export_fd()?;
+        older.retain(|b| !Arc::ptr_eq(b, &broker));
+        let mut handed = |b: &crate::broker::Broker| b.export_fd().inspect(|fd| inherited.push(*fd));
+        let broker_fd = handed(&broker)?;
+        let refs = older.iter().map(|b| Ok(crate::session::BrokerRef { fd: handed(b)?, pid: b.pid, protocol: b.protocol })).collect::<std::io::Result<_>>()?;
+        let panes = app.handover_panes(&older)?;
         nix::fcntl::fcntl(listener_fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()))?;
         let client = sink.export_fd().map(|fd| (current, fd, app.screen.width, app.screen.height, app.caps.mux));
-        inherited.extend(panes.iter().map(|p| p.fd).chain(panes.iter().filter_map(|p| p.channel)).chain([broker_fd, listener_fd]).chain(client.map(|c| c.1)));
+        inherited.extend(panes.iter().map(|p| p.fd).chain(panes.iter().filter_map(|p| p.channel)).chain([listener_fd]).chain(client.map(|c| c.1)));
         let h = crate::session::Handover {
             snapshot: app.snapshot(),
             panes,
             broker_fd,
-            broker_pid: crate::broker::pid(),
-            broker_protocol: crate::broker::protocol(),
+            broker_pid: broker.pid,
+            broker_protocol: broker.protocol,
+            older: refs,
             listener_fd,
             client,
             caps: app.caps.clone(),
@@ -1132,8 +1141,8 @@ fn handover_exec(app: &mut App, sink: &Sink, listener_fd: i32, current: u64) -> 
             next_id: app.next_id,
             from: crate::version_line(),
             hooks_since: app.hooks_since(),
-            // A helper beside an older broker ends with this build, and its runs with it.
-            installing: app.installing().filter(|_| crate::broker::protocol() >= 1),
+            installing: app.installing(),
+            installing_on: crate::broker::place(&older, app.release_broker.as_ref()),
             signalled_ms_ago: app.signalled_ms_ago(),
         };
         crate::session::write_handover(&h)?;
@@ -1231,7 +1240,8 @@ mod tests {
         pty.child_pid = Some(sleeper.id());
         let tab = Tab { name: None, layout: crate::layout::Layout::new(1), panes: [(1, pane(1, pty))].into(), isolation_new: None };
         app.spaces.push(Space { name: None, cwd: "/".into(), tabs: vec![tab], active_tab: 0, isolation_new: None, files: Default::default() });
-        let procs = crate::detect::procs().unwrap();
+        // macOS can hold ps back for most of a minute; each call waits 2 s for the same answer.
+        let procs = (0..60).find_map(|_| crate::detect::procs()).unwrap();
         assert_eq!(super::pane_keeps(&app, &procs), None, "a shell with nothing below it keeps nothing");
         assert_eq!(super::pane_keeps(&app, &[]), Some("the process table does not have a pane's shell"), "not known, so kept");
         app.spaces[0].files.editors.panes.insert(5, pane(5, crate::pty::Pty::waiting(5, 80, 24, app.bell.clone())));
@@ -1240,7 +1250,7 @@ mod tests {
         app.spaces[0].tabs[0].panes.get_mut(&1).unwrap().pty.give_up().unwrap();
         assert_eq!(super::pane_keeps(&app, &procs), Some("a pane whose shell did not start is kept for its space's editors"), "the true reason");
         let mut ended = Vec::new();
-        super::end_panes(&app, |id| ended.push(id));
+        super::end_panes(&app, |p| ended.push(p.id));
         ended.sort();
         assert_eq!(ended, [1, 5], "a discard ends the block's editor too");
         let _ = sleeper.kill();

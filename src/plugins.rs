@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::agents::{Manifest, Network};
-use crate::broker::ExecNote;
+use crate::broker::{Broker, ExecNote};
 use crate::log::{error, info, warn};
 use crate::proto::{ClientMsg, PluginMsg};
 use crate::transport::{Inbound, Inbox};
@@ -25,7 +25,7 @@ const CRASH_WINDOW: Duration = Duration::from_secs(180);
 /// Events held for a plugin still starting; past this the oldest are dropped.
 const QUEUE: usize = 256;
 /// The `how` of a plugin whose broker went, not the plugin itself.
-pub const BROKER_ENDED: &str = "the broker for plugins ended";
+pub const BROKER_ENDED: &str = "its broker ended";
 pub const OLD_BROKER: &str = "restart the server to enable plugins";
 
 /// A launched plugin: `pid` is its proof of role `plugin`, set when the broker answers and dropped when it says the process left.
@@ -59,7 +59,7 @@ pub fn exited(exec: usize) {
 }
 
 fn descends(pid: i32, from: i32) -> bool {
-    pid == from || crate::transport::inside(pid, from, crate::transport::parent_pid) == Some(true)
+    pid == from || crate::transport::inside(pid, &[from], crate::transport::parent_pid) == Some(true)
 }
 
 fn proven(name: &str, pid: i32) -> bool {
@@ -822,6 +822,10 @@ impl Conn {
 
 struct Run {
     exec: usize,
+    /// What to launch, until a broker is asked to.
+    ask: Option<Ask>,
+    /// The broker it runs on; None until then, and in tests.
+    broker: Option<Arc<Broker>>,
     /// When the broker had started it. None until then: how long it waits its turn is not the plugin's doing.
     since: Option<Instant>,
     conn: Option<Conn>,
@@ -830,6 +834,17 @@ struct Run {
     stopping: bool,
     /// It connected once, so the handshake clock no longer applies.
     greeted: bool,
+}
+
+/// A start made while the first try for this build's broker is under way: launched once that is over.
+struct Ask {
+    exe: String,
+    /// The plugin's program and its arguments, for `exe --plugin-exec`.
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    dir: PathBuf,
+    /// For the log.
+    said: String,
 }
 
 /// The loop's view of every plugin; each starts on first use.
@@ -912,10 +927,7 @@ impl Plugins {
         if self.disabled.contains(&m.name) {
             return Err(format!("plugin {} is off after {CRASHES} crashes; Reload plugins and agents turns it back on", m.name));
         }
-        if crate::broker::exec_coming() {
-            return Err(format!("plugin {} is starting; choose it again in a moment", m.name));
-        }
-        let broker = crate::broker::exec_handle().ok_or(OLD_BROKER)?;
+        let broker = if crate::broker::holding() { None } else { Some(crate::broker::exec_handle().ok_or(OLD_BROKER)?) };
         if !BOUND.load(std::sync::atomic::Ordering::SeqCst) {
             let why = format!("plugin {} not started: this server's plugin socket did not bind", m.name);
             crate::log::warn_limited("plugin socket unbound", &why);
@@ -924,7 +936,7 @@ impl Plugins {
         let (Some(exec), Some(dir)) = (&m.exec, &m.dir) else { return Err(format!("plugin {} has nothing to run", m.name)) };
         let data = real_data_dir(&m.name).map_err(|e| format!("plugin {}: data folder: {e}", m.name))?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let argv = [exe.to_string_lossy().into_owned(), "--plugin-exec".into(), m.program.to_string_lossy().into_owned()].into_iter().chain(exec.args.iter().cloned()).collect();
+        let argv = std::iter::once(m.program.to_string_lossy().into_owned()).chain(exec.args.iter().cloned()).collect();
         let data_s = canon(&data).to_string_lossy().into_owned();
         let mut env = vec![
             ("NERD_PLUGIN_PROFILE".into(), m.profile.clone()),
@@ -938,16 +950,40 @@ impl Plugins {
         if let Network::Internet { hosts, ports } = &m.permissions.network {
             env.push(("NERD_PLUGIN_NET".into(), crate::proxy::Net::env(hosts, ports)));
         }
-        let id = self.next;
-        self.next += 1;
-        proofs().push(Proof { exec: id, name: m.name.clone(), pid: None });
-        if let Err(e) = broker.exec(id, argv, env, dir.to_path_buf()) {
-            exited(id);
-            return Err(format!("plugin {}: the broker did not take it: {e}", m.name));
+        self.make(&m.name, Ask { exe: exe.to_string_lossy().into_owned(), argv, env, dir: dir.to_path_buf(), said: format!("runs {}, network {}", m.program.display(), m.permissions.network.said()) });
+        broker.map_or(Ok(()), |b| self.launch(&m.name, b))
+    }
+
+    /// Its run and its proof, before any broker has it: from here on its events queue.
+    fn make(&mut self, name: &str, ask: Ask) {
+        let exec = self.take_id();
+        proofs().push(Proof { exec, name: name.into(), pid: None });
+        self.runs.insert(name.into(), Run { exec, ask: Some(ask), broker: None, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
+    }
+
+    /// Asks `broker` for a run `start` made; one it does not take is forgotten.
+    fn launch(&mut self, name: &str, broker: Arc<Broker>) -> Result<(), String> {
+        let Some((run, ask)) = self.runs.get_mut(name).and_then(|r| r.ask.take().map(|a| (r, a))) else { return Ok(()) };
+        let argv = [ask.exe, "--plugin-exec".into()].into_iter().chain(ask.argv).collect();
+        if let Err(e) = broker.exec(run.exec, argv, ask.env, ask.dir) {
+            self.forget(name);
+            return Err(format!("plugin {name}: the broker did not take it: {e}"));
         }
-        info(&format!("plugin {} started: runs {}, network {}", m.name, m.program.display(), m.permissions.network.said()));
-        self.runs.insert(m.name.clone(), Run { exec: id, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
+        run.broker = Some(broker);
+        info(&format!("plugin {name} started: {}", ask.said));
         Ok(())
+    }
+
+    /// A run no broker has: no exit notice will come for it.
+    fn forget(&mut self, name: &str) {
+        if let Some(run) = self.runs.remove(name) {
+            exited(run.exec);
+        }
+    }
+
+    /// A new broker came in: a slot plugin the one before could not start gets another try.
+    pub fn renewed(&mut self) {
+        self.tried.clear();
     }
 
     /// An id for another process the broker runs, from the plugins' own count so no note is taken for the other's.
@@ -991,7 +1027,7 @@ impl Plugins {
                     info(&format!("plugin {name}: stopped"));
                 } else {
                     match how.as_deref() {
-                        Some(BROKER_ENDED) => warn(&format!("plugin {name}: ended with the broker for plugins")),
+                        Some(BROKER_ENDED) => warn(&format!("plugin {name}: ended with its broker")),
                         how => warn(&format!("plugin {name}: exited on its own ({})", how.unwrap_or("an older broker does not say how"))),
                     }
                     self.crashed(&name);
@@ -1046,7 +1082,7 @@ impl Plugins {
         self.slots.clear(name);
         // Not marked as nerd's stop: whether it leaves by itself or is ended here, its exit counts as a crash.
         if !run.stopping
-            && let Some(b) = crate::broker::exec_handle()
+            && let Some(b) = &run.broker
         {
             b.stop_exec(run.exec);
         }
@@ -1059,11 +1095,13 @@ impl Plugins {
 
     fn stop(&mut self, name: &str) {
         self.slots.clear(name);
-        if let Some(run) = self.runs.get_mut(name).filter(|r| !r.stopping) {
-            run.stopping = true;
-            if let Some(b) = crate::broker::exec_handle() {
-                b.stop_exec(run.exec);
-            }
+        let Some(run) = self.runs.get_mut(name).filter(|r| !r.stopping) else { return };
+        if run.ask.is_some() {
+            return self.forget(name);
+        }
+        run.stopping = true;
+        if let Some(b) = &run.broker {
+            b.stop_exec(run.exec);
         }
     }
 
@@ -1080,13 +1118,11 @@ impl Plugins {
     pub fn state_of(&self, name: &str) -> &'static str {
         if self.disabled.contains(name) {
             "off after crashes"
-        } else if self.runs.contains_key(name) {
-            "running"
-        } else if crate::broker::exec_coming() {
-            "starting"
+        } else if let Some(run) = self.runs.get(name) {
+            if run.ask.is_some() { "starting" } else { "running" }
         } else if crate::broker::handle().is_some() && crate::broker::exec_handle().is_none() {
-            // Only when the broker of this build beside the old one did not come up.
-            "needs a server restart"
+            // A broker too old to run plugins: only until this build's is in.
+            if crate::broker::holding() { "starting" } else { "needs a server restart" }
         } else {
             "not started"
         }
@@ -1112,9 +1148,6 @@ impl Plugins {
 
     /// Plugins that declare a slot run while the server does: started here, and again once a stop or crash has ended them.
     fn start_slots(&mut self) {
-        if crate::broker::exec_coming() {
-            return;
-        }
         let all = crate::agents::all();
         for m in all.iter().filter(|m| m.exec.is_some() && (!m.badges.is_empty() || !m.segments.is_empty() || !m.previews.is_empty() || !m.panels.is_empty())) {
             if self.runs.contains_key(&m.name) || self.disabled.contains(&m.name) || self.tried.contains(&m.name) {
@@ -1137,8 +1170,25 @@ impl Plugins {
         }
     }
 
-    /// Kills a plugin that did not `Connect` in time; that counts as a crash.
+    /// Launches what waited for this build's broker, on the older one if it did not come; kills a plugin that did not
+    /// `Connect` in time, which counts as a crash.
     pub fn tick(&mut self) {
+        if !crate::broker::holding() {
+            let waiting: Vec<String> = self.runs.iter().filter(|(_, r)| r.ask.is_some()).map(|(n, _)| n.clone()).collect();
+            for name in waiting {
+                let launched = match crate::broker::exec_handle() {
+                    Some(b) => self.launch(&name, b),
+                    None => {
+                        self.forget(&name);
+                        Err(OLD_BROKER.into())
+                    }
+                };
+                if let Err(e) = launched {
+                    warn(&format!("plugin {name}: not started: {e}"));
+                    self.tried.insert(name);
+                }
+            }
+        }
         if self.autostart {
             self.start_slots();
         }
@@ -1301,7 +1351,7 @@ mod tests {
     fn a_plugin_waiting_for_the_broker_is_not_late_and_its_time_runs_from_its_start() {
         let long_ago = Instant::now().checked_sub(START).unwrap();
         let mut p = Plugins::default();
-        p.runs.insert("slow".into(), Run { exec: 7, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
+        p.runs.insert("slow".into(), Run { exec: 7, ask: None, broker: None, since: None, conn: None, queue: VecDeque::new(), stopping: false, greeted: false });
         p.tick();
         assert!(!p.runs["slow"].stopping && p.crashes.is_empty(), "it has not started yet");
         p.note(ExecNote::Started { id: 7, pid: 1 });
@@ -1316,6 +1366,25 @@ mod tests {
         let mut said = String::new();
         let _ = std::io::Read::read_to_string(&mut theirs, &mut said);
         assert!(said.contains("is being stopped") && !said.contains("already connected"), "{said}");
+    }
+
+    #[test]
+    fn a_plugin_that_waits_for_its_broker_can_be_stopped_and_started_again() {
+        let ask = || Ask { exe: "x".into(), argv: Vec::new(), env: Vec::new(), dir: "/".into(), said: String::new() };
+        let proof = || proofs().iter().any(|p| p.name == "waits-test");
+        let mut p = Plugins::default();
+        p.make("waits-test", ask());
+        assert_eq!((p.state_of("waits-test"), proof()), ("starting", true));
+        p.stop("waits-test");
+        assert!(p.runs.is_empty() && !proof(), "no exit notice will come for it");
+        p.make("waits-test", ask());
+        assert!(p.launch("waits-test", crate::broker::ended_for_test()).is_err());
+        assert!(p.runs.is_empty() && !proof(), "a broker that did not take it");
+        p.make("waits-test", ask());
+        p.tick();
+        assert!(p.runs.is_empty() && !proof() && p.tried.contains("waits-test") && p.crashes.is_empty(), "the wait is over and no broker runs plugins");
+        p.renewed();
+        assert!(p.tried.is_empty(), "a new broker is another try");
     }
 
     #[test]

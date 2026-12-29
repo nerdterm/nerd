@@ -147,6 +147,21 @@ pub struct PaneHandover {
     /// The snapshot's session is one a restore still waits for: its agent has not been seen yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaited: bool,
+    /// The broker it runs on, by its place in `Handover::older`; None: the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<usize>,
+}
+
+/// A broker as an Update hands it over; -1 for a socket that did not carry over.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct BrokerRef {
+    pub fd: i32,
+    /// 0 from an older build: the daemon's own pid stands in.
+    #[serde(default)]
+    pub pid: i32,
+    /// 0 from an older build, whose broker cannot launch plugins.
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 /// A file a block editor holds, as the time-of-change check last saw it.
@@ -167,13 +182,15 @@ pub struct Look {
 pub struct Handover {
     pub snapshot: WorkspaceSnapshot,
     pub panes: Vec<PaneHandover>,
+    /// The current broker, as `BrokerRef`: flat, where every build before `older` reads its only one.
     pub broker_fd: i32,
-    /// 0 from an older build: the daemon's own pid stands in.
     #[serde(default)]
     pub broker_pid: i32,
-    /// The adopted broker's protocol, handed on unchanged: 0 from an older build, whose broker cannot launch plugins.
     #[serde(default)]
     pub broker_protocol: u32,
+    /// The brokers that still run something from before an earlier update, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older: Vec<BrokerRef>,
     pub listener_fd: i32,
     /// (client id, fd, cols, rows, mux) of the attached client, if any.
     pub client: Option<(u64, i32, u16, u16, bool)>,
@@ -182,7 +199,7 @@ pub struct Handover {
     pub caps: crate::proto::ClientCaps,
     #[serde(default)]
     pub clients: Vec<crate::clients::ClientRecord>,
-    /// The adopted broker may still answer for ids handed out before, so they are never reused; 0 from an older build.
+    /// An adopted broker may still answer for ids handed out before, so they are never reused; 0 from an older build.
     #[serde(default)]
     pub next_id: PaneId,
     /// The build that wrote it, as `nerd --version` prints it; empty from an older build.
@@ -191,9 +208,12 @@ pub struct Handover {
     /// Unix seconds the first server of this run started: a hook call that ended before is no news to an editor; 0 from an older build.
     #[serde(default)]
     pub hooks_since: u64,
-    /// A release install the adopted broker runs: its exec id, and whether Homebrew does it.
+    /// A release install an adopted broker runs: its exec id, and whether Homebrew does it.
     #[serde(default)]
     pub installing: Option<(usize, bool)>,
+    /// The broker it runs on, by its place in `older`; None: the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing_on: Option<usize>,
     /// Milliseconds since a forced quit's signal came: a shell that ends of it during the update keeps its pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signalled_ms_ago: Option<u64>,
@@ -264,7 +284,7 @@ pub fn esock_path() -> PathBuf {
     socket_path().with_extension("esock")
 }
 
-/// Where the broker for plugins connects back once, after an update from an older broker.
+/// Where this build's broker connects back once, after an update.
 pub fn exec_socket_path() -> PathBuf {
     socket_path().with_extension("xsock")
 }
@@ -648,6 +668,7 @@ pub(crate) mod tests {
             broker_fd: 3,
             broker_pid: 4321,
             broker_protocol: 1,
+            older: Vec::new(),
             listener_fd: 4,
             client: Some((1, 5, 80, 24, false)),
             caps: crate::proto::ClientCaps {
@@ -670,7 +691,7 @@ pub(crate) mod tests {
             next_id: 1,
             from: "nerd 0.6.0 (abc1234, 2026-09-30 22:25)".into(),
             hooks_since: 0,
-            installing: None, signalled_ms_ago: None,
+            installing: None, installing_on: None, signalled_ms_ago: None,
         };
         let mut v = serde_json::to_value(&h).unwrap();
         for key in ["graphics", "terminal", "opened_by_nerd", "dark", "clients", "bye", "connects", "reattach", "machine"] {
@@ -1097,7 +1118,7 @@ pub(crate) mod tests {
     }
 
     fn golden_handover() -> Handover {
-        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new(), cut: false, cut_over: false, awaited: false };
+        let ph = |id, fd, unseen| PaneHandover { id, fd, pid: Some(4000 + id as u32), cols: 100, rows: 30, scroll: 0, alive: true, changed_ms_ago: Some(1500), unseen, wrapped: false, channel: None, channel_next: 0, wrote: Vec::new(), looks: Vec::new(), cut: false, cut_over: false, awaited: false, broker: None };
         let record = crate::clients::ClientRecord { id: 1, since: 1_700_000_000, host: Some("MacBook-Air".into()), program: Some("Ghostty".into()), ended: Some((1_700_000_100, crate::clients::End::TakenOver)) };
         Handover {
             snapshot: golden_workspace(),
@@ -1105,6 +1126,7 @@ pub(crate) mod tests {
             broker_fd: 3,
             broker_pid: 4321,
             broker_protocol: 1,
+            older: Vec::new(),
             listener_fd: 4,
             client: Some((2, 5, 100, 30, false)),
             caps: crate::proto::ClientCaps {
@@ -1127,7 +1149,7 @@ pub(crate) mod tests {
             next_id: 3,
             from: String::new(),
             hooks_since: 0,
-            installing: Some((77, true)), signalled_ms_ago: None,
+            installing: Some((77, true)), installing_on: None, signalled_ms_ago: None,
         }
     }
 
@@ -1146,7 +1168,8 @@ pub(crate) mod tests {
         assert_eq!((h.caps.opened_by_nerd, h.caps.dark, h.caps.reattach.as_deref()), (true, Some(true), Some("nerd --remote studio 1")));
         assert_eq!((h.broker_fd, h.listener_fd, h.client), (3, 4, Some((2, 5, 100, 30, false))));
         assert_eq!(h.broker_pid, 0, "128de23 did not record the broker: the daemon's own pid stands in");
-        assert_eq!(h.broker_protocol, 0, "its broker cannot launch plugins: they stay off until a restart");
+        assert_eq!(h.broker_protocol, 0, "its broker cannot launch plugins");
+        assert!(h.older.is_empty() && h.installing_on.is_none() && h.panes.iter().all(|p| p.broker.is_none()), "its only broker is the current one");
         assert_eq!(h.caps.terminal.as_deref(), Some(Path::new("/Applications/Ghostty.app")));
         assert_eq!(h.panes.iter().map(|p| (p.id, p.fd, p.pid, p.alive, p.unseen)).collect::<Vec<_>>(), [(1, 7, Some(4001), true, false), (2, 8, Some(4002), true, true)]);
         assert_eq!(h.panes[0].changed_ms_ago, Some(1500));
@@ -1174,6 +1197,22 @@ pub(crate) mod tests {
         assert_eq!(h.installing, Some((77, true)), "a running install survives a handover");
         assert!(h.caps.switches, "a client that switches servers still does after an update");
         assert!(h.caps.command_keys, "a client that sends Command keys still may after an update");
+    }
+
+    #[test]
+    fn older_brokers_and_who_runs_on_them_survive_a_handover() {
+        let mut h = golden_handover();
+        let v = serde_json::to_value(&h).unwrap();
+        assert!(["older", "installing_on"].iter().all(|k| v.get(k).is_none()) && v["panes"][0].get("broker").is_none(), "with one broker the file is as 1.2.0 wrote it");
+        let back: Handover = serde_json::from_value(v).unwrap();
+        assert_eq!((back.older.len(), back.broker_fd, back.broker_pid, back.broker_protocol), (0, 3, 4321, 1));
+
+        h.older = vec![BrokerRef { fd: 9, pid: 4000, protocol: 0 }, BrokerRef { fd: -1, pid: 4100, protocol: 1 }];
+        h.installing_on = Some(1);
+        h.panes[0].broker = Some(0);
+        let back: Handover = serde_json::from_slice(&serde_json::to_vec(&h).unwrap()).unwrap();
+        assert_eq!(back.older, h.older);
+        assert_eq!((back.installing_on, back.panes[0].broker, back.panes[1].broker), (Some(1), Some(0), None));
     }
 
     #[test]

@@ -64,8 +64,9 @@ impl App {
     }
 
     /// The counterpart of `installing` after the handover.
-    pub(super) fn adopt_install(&mut self, (id, brew): (usize, bool)) {
+    pub(super) fn adopt_install(&mut self, (id, brew): (usize, bool), broker: Option<std::sync::Arc<crate::broker::Broker>>) {
         self.release_job = Some((id, ReleaseAsk::Install));
+        self.release_broker = broker;
         self.release_brew = brew;
         self.release_unheard = true;
         self.stand_release();
@@ -82,7 +83,7 @@ impl App {
         } else {
             return;
         };
-        self.release_job = None;
+        (self.release_job, self.release_broker) = (None, None);
         self.release_said(said, ask);
     }
 
@@ -108,12 +109,13 @@ impl App {
             argv.push("--install".into());
         }
         argv.push("--window".into());
-        match (crate::broker::handle(), crate::broker::exec_handle()) {
-            (Some(_), _) if crate::broker::exec_coming() => Err("nerd's helper is starting; try again in a moment".to_string()),
+        self.release_broker = match (crate::broker::handle(), crate::broker::exec_handle()) {
+            (_, Some(b)) => b.exec(exec, argv, vec![("NERD_INSTANCE".into(), crate::session::instance_name())], crate::paths::home().unwrap_or_default()).map(|()| Some(b)).map_err(|e| format!("the broker did not take it: {e}")),
+            (Some(_), None) if crate::broker::gone() => Err(format!("the broker did not take it: {}", crate::broker::GONE_WHY)),
+            (Some(_), None) if crate::broker::holding() => Err("nerd's helper is starting; try again in a moment".to_string()),
             (Some(_), None) => Err("this server's helper is from an older build: restart the server to check for releases".into()),
-            (Some(_), Some(b)) => b.exec(exec, argv, vec![("NERD_INSTANCE".into(), crate::session::instance_name())], crate::paths::home().unwrap_or_default()).map_err(|e| format!("the broker did not take it: {e}")),
             // Tests run with no broker: the job stays as started.
-            (None, _) if cfg!(test) => Ok(()),
+            (None, _) if cfg!(test) => Ok(None),
             (None, _) => Err("no broker to ask GitHub through".into()),
         }?;
         Ok(exec)
@@ -129,7 +131,7 @@ impl App {
             ExecNote::Failed { message, .. } => Said::Failed(format!("the check did not start: {message}")),
             ExecNote::Exited { .. } => crate::release::take_said(),
         };
-        self.release_job = None;
+        (self.release_job, self.release_broker) = (None, None);
         self.release_said(said, ask);
         true
     }
@@ -295,8 +297,7 @@ impl App {
         if self.release_ask && !self.overlay.is_open() {
             self.offer_release_check();
         }
-        // Beside a broker too old to run it, the helper that does tells its runs' end itself.
-        self.settle_release(crate::broker::protocol() >= 1 && crate::broker::gone());
+        self.settle_release(self.release_broker.as_ref().is_some_and(|b| b.is_gone()));
         // Not under an open release window: a run in flight would refuse its install button.
         let window = matches!(self.overlay, Overlay::Confirm(_, Pending::ReleaseInstall(_)));
         if self.release_at.elapsed() < RELEASE_EVERY || self.release_job.is_some() || window {

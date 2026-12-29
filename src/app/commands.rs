@@ -966,7 +966,9 @@ impl App {
                         self.plugins_overlay()
                     }
                     Act::Cancel => {
-                        if let (Some(j), Some(b)) = (self.plugin_job.take(), crate::broker::exec_handle()) {
+                        if let Some(j) = self.plugin_job.take()
+                            && let Some(b) = j.broker
+                        {
                             b.stop_exec(j.exec);
                         }
                         let mut w = w;
@@ -1322,14 +1324,16 @@ impl App {
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "nerd".into());
         let argv = std::iter::once(exe).chain(args.iter().map(|a| a.to_string())).chain(["--window".into()]).collect();
         let started = match (crate::broker::handle(), crate::broker::exec_handle()) {
-            (Some(_), _) if crate::broker::exec_coming() => Err("plugins are starting; try again in a moment".to_string()),
+            (_, Some(b)) => b.exec(exec, argv, Vec::new(), crate::paths::home().unwrap_or_default()).map(|()| Some(b)).map_err(|e| format!("the broker did not take it: {e}")),
+            (Some(_), None) if crate::broker::gone() => Err(format!("the broker did not take it: {}", crate::broker::GONE_WHY)),
+            (Some(_), None) if crate::broker::holding() => Err("plugins are starting; try again in a moment".to_string()),
             (Some(_), None) => Err(crate::plugins::OLD_BROKER.to_string()),
-            (Some(_), Some(b)) => b.exec(exec, argv, Vec::new(), crate::paths::home().unwrap_or_default()).map_err(|e| format!("the broker did not take it: {e}")),
             // Tests run with no broker: the job stays as started.
-            (None, _) if cfg!(test) => Ok(()),
+            (None, _) if cfg!(test) => Ok(None),
             (None, _) => Err("no broker to run git".into()),
         };
-        self.plugin_job = Some(crate::plugin_list::Job { act, name, exec, done: started.err().map(Err) });
+        let (broker, done) = started.map_or_else(|e| (None, Some(Err(e))), |b| (b, None));
+        self.plugin_job = Some(crate::plugin_list::Job { act, name, exec, done, broker });
     }
 
     /// A new tab in this space running `argv`.

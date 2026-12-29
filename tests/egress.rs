@@ -19,7 +19,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/client.rs", "list_remote", "spawn", "ssh", "ssh", "lists the servers on the host you named"),
     ("src/client.rs", "spawn_relay", "spawn", "ssh", "ssh", "carries the session to the host you named"),
     // plugin-network: a plugin you approved, inside its own sandbox.
-    ("src/plugins.rs", "start", "broker-exec", "broker --plugin-exec", "plugin-network", "starts a plugin through the broker"),
+    ("src/plugins.rs", "launch", "broker-exec", "broker --plugin-exec", "plugin-network", "starts a plugin through the broker"),
     ("src/plugins.rs", "exec_main", "spawn", "program", "plugin-network", "becomes the plugin once its profile is applied"),
     ("src/plugins.rs", "exec_main", "syscall", "nix :: unistd :: fork", "plugin-network", "forks the plugin off its proxy when the manifest names hosts"),
     ("src/proxy.rs", "", "import", "std :: net ::", "plugin-network", "the proxy's sockets, a plugin's or a pane's"),
@@ -69,7 +69,7 @@ const ALLOW: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("src/broker.rs", "start", "spawn", "exe --broker", "local", "nerd's own broker"),
     ("src/broker.rs", "exec", "spawn", "first", "local", "runs what a broker-exec above names, nothing else"),
     ("src/broker.rs", "", "import", "nix :: sys :: socket :: { recvmsg , sendmsg", "local", "passes a pane's terminal over the broker's unix socket"),
-    ("src/broker.rs", "start_beside", "broker-spawn", "& argv", "local", "nerd --exec-broker beside an older broker"),
+    ("src/broker.rs", "start_beside", "broker-spawn", "& argv", "local", "nerd --broker beside an older broker"),
     ("src/broker.rs", "spawn", "broker-req", "Req :: Spawn", "local", "the pane request; its callers are the broker-spawn entries"),
     ("src/broker.rs", "exec", "broker-req", "Req :: Exec", "local", "the run request; its callers are the broker-exec entries"),
     ("src/pty.rs", "spawn", "broker-spawn", "& argv", "pane", "every pane, through nerd --pane-exec when it is isolated; its callers are the pty-spawn entries"),

@@ -456,16 +456,16 @@ fn let_in(allow_from_panes: bool, plugin: bool) -> bool {
     allow_from_panes && !plugin
 }
 
-/// Whether `anchor` is among `pid`'s ancestors, read by `parent`, within 32 steps and short of launchd; None when a
-/// parent cannot be read or the 32 steps run out, which is not "outside".
-pub(crate) fn inside(pid: i32, anchor: i32, parent: impl Fn(i32) -> Option<i32>) -> Option<bool> {
+/// Whether one of `anchors` is among `pid`'s ancestors, read by `parent`, within 32 steps and short of launchd; None when
+/// a parent cannot be read or the 32 steps run out, which is not "outside".
+pub(crate) fn inside(pid: i32, anchors: &[i32], parent: impl Fn(i32) -> Option<i32>) -> Option<bool> {
     let mut pid = pid;
     for _ in 0..32 {
         let p = parent(pid)?;
         if p <= 1 {
             return Some(false);
         }
-        if p == anchor {
+        if anchors.contains(&p) {
             return Some(true);
         }
         pid = p;
@@ -505,7 +505,7 @@ impl Peer {
     pub(crate) fn of(stream: &UnixStream) -> Peer {
         let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid).ok();
         let top = pid.map(|p| top_ancestor(p, parent_pid)).filter(|t| Some(*t) != pid).map(|t| (t, proc_name(t).unwrap_or_else(|| "unknown".into()), start_time(t)));
-        let inside = pid.and_then(|p| inside(p, crate::broker::pid(), parent_pid));
+        let inside = pid.and_then(|p| inside(p, &crate::broker::pids(), parent_pid));
         Peer { pid, inside, started: pid.and_then(start_time), top }
     }
 
@@ -589,24 +589,37 @@ pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
 /// `proc_listpids` filter: the processes whose parent is `typeinfo`; nix's libc does not name it.
 const PROC_PPID_ONLY: u32 = 6;
 
+/// `pid`'s direct children; None when they could not be read, which is not "none".
+pub(crate) fn children(pid: i32) -> Option<Vec<i32>> {
+    // SAFETY: a null buffer only asks for the size.
+    let bytes = unsafe { nix::libc::proc_listpids(PROC_PPID_ONLY, pid as u32, std::ptr::null_mut(), 0) };
+    let mut kids = vec![0i32; bytes.max(0) as usize / 4 + 16];
+    let n = read_children(pid, &mut kids)?;
+    kids.truncate(n);
+    kids.retain(|k| *k > 0);
+    Some(kids)
+}
+
+/// How many it wrote into `kids`. The call returns 0 for a failure as for no child: only errno tells them apart.
+fn read_children(pid: i32, kids: &mut [i32]) -> Option<usize> {
+    nix::errno::Errno::clear();
+    // SAFETY: it writes at most the size of `kids`.
+    let n = unsafe { nix::libc::proc_listpids(PROC_PPID_ONLY, pid as u32, kids.as_mut_ptr().cast(), size_of_val(kids) as i32) };
+    (n > 0 || nix::errno::Errno::last_raw() == 0).then_some(n.max(0) as usize / 4)
+}
+
 /// Every process under `root`, breadth-first, root excluded; at most `max`.
 pub(crate) fn descendants(root: i32, max: usize) -> Vec<i32> {
     let mut out = Vec::new();
     let mut next = 0;
     let mut pid = root;
     loop {
-        // SAFETY: a null buffer only asks for the size; the second call writes at most `bytes` into `kids`.
-        let bytes = unsafe { nix::libc::proc_listpids(PROC_PPID_ONLY, pid as u32, std::ptr::null_mut(), 0) };
-        if bytes > 0 {
-            let mut kids = vec![0i32; bytes as usize / 4 + 16];
-            let n = unsafe { nix::libc::proc_listpids(PROC_PPID_ONLY, pid as u32, kids.as_mut_ptr().cast(), (kids.len() * 4) as i32) };
-            for &k in kids.iter().take(n.max(0) as usize / 4).filter(|k| **k > 0 && **k != root) {
-                if out.len() == max {
-                    return out;
-                }
-                if !out.contains(&k) {
-                    out.push(k);
-                }
+        for k in children(pid).unwrap_or_default().into_iter().filter(|k| *k != root) {
+            if out.len() == max {
+                return out;
+            }
+            if !out.contains(&k) {
+                out.push(k);
             }
         }
         let Some(&p) = out.get(next) else { return out };
@@ -838,27 +851,44 @@ mod tests {
         };
         // S1: tool shell 73876 -> claude 11908 -> zsh 9663 -> broker 9619 -> daemon 9618 -> launchd
         let pane = chain(&[(73876, 11908), (11908, 9663), (9663, 9619), (9619, 9618), (9618, 1)]);
-        assert_eq!(super::inside(73876, 9619, &pane), Some(true), "an agent's tool shell");
-        assert_eq!(super::inside(9663, 9619, &pane), Some(true), "the pane's shell");
-        assert_eq!(super::inside(73876, 9618, &pane), Some(true), "a handover from a build that kept no broker pid falls back to the daemon's");
-        assert_eq!(super::inside(9619, 9619, &pane), Some(false), "the broker itself is not a client");
+        assert_eq!(super::inside(73876, &[9619], &pane), Some(true), "an agent's tool shell");
+        assert_eq!(super::inside(9663, &[9619], &pane), Some(true), "the pane's shell");
+        assert_eq!(super::inside(73876, &[9618], &pane), Some(true), "a handover from a build that kept no broker pid falls back to the daemon's");
+        assert_eq!(super::inside(9619, &[9619], &pane), Some(false), "the broker itself is not a client");
         // After an in-place update the daemon keeps its pid and the broker is adopted, so the carried pid still matches.
         let after = chain(&[(73876, 11908), (11908, 9663), (9663, 9619), (9619, 9618)]);
-        assert_eq!(super::inside(73876, 9619, after), Some(true));
+        assert_eq!(super::inside(73876, &[9619], after), Some(true));
         let terminal = chain(&[(502, 501), (501, 500), (500, 1)]);
-        assert_eq!(super::inside(502, 9619, &terminal), Some(false), "a terminal's shell");
-        assert_eq!(super::inside(502, 1, &terminal), Some(false), "launchd is never an anchor");
+        assert_eq!(super::inside(502, &[9619], &terminal), Some(false), "a terminal's shell");
+        assert_eq!(super::inside(502, &[1], &terminal), Some(false), "launchd is never an anchor");
         let detached = chain(&[(800, 1)]);
-        assert_eq!(super::inside(800, 9619, detached), Some(false), "a double fork escapes: the stated limit");
+        assert_eq!(super::inside(800, &[9619], detached), Some(false), "a double fork escapes: the stated limit");
         let gone = chain(&[(73876, 11908), (11908, 9663)]);
-        assert_eq!(super::inside(73876, 9619, gone), None, "an ancestor that cannot be read mid-chain is not outside");
-        assert_eq!(super::inside(900, 9619, chain(&[])), None, "nor is a pid whose own parent cannot be read");
+        assert_eq!(super::inside(73876, &[9619], gone), None, "an ancestor that cannot be read mid-chain is not outside");
+        assert_eq!(super::inside(900, &[9619], chain(&[])), None, "nor is a pid whose own parent cannot be read");
         let cycle = chain(&[(5, 6), (6, 5)]);
-        assert_eq!(super::inside(5, 9619, cycle), None, "a loop uses up the cap");
+        assert_eq!(super::inside(5, &[9619], cycle), None, "a loop uses up the cap");
         let long: Vec<(i32, i32)> = (0..40).map(|i| (1000 + i, 1001 + i)).collect();
-        assert_eq!(super::inside(1000, 1032, chain(&long)), Some(true), "32 steps up");
-        assert_eq!(super::inside(1000, 1033, chain(&long)), None, "33 steps are not read, so not outside");
-        assert_eq!(crate::broker::pid(), std::process::id() as i32, "with no broker the daemon's own pid is the anchor");
+        assert_eq!(super::inside(1000, &[1032], chain(&long)), Some(true), "32 steps up");
+        assert_eq!(super::inside(1000, &[1033], chain(&long)), None, "33 steps are not read, so not outside");
+        assert_eq!(crate::broker::pids(), [std::process::id() as i32], "with no broker the daemon's own pid is the anchor");
+
+        // After an update a second broker, whose parent is launchd once the first has gone, runs the new panes.
+        let two = chain(&[(60, 9619), (9619, 9618), (9618, 1), (70, 9700), (9700, 1), (80, 1)]);
+        assert_eq!([60, 70, 80].map(|p| super::inside(p, &[9619, 9700], &two)), [Some(true), Some(true), Some(false)], "a pane of either is inside");
+        assert_eq!(super::inside(70, &[9619], &two), Some(false), "each must be in the list");
+        assert_eq!(super::inside(73876, &[9619, 9700], chain(&[(73876, 11908)])), None, "unread stays unread with two");
+    }
+
+    #[test]
+    fn children_that_could_not_be_read_are_not_no_children() {
+        let mut kid = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = kid.id() as i32;
+        assert!(super::children(std::process::id() as i32).unwrap().contains(&pid));
+        assert_eq!(super::children(pid), Some(vec![]), "it has none");
+        let _ = kid.kill();
+        let _ = kid.wait();
+        assert_eq!(super::read_children(1, &mut []), None, "no room for the answer: a read that fails");
     }
 
     /// A child process connects, as a program in a pane does: its parent is this test, the anchor with no broker.

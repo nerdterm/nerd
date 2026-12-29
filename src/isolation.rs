@@ -291,7 +291,7 @@ fn mux_dir(tmp: &Path, pid: u32) -> PathBuf {
 }
 
 /// The folder of its own a This-folder-only pane's wrapper made, which goes once its process `pid` has ended (the broker).
-/// ceiling: a broker from an older nerd, kept across an update, leaves it until macOS clears old temp files; stopping and starting nerd is the way past.
+/// ceiling: a pane that an older nerd's broker still runs after an update leaves it until macOS clears old temp files; a pane opened after the update does not.
 pub fn own_temp(argv: &[String], env: &[(String, String)], pid: u32) -> Option<PathBuf> {
     let at = argv.iter().position(|a| a == "--pane-exec")?;
     let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
